@@ -68,6 +68,52 @@ class HorizontalJumpMeasurementTest {
         assertEquals(null, reset.calibrationPointB)
     }
 
+    @Test
+    fun `moving calibration and jump markers adjusts coordinates without losing frames or sibling marks`() {
+        val unconfirmed = HorizontalJumpDraft()
+            .markCalibrationPoint(ImagePoint(0.0, 0.0), frameIndex = 1)
+            .markCalibrationPoint(ImagePoint(100.0, 0.0), frameIndex = 1)
+            .moveCalibrationPoint(isPointA = true, ImagePoint(10.0, 2.0))
+            .moveCalibrationPoint(isPointA = false, ImagePoint(210.0, 2.0))
+        assertEquals(ImagePoint(10.0, 2.0), unconfirmed.calibrationPointA)
+        assertEquals(ImagePoint(210.0, 2.0), unconfirmed.calibrationPointB)
+        assertEquals(1, unconfirmed.calibrationFrameIndex)
+
+        val complete = unconfirmed
+            .confirmCalibration(1.0)
+            .markNextPoint(ImagePoint(10.0, 0.0), frameIndex = 5, ptsUs = 100_000L)
+            .markNextPoint(ImagePoint(410.0, 0.0), frameIndex = 40, ptsUs = 600_000L)
+            .moveStartPoint(ImagePoint(20.0, 0.0))
+            .moveLandingHeel(ImagePoint(520.0, 0.0))
+
+        assertEquals(5, complete.startPoint?.frameIndex)
+        assertEquals(100_000L, complete.startPoint?.ptsUs)
+        assertEquals(40, complete.landingHeel?.frameIndex)
+        assertEquals(600_000L, complete.landingHeel?.ptsUs)
+        assertEquals(2.5, complete.distanceMeters(), 1e-9)
+    }
+
+    @Test
+    fun `flight time mean velocity and short reference warning obey physical bounds`() {
+        val plausible = calibrated(ImagePoint(0.0, 0.0), ImagePoint(200.0, 0.0), 1.0)
+            .markNextPoint(ImagePoint(0.0, 0.0), frameIndex = 2, ptsUs = 100_000L)
+            .markNextPoint(ImagePoint(480.0, 0.0), frameIndex = 62, ptsUs = 700_000L)
+        assertEquals(600.0, plausible.flightTimeMsOrNull()!!, 1e-9)
+        assertEquals(4.0, plausible.meanHorizontalVelocityMpsOrNull()!!, 1e-9)
+        assertEquals(false, plausible.isReferenceShortWarning())
+
+        val shortRef = calibrated(ImagePoint(0.0, 0.0), ImagePoint(100.0, 0.0), 0.5)
+            .markNextPoint(ImagePoint(0.0, 0.0), frameIndex = 2, ptsUs = 100_000L)
+            .markNextPoint(ImagePoint(500.0, 0.0), frameIndex = 62, ptsUs = 700_000L)
+        assertEquals(true, shortRef.isReferenceShortWarning())
+
+        val tooLongDelay = calibrated(ImagePoint(0.0, 0.0), ImagePoint(200.0, 0.0), 1.0)
+            .markNextPoint(ImagePoint(0.0, 0.0), frameIndex = 1, ptsUs = 100_000L)
+            .markNextPoint(ImagePoint(480.0, 0.0), frameIndex = 300, ptsUs = 3_100_000L)
+        assertNull(tooLongDelay.flightTimeMsOrNull())
+        assertNull(tooLongDelay.meanHorizontalVelocityMpsOrNull())
+    }
+
     private fun calibrated(a: ImagePoint, b: ImagePoint, lengthM: Double): HorizontalJumpDraft =
         HorizontalJumpDraft()
             .markCalibrationPoint(a, frameIndex = 0)

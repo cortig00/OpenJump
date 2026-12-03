@@ -32,4 +32,32 @@ class PlateCalibrationOverlayPolicyTest {
     fun `outside hitbox has no drag target and therefore cannot consume assisted taps`() {
         assertNull(plateDragModeFor(ImagePoint(180.0, 180.0), center, handle, hitRadiusPx = 24.0))
     }
+
+    @Test
+    fun `ellipse drag mode selects secondary minor handle when closest within hitbox`() {
+        val minorHandle = ImagePoint(100.0, 68.0)
+        assertEquals(
+            PlateDragMode.MINOR_HANDLE,
+            plateDragModeForEllipse(
+                start = ImagePoint(102.0, 70.0),
+                center = center,
+                handle = handle,
+                minorHandle = minorHandle,
+                hitRadiusPx = 24.0,
+                outerRadiusPx = 40.0,
+            ),
+        )
+        // Without a minor handle (circular proposal), delegates to standard circular behavior
+        assertEquals(
+            PlateDragMode.CENTER,
+            plateDragModeForEllipse(
+                start = ImagePoint(102.0, 70.0),
+                center = center,
+                handle = handle,
+                minorHandle = null,
+                hitRadiusPx = 24.0,
+                outerRadiusPx = 40.0,
+            ),
+        )
+    }
 }

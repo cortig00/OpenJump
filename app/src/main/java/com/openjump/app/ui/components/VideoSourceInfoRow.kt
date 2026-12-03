@@ -65,11 +65,31 @@ private sealed interface SizeLoad {
  * sources hide the row; an in-flight size read shows a discrete "…" placeholder,
  * never an error and never a stale size from a previous URI.
  */
+/**
+ * Compact `TopAppBar` action variant of [VideoSourceInfoRow]: shows only the info button (`ℹ`)
+ * while opening the exact same technical [ModalBottomSheet] (resolution, effective FPS, file size,
+ * codec, bitrate) so the video keeps maximum vertical real estate.
+ */
+@Composable
+fun VideoSourceInfoAction(
+    videoUri: String?,
+    index: VideoFrameIndex?,
+    modifier: Modifier = Modifier,
+) {
+    VideoSourceInfoRow(
+        videoUri = videoUri,
+        index = index,
+        modifier = modifier,
+        compactIconOnly = true,
+    )
+}
+
 @Composable
 fun VideoSourceInfoRow(
     videoUri: String?,
     index: VideoFrameIndex?,
     modifier: Modifier = Modifier,
+    compactIconOnly: Boolean = false,
 ) {
     if (videoUri == null || index == null) return
     // Composition identity per source: a new URI or a reindex resets the size
@@ -115,6 +135,7 @@ fun VideoSourceInfoRow(
         info = info,
         isSizeLoading = sizeLoad is SizeLoad.Loading,
         modifier = modifier,
+        compactIconOnly = compactIconOnly,
     )
     }
 }
@@ -129,6 +150,7 @@ fun VideoSourceInfoRowContent(
     info: VideoSourceInfo,
     isSizeLoading: Boolean,
     modifier: Modifier = Modifier,
+    compactIconOnly: Boolean = false,
 ) {
     val locale = currentAppLocale()
     val resolution = remember(info.encodedWidth, info.encodedHeight) {
@@ -158,31 +180,46 @@ fun VideoSourceInfoRowContent(
         "${stringResource(R.string.video_source_size)}: $sizePart"
     var showSheet by rememberSaveable { mutableStateOf(false) }
 
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-    ) {
-        Text(
-            text = summary,
-            modifier = Modifier
-                .weight(1f)
-                .semantics { contentDescription = summaryDescription }
-                .testTag("video-source-summary"),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            softWrap = true,
-        )
+    if (compactIconOnly) {
         IconButton(
             onClick = { showSheet = true },
-            modifier = Modifier
+            modifier = modifier
                 .size(48.dp)
+                .semantics { contentDescription = summaryDescription }
                 .testTag("video-source-details-button"),
         ) {
             Icon(
                 painter = painterResource(R.drawable.ic_info),
                 contentDescription = stringResource(R.string.video_source_details),
             )
+        }
+    } else {
+        Row(
+            modifier = modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+        ) {
+            Text(
+                text = summary,
+                modifier = Modifier
+                    .weight(1f)
+                    .semantics { contentDescription = summaryDescription }
+                    .testTag("video-source-summary"),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                softWrap = true,
+            )
+            IconButton(
+                onClick = { showSheet = true },
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("video-source-details-button"),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_info),
+                    contentDescription = stringResource(R.string.video_source_details),
+                )
+            }
         }
     }
 

@@ -17,6 +17,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -57,6 +59,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.openjump.app.R
@@ -69,16 +72,22 @@ import com.openjump.app.settings.UnitProfile
 import com.openjump.app.tracking.TrackingStatus
 import com.openjump.app.tracking.TrackingVisualStyle
 import com.openjump.app.tracking.VideoPresentationGeometry
+import com.openjump.app.ui.Formatting
 import com.openjump.app.ui.MeasurementFormatting
 import com.openjump.app.ui.MeasurementQuantity
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
+import com.openjump.app.video.MediaCodecTrackingFrameSource
+import com.openjump.app.video.MediaCodecYPlaneExtractor
 import com.openjump.app.video.VideoFrameIndex
 import com.openjump.app.video.VideoFrameIndexer
 import com.openjump.app.video.export.TrajectoryTimeline
 import com.openjump.app.video.export.TrajectoryVideoExporter
+import com.openjump.app.video.export.formatExportFailureForUi
+import com.openjump.app.video.export.VideoExportClipSelector
 import com.openjump.app.video.export.VideoExportOptions
+import com.openjump.app.video.export.VideoExportRepClipSelection
 import com.openjump.app.video.export.VideoExportValidator
 import com.openjump.app.video.export.VideoHudCanvasRenderer
 import com.openjump.app.video.export.VideoHudEncoderRepSegment
@@ -89,6 +98,7 @@ import com.openjump.app.video.export.VideoHudRepTelemetryPoint
 import com.openjump.app.video.export.VideoHudSpec
 import com.openjump.app.video.export.VideoOverlayCorner
 import com.openjump.app.video.export.VideoTrajectoryMode
+import com.openjump.app.video.export.estimatedClipStartPtsUs
 import com.openjump.app.video.export.resolveVideoHudFrameState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -192,22 +202,98 @@ internal object VideoExportShareHelper {
             }.getOrDefault(false)
         }
 
+    suspend fun isSourceReadable(
+        context: Context,
+        videoUriString: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val uri = runCatching { Uri.parse(videoUriString) }.getOrNull() ?: return@withContext false
+        if (uri.scheme == "file") {
+            val path = uri.path ?: return@withContext false
+            val file = File(path)
+            return@withContext file.isFile && file.canRead()
+        }
+        val viaFd = runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { true } == true
+        }.getOrDefault(false)
+        if (viaFd) return@withContext true
+        runCatching {
+            context.contentResolver.openInputStream(uri)?.use { true } == true
+        }.getOrDefault(false)
+    }
+
     suspend fun extractPreviewFrame(
         context: Context,
         videoUriString: String,
         targetTimeUs: Long?,
+        knownIndex: VideoFrameIndex? = null,
         maxDimensionPx: Int = 960,
     ): ExtractedVideoPreviewFrame? = withContext(Dispatchers.IO) {
         val uri = runCatching { Uri.parse(videoUriString) }.getOrNull() ?: return@withContext null
-        val retriever = MediaMetadataRetriever()
-        try {
+        val timeUs = (targetTimeUs ?: 0L).coerceAtLeast(0L)
+
+        // Tier 1 (content:// via FileDescriptor): handles .MOV and external storage providers
+        // where MediaMetadataRetriever.setDataSource(context, uri) fails on OEM devices.
+        if (uri.scheme != "file") {
+            val fromFd = runCatching {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    extractWithRetriever(timeUs, maxDimensionPx) { it.setDataSource(pfd.fileDescriptor) }
+                }
+            }.getOrNull()
+            if (fromFd != null) return@withContext fromFd
+        }
+
+        // Tier 2 (direct path or context+URI MediaMetadataRetriever).
+        val fromDirect = runCatching {
             if (uri.scheme == "file") {
-                val path = uri.path ?: return@withContext null
-                if (!File(path).isFile) return@withContext null
-                retriever.setDataSource(path)
+                val path = uri.path ?: return@runCatching null
+                if (!File(path).isFile) return@runCatching null
+                extractWithRetriever(timeUs, maxDimensionPx) { it.setDataSource(path) }
             } else {
-                retriever.setDataSource(context, uri)
+                extractWithRetriever(timeUs, maxDimensionPx) { it.setDataSource(context, uri) }
             }
+        }.getOrNull()
+        if (fromDirect != null) return@withContext fromDirect
+
+        // Tier 3 (MediaCodec fallback for 4K 10-bit HDR / Dolby Vision .MOV when Stagefright
+        // MediaMetadataRetriever returns null despite the source being readable and indexed).
+        if (knownIndex != null && knownIndex.frameCount > 0) {
+            return@withContext runCatching {
+                val targetIndex = knownIndex.frameTimesUs.indexOfFirst { it >= timeUs }
+                    .let { if (it < 0) 0 else it }
+                    .coerceIn(0, knownIndex.frameCount - 1)
+                MediaCodecTrackingFrameSource(
+                    context = context,
+                    uri = uri,
+                    index = knownIndex,
+                    maximumTrackingDimension = maxDimensionPx.coerceAtMost(960),
+                ).use { source ->
+                    val decoded = source.frameAt(targetIndex)
+                    val preview565 = MediaCodecYPlaneExtractor.toPreviewBitmap(decoded.image, maxSide = maxDimensionPx)
+                    val software = preview565.copy(Bitmap.Config.ARGB_8888, false)
+                    preview565.recycle()
+                    val geometry = VideoPresentationGeometry.fromEncoded(
+                        knownIndex.width,
+                        knownIndex.height,
+                        knownIndex.rotationDegrees,
+                    )
+                    ExtractedVideoPreviewFrame(
+                        bitmap = scaleDownIfNeeded(software, maxDimensionPx),
+                        sourceGeometry = geometry,
+                    )
+                }
+            }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+        }
+        null
+    }
+
+    private fun extractWithRetriever(
+        timeUs: Long,
+        maxDimensionPx: Int,
+        configure: (MediaMetadataRetriever) -> Unit,
+    ): ExtractedVideoPreviewFrame? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            configure(retriever)
             val metaWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull()
             val metaHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull()
             val metaRotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
@@ -217,7 +303,6 @@ internal object VideoExportShareHelper {
                 null
             }
 
-            val timeUs = (targetTimeUs ?: 0L).coerceAtLeast(0L)
             val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 retriever.getScaledFrameAtTime(
                     timeUs,
@@ -230,6 +315,11 @@ internal object VideoExportShareHelper {
                 retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
                     ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
             } ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    runCatching { retriever.getFrameAtIndex(0) }.getOrNull()
+                } else {
+                    null
+                }
 
             raw?.let { frame ->
                 val software = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && frame.config == Bitmap.Config.HARDWARE) {
@@ -267,6 +357,8 @@ internal object VideoExportShareHelper {
         source: VideoExportSource,
         options: VideoExportOptions,
         logoBitmap: Bitmap?,
+        previewPtsUsOverride: Long? = null,
+        previewAnchorPtsUsOverride: Long? = null,
     ): Bitmap {
         val out = baseFrame.bitmap.copy(Bitmap.Config.ARGB_8888, true)
         val canvas = Canvas(out)
@@ -276,13 +368,23 @@ internal object VideoExportShareHelper {
             val authoritativeGeometry = source.videoIndex?.let {
                 VideoPresentationGeometry.fromEncoded(it.width, it.height, it.rotationDegrees)
             } ?: baseFrame.sourceGeometry
-            drawPreviewTrajectory(canvas, out.width, out.height, source, options.trajectoryMode, authoritativeGeometry)
+            drawPreviewTrajectory(
+                canvas = canvas,
+                previewW = out.width,
+                previewH = out.height,
+                source = source,
+                trajectoryMode = options.trajectoryMode,
+                sourceGeometry = authoritativeGeometry,
+                clipStartPtsUs = previewAnchorPtsUsOverride,
+                cutoffPtsUs = previewPtsUsOverride,
+            )
         }
 
-        val firstPtsUs = source.videoIndex?.frameTimesUs?.firstOrNull()
+        val firstPtsUs = previewAnchorPtsUsOverride
+            ?: source.videoIndex?.frameTimesUs?.firstOrNull()
             ?: source.encoderSamples.firstOrNull()?.sourcePtsUs
             ?: 0L
-        val previewPtsUs = source.previewTimeUs ?: firstPtsUs
+        val previewPtsUs = previewPtsUsOverride ?: source.previewTimeUs ?: firstPtsUs
         val relPtsUs = (previewPtsUs - firstPtsUs).coerceAtLeast(0L)
         val frameState = resolveVideoHudFrameState(source.hudSpec, relPtsUs, firstPtsUs)
         VideoHudCanvasRenderer.draw(
@@ -304,6 +406,8 @@ internal object VideoExportShareHelper {
         source: VideoExportSource,
         trajectoryMode: VideoTrajectoryMode,
         sourceGeometry: VideoPresentationGeometry?,
+        clipStartPtsUs: Long? = null,
+        cutoffPtsUs: Long? = null,
     ) {
         val (scaleX, scaleY) = computePreviewTrajectoryScale(previewW, previewH, sourceGeometry) ?: return
         val samples = source.encoderSamples
@@ -322,11 +426,18 @@ internal object VideoExportShareHelper {
         var lastX: Float? = null
         var lastY: Float? = null
         var lastStatus = TrackingStatus.TRACKING
-        val cutoffPts = source.previewTimeUs ?: Long.MAX_VALUE
-        val minStartPts = if (trajectoryMode == VideoTrajectoryMode.PER_REP && source.hudSpec.encoderReps.size >= 2) {
+        val cutoffPts = cutoffPtsUs ?: source.previewTimeUs ?: Long.MAX_VALUE
+        val perRepStartPts = if (
+            trajectoryMode == VideoTrajectoryMode.PER_REP && source.hudSpec.encoderReps.size >= 2
+        ) {
             source.hudSpec.encoderReps.lastOrNull { it.startPtsUs <= cutoffPts }?.startPtsUs ?: Long.MIN_VALUE
         } else {
             Long.MIN_VALUE
+        }
+        val minStartPts = if (clipStartPtsUs != null) {
+            maxOf(clipStartPtsUs, perRepStartPts)
+        } else {
+            perRepStartPts
         }
 
         for (sample in samples) {
@@ -382,6 +493,8 @@ internal fun buildJumpVideoExportSource(
     readyLabel: String,
     inFlightLabel: String,
     landedLabel: String,
+    firstEventPtsUs: Long? = takeoffPtsUs,
+    lastEventPtsUs: Long? = landingPtsUs ?: takeoffPtsUs,
 ): VideoExportSource? {
     if (videoUri.isNullOrBlank()) return null
     val previewPts = when {
@@ -411,6 +524,8 @@ internal fun buildJumpVideoExportSource(
                     readyLabel = readyLabel,
                     inFlightLabel = inFlightLabel,
                     landedLabel = landedLabel,
+                    firstEventPtsUs = firstEventPtsUs ?: takeoffPtsUs,
+                    lastEventPtsUs = lastEventPtsUs ?: landingPtsUs ?: takeoffPtsUs,
                 )
             } else {
                 null
@@ -453,11 +568,36 @@ internal fun buildEncoderVideoExportSource(
         ?: allVelocities.maxOrNull()?.coerceAtLeast(0.0)
         ?: 0.0
     val rawMaxVel = maxOf(allVelocities.maxOrNull() ?: 0.0, bestPeakVel, 0.25)
-    val rawMinVel = minOf(allVelocities.minOrNull() ?: 0.0, -0.15)
+    val rawMinVel = if (analysis.setup.exercise.eccentricFirst) {
+        minOf(allVelocities.minOrNull() ?: 0.0, -0.15)
+    } else {
+        // Keep the positive concentric pull prominent on Deadlift / Pull-up when the bar drops fast.
+        val observedMin = minOf(allVelocities.minOrNull() ?: 0.0, -0.15)
+        maxOf(observedMin, -rawMaxVel * 0.85)
+    }
     val chartMaxVel = rawMaxVel * 1.12
     val chartMinVel = rawMinVel * 1.12
     val minPos = allPositions.minOrNull() ?: 0.0
     val posSpan = ((allPositions.maxOrNull() ?: 0.0) - minPos).coerceAtLeast(0.05)
+    val velUnitSymbol = MeasurementFormatting.unit(MeasurementQuantity.SPEED_MPS, unitSystem).symbol
+    val posUnitSymbol = MeasurementFormatting.unit(MeasurementQuantity.DISPLACEMENT_M, unitSystem).symbol
+    val chartMaxVelLabel = String.format(
+        locale,
+        "%.2f",
+        MeasurementFormatting.toDisplay(chartMaxVel, MeasurementQuantity.SPEED_MPS, unitSystem),
+    )
+    val chartBestPeakVelLabel = bestPeakVel.takeIf { it > 0.05 }?.let {
+        String.format(
+            locale,
+            "%.2f",
+            MeasurementFormatting.toDisplay(it, MeasurementQuantity.SPEED_MPS, unitSystem),
+        )
+    }
+    val chartPosRangeLabel = if (allPositions.size >= 2) {
+        MeasurementFormatting.format(posSpan, MeasurementQuantity.DISPLACEMENT_M, unitSystem, locale)
+    } else {
+        null
+    }
 
     val repSegments = validReps.mapNotNull { rep ->
         val startSample = samples.getOrNull(rep.startSample) ?: return@mapNotNull null
@@ -514,6 +654,7 @@ internal fun buildEncoderVideoExportSource(
             startPtsUs = startSample.sourcePtsUs,
             endPtsUs = endSample.sourcePtsUs,
             mcvLabel = mcvLabel,
+            mcvMps = mcv?.takeIf { it.isFinite() && it > 0.0 },
             velocityLossLabel = vlossLabel,
             secondaryMetrics = repSecondary,
             telemetryPoints = telemetryPoints,
@@ -530,8 +671,17 @@ internal fun buildEncoderVideoExportSource(
         )
     }
 
-    val previewPts = repSegments.firstOrNull()?.let { firstRep ->
-        firstRep.startPtsUs + ((firstRep.endPtsUs - firstRep.startPtsUs) * 0.75).toLong()
+    val previewPts = validReps.firstOrNull()?.let { firstRep ->
+        if (analysis.setup.exercise.eccentricFirst) {
+            val startPts = samples.getOrNull(firstRep.startSample)?.sourcePtsUs
+            val endPts = samples.getOrNull(firstRep.endSample)?.sourcePtsUs
+            if (startPts != null && endPts != null) startPts + ((endPts - startPts) * 0.75).toLong() else null
+        } else {
+            // Concentric-first lifts (Deadlift / Pull-up): preview mid-ascent instead of bar descent.
+            val concStart = samples.getOrNull(firstRep.concentricPhase.startSample)?.sourcePtsUs
+            val concEnd = samples.getOrNull(firstRep.concentricPhase.endSample)?.sourcePtsUs
+            if (concStart != null && concEnd != null) concStart + ((concEnd - concStart) * 0.55).toLong() else null
+        }
     } ?: samples.getOrNull(samples.size / 2)?.sourcePtsUs
 
     return VideoExportSource(
@@ -554,6 +704,11 @@ internal fun buildEncoderVideoExportSource(
             chartMaxVelMps = chartMaxVel,
             chartMinVelMps = chartMinVel,
             chartBestPeakVelMps = bestPeakVel,
+            chartVelUnit = velUnitSymbol,
+            chartPosUnit = posUnitSymbol,
+            chartPosRangeLabel = chartPosRangeLabel,
+            chartMaxVelLabel = chartMaxVelLabel,
+            chartBestPeakVelLabel = chartBestPeakVelLabel,
         ),
         previewTimeUs = previewPts,
         encoderSamples = samples,
@@ -593,6 +748,88 @@ internal fun VideoExportStudioSection(
     var showTrajectory by rememberSaveable { mutableStateOf(source.hasTrajectory) }
     var trajectoryMode by rememberSaveable { mutableStateOf(VideoTrajectoryMode.PER_REP) }
     var includeAthleteName by rememberSaveable { mutableStateOf(false) }
+    // Scope defaults to Full; single-rep clipping is offered whenever at least one VALID rep has
+    // a usable MCV and shortens the video. When enabled, defaults to the best MCV rep and lets
+    // the user pick any eligible repetition in the set.
+    var repClipEnabled by rememberSaveable { mutableStateOf(false) }
+    var selectedClipRepNumber by rememberSaveable { mutableStateOf<Int?>(null) }
+    val repSegmentsByNumber = remember(source) {
+        source.hudSpec.encoderReps.associateBy { it.repNumber }
+    }
+    var cachedVideoIndex by remember(source.videoUri, source.videoIndex) {
+        mutableStateOf(source.videoIndex)
+    }
+    val trackedSampleBounds = remember(source.encoderSamples) {
+        if (source.encoderSamples.isEmpty()) {
+            null
+        } else {
+            source.encoderSamples.minOf { it.frameIndex } to source.encoderSamples.maxOf { it.frameIndex }
+        }
+    }
+    val analyzedSetClipRange = remember(cachedVideoIndex, trackedSampleBounds) {
+        val idx = cachedVideoIndex ?: return@remember null
+        val (firstFrame, lastFrame) = trackedSampleBounds ?: return@remember null
+        VideoExportClipSelector.resolveTrackedRange(idx, firstFrame, lastFrame)
+    }
+    val eligibleRepClips = remember(source) {
+        val allCandidates = source.hudSpec.encoderReps
+            .sortedBy { it.repNumber }
+            .mapNotNull { rep ->
+                val mcv = rep.mcvMps?.takeIf { it.isFinite() && it > 0.0 } ?: return@mapNotNull null
+                VideoExportRepClipSelection(
+                    repNumber = rep.repNumber,
+                    startPtsUs = rep.startPtsUs,
+                    endPtsUs = rep.endPtsUs,
+                    mcvMps = mcv,
+                )
+            }
+        val knownIndex = source.videoIndex
+        if (knownIndex != null) {
+            allCandidates.filter { VideoExportClipSelector.resolve(knownIndex, it) != null }
+        } else {
+            allCandidates
+        }
+    }
+    val bestRepClip = remember(eligibleRepClips) {
+        VideoExportClipSelector.bestRep(eligibleRepClips)
+    }
+    val repClipAvailable = eligibleRepClips.isNotEmpty() && bestRepClip != null
+    val repClipSelection = if (repClipEnabled && repClipAvailable) {
+        eligibleRepClips.firstOrNull { it.repNumber == selectedClipRepNumber } ?: bestRepClip
+    } else {
+        null
+    }
+    val jumpClipBounds = remember(source.hudSpec.jumpTimeline) {
+        val jt = source.hudSpec.jumpTimeline ?: return@remember null
+        val lo = jt.firstEventPtsUs ?: jt.takeoffPtsUs ?: return@remember null
+        val hi = jt.lastEventPtsUs ?: jt.landingPtsUs ?: lo
+        minOf(lo, hi) to maxOf(lo, hi)
+    }
+    val jumpClipRange = remember(cachedVideoIndex, jumpClipBounds) {
+        val idx = cachedVideoIndex ?: return@remember null
+        val (lo, hi) = jumpClipBounds ?: return@remember null
+        VideoExportClipSelector.resolveJumpClip(idx, lo, hi)
+    }
+    val jumpClipAvailable = !repClipAvailable && jumpClipBounds != null &&
+        (cachedVideoIndex == null || jumpClipRange != null)
+    var jumpClipEnabled by rememberSaveable(source.videoUri) { mutableStateOf(true) }
+    val activeJumpClipEnabled = jumpClipEnabled && jumpClipAvailable
+
+    val previewPtsUs = repClipSelection?.let { (it.startPtsUs + it.endPtsUs) / 2 } ?: source.previewTimeUs
+    val previewAnchorPtsUs = repClipSelection?.estimatedClipStartPtsUs()
+        ?: if (activeJumpClipEnabled) {
+            jumpClipRange?.let { range ->
+                cachedVideoIndex?.let { VideoExportClipSelector.clipStartPtsUs(it, range) }
+            } ?: jumpClipBounds?.let { (lo, _) ->
+                (lo - VideoExportClipSelector.JUMP_PRE_ROLL_US).coerceAtLeast(0L)
+            }
+        } else {
+            analyzedSetClipRange?.let { range ->
+                cachedVideoIndex?.let { VideoExportClipSelector.clipStartPtsUs(it, range) }
+            } ?: source.encoderSamples.firstOrNull()?.takeIf { it.frameIndex > 0 }?.sourcePtsUs
+        }
+    val isTrimmedSet = analyzedSetClipRange != null ||
+        (trackedSampleBounds != null && trackedSampleBounds.first > 0)
 
     val options = VideoExportOptions(
         showLogo = showLogo,
@@ -605,6 +842,8 @@ internal fun VideoExportStudioSection(
         includeEstimatedPower = includeEstimatedPower && showHud && source.hudSpec.hasEstimatedPower,
         includeAthleteName = includeAthleteName,
         lightTheme = lightTheme,
+        repClipSelection = repClipSelection,
+        clipJumpToEvents = activeJumpClipEnabled,
     )
     val hasAnyLayer = options.showLogo || options.showHud || (options.showTrajectory && source.hasTrajectory)
 
@@ -615,42 +854,59 @@ internal fun VideoExportStudioSection(
 
     val exporter = remember(context) { TrajectoryVideoExporter(context) }
     var activeExportJob by remember { mutableStateOf<Job?>(null) }
-    var cachedVideoIndex by remember(source.videoUri, source.videoIndex) {
-        mutableStateOf(source.videoIndex)
-    }
     val logoBitmap = remember(context) {
         runCatching { BitmapFactory.decodeResource(context.resources, R.drawable.ic_openjump_logo) }.getOrNull()
     }
-    var baseFrame by remember(source.videoUri, source.previewTimeUs) { mutableStateOf<ExtractedVideoPreviewFrame?>(null) }
-    var loadingFrame by remember(source.videoUri, source.previewTimeUs) { mutableStateOf(true) }
-    var frameUnavailable by remember(source.videoUri, source.previewTimeUs) { mutableStateOf(false) }
+    var baseFrame by remember(source.videoUri) { mutableStateOf<ExtractedVideoPreviewFrame?>(null) }
+    // PTS the current base frame was decoded for. Kept across scope toggles so the decoded bitmap is
+    // reused instead of leaking when the preview time changes, and so a frame for another time is
+    // never used as the template of the current preview.
+    var baseFramePtsUs by remember(source.videoUri) { mutableStateOf<Long?>(null) }
+    var loadingFrame by remember(source.videoUri) { mutableStateOf(true) }
+    var frameUnavailable by remember(source.videoUri) { mutableStateOf(false) }
+    var sourceUnavailable by remember(source.videoUri) { mutableStateOf(false) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
-    LaunchedEffect(source.videoUri, source.previewTimeUs) {
+    LaunchedEffect(source.videoUri, previewPtsUs) {
         loadingFrame = true
         frameUnavailable = false
+        val readable = VideoExportShareHelper.isSourceReadable(context, source.videoUri)
+        if (!readable) {
+            baseFrame = null
+            baseFramePtsUs = null
+            sourceUnavailable = true
+            frameUnavailable = true
+            loadingFrame = false
+            return@LaunchedEffect
+        }
+        sourceUnavailable = false
         val extracted = VideoExportShareHelper.extractPreviewFrame(
             context = context,
             videoUriString = source.videoUri,
-            targetTimeUs = source.previewTimeUs,
+            targetTimeUs = previewPtsUs,
+            knownIndex = cachedVideoIndex,
         )
-        val old = baseFrame
         baseFrame = extracted
-        if (old != null && old.bitmap !== extracted?.bitmap && !old.bitmap.isRecycled) old.bitmap.recycle()
+        baseFramePtsUs = previewPtsUs
         frameUnavailable = extracted == null
         loadingFrame = false
     }
 
-    LaunchedEffect(baseFrame, options, source) {
-        val frame = baseFrame ?: return@LaunchedEffect
+    LaunchedEffect(baseFrame, baseFramePtsUs, options, source) {
+        val frame = baseFrame?.takeIf { baseFramePtsUs == previewPtsUs } ?: return@LaunchedEffect
         val rendered = withContext(Dispatchers.Default) {
             runCatching {
-                VideoExportShareHelper.renderPreviewComposite(frame, source, options, logoBitmap)
+                VideoExportShareHelper.renderPreviewComposite(
+                    baseFrame = frame,
+                    source = source,
+                    options = options,
+                    logoBitmap = logoBitmap,
+                    previewPtsUsOverride = previewPtsUs,
+                    previewAnchorPtsUsOverride = previewAnchorPtsUs,
+                )
             }.getOrNull()
         }
-        val old = previewBitmap
         previewBitmap = rendered
-        if (old != null && old !== rendered && !old.isRecycled) old.recycle()
     }
 
     // If options change after an export completed, let the user re-export seamlessly.
@@ -666,9 +922,11 @@ internal fun VideoExportStudioSection(
             activeExportJob = null
             exporter.cancel(notifyListener = false)
             onBusyChange(false)
-            previewBitmap?.let { if (!it.isRecycled) it.recycle() }
-            baseFrame?.bitmap?.let { if (!it.isRecycled) it.recycle() }
-            logoBitmap?.let { if (!it.isRecycled) it.recycle() }
+            // Let Android's NativeAllocationRegistry/GC reclaim Compose-bound and worker-shared
+            // bitmaps safely instead of calling recycle() while RenderThread or Dispatchers.Default
+            // may still draw from them.
+            previewBitmap = null
+            baseFrame = null
         }
     }
 
@@ -726,25 +984,58 @@ internal fun VideoExportStudioSection(
                 )
                 return@launch
             }
+            var indexError: Throwable? = null
             val index = cachedVideoIndex ?: runCatching {
                 withContext(Dispatchers.IO) {
                     val jobCtx = coroutineContext
                     VideoFrameIndexer.indexFromUri(context, uri) { jobCtx.ensureActive() }
                 }
-            }.onFailure { if (it is CancellationException) throw it }
+            }.onFailure {
+                if (it is CancellationException) throw it
+                indexError = it
+                android.util.Log.w("OpenJumpExport", "Video studio indexing failed", it)
+            }
                 .getOrNull()
                 ?.also { cachedVideoIndex = it }
 
             if (index == null) {
+                val stillReadable = VideoExportShareHelper.isSourceReadable(context, source.videoUri)
+                sourceUnavailable = !stillReadable
+                val baseMsg = context.getString(
+                    if (stillReadable) R.string.selector_export_start_error else R.string.video_export_unavailable,
+                )
                 exportState = VideoStudioExportState(
                     phase = VideoStudioPhase.ERROR,
-                    message = context.getString(R.string.video_export_unavailable),
+                    message = formatExportFailureForUi(context, baseMsg, indexError),
+                )
+                return@launch
+            }
+
+            val clipSelection = options.repClipSelection
+            val clipRange = when {
+                clipSelection != null -> VideoExportClipSelector.resolve(index, clipSelection)
+                options.clipJumpToEvents && jumpClipBounds != null ->
+                    VideoExportClipSelector.resolveJumpClip(index, jumpClipBounds.first, jumpClipBounds.second)
+                else -> trackedSampleBounds?.let { (firstFrame, lastFrame) ->
+                    VideoExportClipSelector.resolveTrackedRange(index, firstFrame, lastFrame)
+                }
+            }
+            if (clipSelection != null && clipRange == null) {
+                // Selected scope cannot be represented on this video/index: fail loudly instead of
+                // silently shipping a full-length export with a different scope than shown.
+                exportState = VideoStudioExportState(
+                    phase = VideoStudioPhase.ERROR,
+                    message = context.getString(R.string.video_export_range_unavailable),
                 )
                 return@launch
             }
 
             val timeline = if (options.showTrajectory && source.hasTrajectory) {
-                TrajectoryTimeline.fromEncoderSamples(index, source.encoderSamples)
+                TrajectoryTimeline.fromEncoderSamples(
+                    sourceIndex = index,
+                    encoderSamples = source.encoderSamples,
+                    anchorPtsUs = clipRange?.let { VideoExportClipSelector.clipStartPtsUs(index, it) } ?: 0L,
+                )
             } else {
                 null
             }
@@ -762,6 +1053,7 @@ internal fun VideoExportStudioSection(
                     hudSpec = source.hudSpec,
                     exportOptions = options,
                     logoBitmap = logoBitmap,
+                    clipRange = clipRange,
                     listener = object : TrajectoryVideoExporter.Listener {
                         override fun onProgress(percent: Int?) {
                             exportState = VideoStudioExportState(
@@ -787,7 +1079,30 @@ internal fun VideoExportStudioSection(
                                         val outIndex = VideoFrameIndexer.indexFromPath(file.absolutePath) {
                                             jobCtx.ensureActive()
                                         }
-                                        VideoExportValidator.validate(index, outIndex)
+                                        val expectedSource = clipRange?.let {
+                                            index.subRange(it.firstFrameIndex, it.lastFrameIndex)
+                                        } ?: index
+                                        val toleranceUs = VideoExportValidator.studioPtsToleranceUs(expectedSource)
+                                        // A clip must keep exactly the selected frames; the generic
+                                        // validator would forgive a 2-frame tail loss as pre-roll.
+                                        if (clipRange != null) {
+                                            VideoExportValidator.validateClip(
+                                                source = expectedSource,
+                                                output = outIndex,
+                                                expectedFrameCount = clipRange.frameCount,
+                                                ptsToleranceUs = toleranceUs,
+                                                allowEncoderResolutionFallback = exporter.lastExportUsedResolutionFallback,
+                                                allowHdrFallback = exporter.lastExportUsedHdrFallback,
+                                            )
+                                        } else {
+                                            VideoExportValidator.validate(
+                                                source = expectedSource,
+                                                output = outIndex,
+                                                ptsToleranceUs = toleranceUs,
+                                                allowEncoderResolutionFallback = exporter.lastExportUsedResolutionFallback,
+                                                allowHdrFallback = exporter.lastExportUsedHdrFallback,
+                                            )
+                                        }
                                     }
                                     val sizeMb = file.length().toDouble() / (1024.0 * 1024.0)
                                     exportState = VideoStudioExportState(
@@ -803,11 +1118,16 @@ internal fun VideoExportStudioSection(
                                     )
                                 } catch (_: CancellationException) {
                                     file.delete()
-                                } catch (_: Exception) {
+                                } catch (error: Exception) {
+                                    android.util.Log.w("OpenJumpExport", "Video studio export validation failed: ${error.message}")
                                     file.delete()
                                     exportState = VideoStudioExportState(
                                         phase = VideoStudioPhase.ERROR,
-                                        message = context.getString(R.string.selector_export_invalid_copy),
+                                        message = formatExportFailureForUi(
+                                            context,
+                                            context.getString(R.string.selector_export_invalid_copy),
+                                            error,
+                                        ),
                                     )
                                 }
                             }
@@ -823,15 +1143,24 @@ internal fun VideoExportStudioSection(
                         override fun onError(message: String, cause: Throwable?) {
                             exportState = VideoStudioExportState(
                                 phase = VideoStudioPhase.ERROR,
-                                message = context.getString(R.string.selector_export_start_error),
+                                message = formatExportFailureForUi(
+                                    context,
+                                    context.getString(R.string.selector_export_start_error),
+                                    cause,
+                                ),
                             )
                         }
                     },
                 )
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                android.util.Log.e("OpenJumpExport", "Video studio export failed to start", error)
                 exportState = VideoStudioExportState(
                     phase = VideoStudioPhase.ERROR,
-                    message = context.getString(R.string.selector_export_start_error),
+                    message = formatExportFailureForUi(
+                        context,
+                        context.getString(R.string.selector_export_start_error),
+                        error,
+                    ),
                 )
             }
         }
@@ -884,9 +1213,16 @@ internal fun VideoExportStudioSection(
                             .fillMaxSize()
                             .clip(ShapeTokens.large),
                     )
-                } else if (frameUnavailable) {
+                } else if (sourceUnavailable) {
                     Text(
                         text = stringResource(R.string.video_export_unavailable),
+                        style = OpenJumpTypes.Secondary,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(Spacing.md),
+                    )
+                } else if (frameUnavailable) {
+                    Text(
+                        text = stringResource(R.string.video_export_preview_cd),
                         style = OpenJumpTypes.Secondary,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(Spacing.md),
@@ -989,7 +1325,7 @@ internal fun VideoExportStudioSection(
                     onCheckedChange = { showTrajectory = it },
                     modifier = Modifier.testTag("video-studio-toggle-trajectory"),
                 )
-                if (showTrajectory && source.hudSpec.encoderReps.size >= 2) {
+                if (showTrajectory && source.hudSpec.encoderReps.size >= 2 && !repClipEnabled) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1009,6 +1345,191 @@ internal fun VideoExportStudioSection(
                             enabled = !exportState.isBusy,
                             label = { Text(stringResource(R.string.video_export_trajectory_full_set)) },
                             modifier = Modifier.testTag("video-studio-trajectory-full-set"),
+                        )
+                    }
+                }
+            }
+            if (repClipAvailable) {
+                ShareStudioDivider()
+                val fullSetDurationUs = cachedVideoIndex?.let { idx ->
+                    analyzedSetClipRange?.let { range ->
+                        idx.subRange(range.firstFrameIndex, range.lastFrameIndex).playbackDurationUs
+                    } ?: idx.playbackDurationUs
+                } ?: source.encoderSamples.takeIf { it.size >= 2 }?.let { samples ->
+                    (samples.last().sourcePtsUs - samples.first().sourcePtsUs).coerceAtLeast(0L)
+                }
+                val clipDurationUs = repClipSelection?.let { sel ->
+                    cachedVideoIndex?.let { idx ->
+                        VideoExportClipSelector.resolve(idx, sel)?.let { resolved ->
+                            idx.subRange(resolved.firstFrameIndex, resolved.lastFrameIndex).playbackDurationUs
+                        }
+                    } ?: (
+                        (sel.endPtsUs - sel.startPtsUs).coerceAtLeast(0L) +
+                            VideoExportClipSelector.PRE_ROLL_US +
+                            VideoExportClipSelector.POST_ROLL_US
+                        )
+                } ?: fullSetDurationUs
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = Spacing.lg, vertical = Spacing.sm),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.video_export_clip_scope_title),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        clipDurationUs?.takeIf { it > 0L }?.let { durUs ->
+                            Text(
+                                text = Formatting.usToClockMs(durUs),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.testTag("video-studio-range-duration"),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    ) {
+                        FilterChip(
+                            selected = !repClipEnabled,
+                            onClick = { repClipEnabled = false },
+                            enabled = !exportState.isBusy,
+                            label = {
+                                Text(
+                                    stringResource(
+                                        if (isTrimmedSet) {
+                                            R.string.video_export_trajectory_full_set
+                                        } else {
+                                            R.string.video_export_range_full
+                                        },
+                                    ),
+                                )
+                            },
+                            modifier = Modifier.testTag("video-studio-range-full"),
+                        )
+                        FilterChip(
+                            selected = repClipEnabled,
+                            onClick = {
+                                repClipEnabled = true
+                                if (selectedClipRepNumber == null || eligibleRepClips.none { it.repNumber == selectedClipRepNumber }) {
+                                    selectedClipRepNumber = bestRepClip?.repNumber
+                                }
+                            },
+                            enabled = !exportState.isBusy,
+                            label = {
+                                Text(
+                                    stringResource(
+                                        if (eligibleRepClips.size >= 2) {
+                                            R.string.video_export_range_choose_rep
+                                        } else {
+                                            R.string.video_export_range_best_rep
+                                        },
+                                    ),
+                                )
+                            },
+                            modifier = Modifier.testTag("video-studio-range-best-rep"),
+                        )
+                    }
+                    if (repClipEnabled) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .testTag("video-studio-rep-picker"),
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                        ) {
+                            eligibleRepClips.forEach { candidate ->
+                                val isBest = candidate.repNumber == bestRepClip?.repNumber
+                                val isSelected = repClipSelection?.repNumber == candidate.repNumber
+                                val mcvLabel = repSegmentsByNumber[candidate.repNumber]?.mcvLabel
+                                val chipLabel = buildString {
+                                    if (isBest) append("★ ")
+                                    append(source.hudSpec.repPrefix)
+                                    append(" ")
+                                    append(candidate.repNumber)
+                                    if (!mcvLabel.isNullOrBlank()) {
+                                        append(" · ")
+                                        append(mcvLabel)
+                                    }
+                                }
+                                FilterChip(
+                                    selected = isSelected,
+                                    onClick = { selectedClipRepNumber = candidate.repNumber },
+                                    enabled = !exportState.isBusy,
+                                    label = { Text(chipLabel) },
+                                    modifier = Modifier.testTag("video-studio-range-rep-${candidate.repNumber}"),
+                                )
+                            }
+                        }
+                    }
+                }
+            } else if (jumpClipAvailable) {
+                ShareStudioDivider()
+                val jumpClipDurationUs = if (activeJumpClipEnabled) {
+                    cachedVideoIndex?.let { idx ->
+                        jumpClipRange?.let { range ->
+                            idx.subRange(range.firstFrameIndex, range.lastFrameIndex).playbackDurationUs
+                        } ?: idx.playbackDurationUs
+                    } ?: jumpClipBounds?.let { (lo, hi) ->
+                        (hi - lo).coerceAtLeast(0L) +
+                            VideoExportClipSelector.JUMP_PRE_ROLL_US +
+                            VideoExportClipSelector.JUMP_POST_ROLL_US
+                    }
+                } else {
+                    cachedVideoIndex?.playbackDurationUs
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = Spacing.lg, vertical = Spacing.sm),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.video_export_clip_scope_title),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        jumpClipDurationUs?.takeIf { it > 0L }?.let { durUs ->
+                            Text(
+                                text = Formatting.usToClockMs(durUs),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.testTag("video-studio-range-duration"),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    ) {
+                        FilterChip(
+                            selected = jumpClipEnabled,
+                            onClick = { jumpClipEnabled = true },
+                            enabled = !exportState.isBusy,
+                            label = { Text(stringResource(R.string.video_export_range_jump_only)) },
+                            modifier = Modifier.testTag("video-studio-range-jump-only"),
+                        )
+                        FilterChip(
+                            selected = !jumpClipEnabled,
+                            onClick = { jumpClipEnabled = false },
+                            enabled = !exportState.isBusy,
+                            label = { Text(stringResource(R.string.video_export_range_full)) },
+                            modifier = Modifier.testTag("video-studio-range-jump-full"),
                         )
                     }
                 }
@@ -1042,7 +1563,7 @@ internal fun VideoExportStudioSection(
             }
             Button(
                 onClick = ::startExport,
-                enabled = hasAnyLayer && !frameUnavailable && !loadingFrame,
+                enabled = hasAnyLayer && !sourceUnavailable && !loadingFrame,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 52.dp)

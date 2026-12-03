@@ -13,6 +13,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import com.openjump.app.encoder.EncoderAnalyzer
 
 @RunWith(AndroidJUnit4::class)
 class EncoderDaoInstrumentedTest {
@@ -85,6 +86,150 @@ class EncoderDaoInstrumentedTest {
         samples = emptyList(),
         repetitions = emptyList(),
     )
+
+    @Test
+    fun encoderLoadCorrectionUpdatesOnlyTheLoadAndFeedsTheLvpInputs() = runBlocking {
+        val id = dao.save(simpleRecord("load-edit-fresh", "SQUAT", 60.0, 0.85, 100L))
+        dao.updateNotes(id, "Serie de aproximación")
+
+        assertEquals(1, dao.updateLoadKg(id, 90.0))
+
+        val reread = requireNotNull(dao.sessionWithData(id))
+        assertEquals(90.0, reread.session.loadKg, 0.0)
+        assertEquals("Serie de aproximación", reread.session.notes)
+        assertEquals(1L, reread.session.athleteId)
+        assertEquals("SQUAT", reread.session.exercise)
+        assertEquals(0.85, reread.session.bestMcv!!, 1e-9)
+        assertEquals(id, dao.sessionIdForKey("load-edit-fresh"))
+
+        // The athlete Flow keeps the same stable row id with the corrected load: no duplicate row.
+        val records = EncoderRepository(dao).athleteEncoderCandidates(1L).first()
+            .filter { it.exercise == "SQUAT" }
+        assertEquals(1, records.size)
+        assertEquals(id, records.single().sessionId)
+        assertEquals(90.0, records.single().loadKg, 0.0)
+        assertEquals(0.85, records.single().bestMcv, 1e-9)
+        // History/LVP read the corrected load as well.
+        assertEquals(1, dao.athleteEncoderStats(1L, "SQUAT", 90.0).count)
+        assertEquals(0, dao.athleteEncoderStats(1L, "SQUAT", 60.0).count)
+        assertEquals(1, dao.athleteEncoderEvolution(1L, "SQUAT", 90.0).size)
+    }
+
+    @Test
+    fun protocolLinkedSessionLoadCannotBeEdited() = runBlocking {
+        val record = simpleRecord("load-edit-linked", "SQUAT", 80.0, 0.70, 100L)
+        val id = dao.insertSession(record.session.copy(testingSessionId = 7L))
+        assertTrue(id > 0L)
+
+        assertEquals(0, dao.updateLoadKg(id, 100.0))
+        assertEquals(80.0, dao.sessionWithData(id)!!.session.loadKg, 0.0)
+    }
+
+    private fun sampleEntity(ordinal: Int, verticalM: Double) = EncoderSampleEntity(
+        sessionId = 0,
+        ordinal = ordinal,
+        frameIndex = ordinal,
+        sourcePtsUs = ordinal * 8_333L,
+        physicalTimeUs = ordinal * 8_333L,
+        rawPixelX = 20.0,
+        rawPixelY = 30.0 + ordinal,
+        rawMetricX = 0.0,
+        rawMetricY = verticalM,
+        smoothedMetricX = 0.0,
+        smoothedMetricY = verticalM,
+        velocityXMps = 0.0,
+        velocityYMps = 0.5,
+        confidence = 0.9,
+        trackingStatus = "TRACKING",
+        observationKind = "MEASURED",
+        fitResidualM = 0.001,
+        gapBeforeUs = null,
+    )
+
+    private fun repetitionEntity(ordinal: Int, mcv: Double, rom: Double) = PersistableEncoderRepetition(
+        repetition = EncoderRepetitionEntity(
+            sessionId = 0,
+            ordinal = ordinal,
+            startSample = 0,
+            endSample = 1,
+            eccentricStartSample = 0,
+            eccentricEndSample = 0,
+            concentricStartSample = 1,
+            concentricEndSample = 1,
+            quality = "VALID",
+            reasons = "",
+        ),
+        metrics = listOf(
+            EncoderRepMetricEntity(0, "MCV", mcv, "METER_PER_SECOND", "VALID", null),
+            EncoderRepMetricEntity(0, "ROM", rom, "METER", "VALID", null),
+        ),
+    )
+
+    @Test
+    fun repetitionRemovalReplacesOnlyTheRepetitionTreeAndTheSummary() = runBlocking {
+        val record = PersistableEncoderSession(
+            session = simpleRecord("rep-removal", "SQUAT", 100.0, 0.9, 123L).session.copy(
+                videoUri = "content://encoder/remove",
+                notes = "nota previa",
+                totalRepetitions = 3,
+                validRepetitions = 3,
+            ),
+            samples = listOf(sampleEntity(0, 0.0), sampleEntity(1, 0.4)),
+            repetitions = listOf(
+                repetitionEntity(0, mcv = 0.9, rom = 0.40),
+                repetitionEntity(1, mcv = 0.6, rom = 0.40),
+                repetitionEntity(2, mcv = 0.5, rom = 0.40),
+            ),
+        )
+        val repository = EncoderRepository(dao)
+        val id = dao.save(record)
+        val stored = requireNotNull(repository.sessionById(id))
+        val beforeSamples = requireNotNull(dao.sessionWithData(id)).samples
+
+        // Unique (sessionId, ordinal) forces a renumbering: 1->0 and 2->1 cannot be updated in place.
+        val corrected = EncoderAnalyzer.removeRepetition(stored.analysis, ordinal = 0)
+        assertTrue(repository.replaceRepetitions(id, corrected))
+
+        val reread = requireNotNull(dao.sessionWithData(id))
+        assertEquals(2, reread.repetitions.size)
+        assertEquals(listOf(0, 1), reread.repetitions.map { it.repetition.ordinal }.sorted())
+        assertEquals(2, reread.session.totalRepetitions)
+        assertEquals(2, reread.session.validRepetitions)
+        assertEquals(0.6, reread.session.bestMcv!!, 1e-9)
+        assertEquals(100.0 * (0.6 - 0.5) / 0.6, reread.session.setVelocityLoss!!, 1e-9)
+        // Exactly one recalculated velocity-loss metric per surviving repetition: no duplicates.
+        val metrics = reread.repetitions.flatMap { it.metrics }
+        assertEquals(2, metrics.count { it.key == "VELOCITY_LOSS" })
+        assertEquals(2, metrics.count { it.key == "MCV" })
+        // Session identity, load, notes, athlete, media and every sample row are untouched.
+        assertEquals("rep-removal", reread.session.sessionKey)
+        assertEquals(100.0, reread.session.loadKg, 0.0)
+        assertEquals("nota previa", reread.session.notes)
+        assertEquals(1L, reread.session.athleteId)
+        assertEquals(123L, reread.session.dateTime)
+        assertEquals("content://encoder/remove", reread.session.videoUri)
+        assertEquals(beforeSamples, reread.samples)
+        assertEquals(id, dao.sessionIdForKey("rep-removal"))
+
+        // Removing every repetition persists an empty result; the session itself is kept.
+        var empty = corrected
+        while (empty.repetitions.isNotEmpty()) {
+            empty = EncoderAnalyzer.removeRepetition(empty, empty.repetitions.first().ordinal)
+        }
+        assertTrue(repository.replaceRepetitions(id, empty))
+        val emptied = requireNotNull(dao.sessionWithData(id))
+        assertTrue(emptied.repetitions.isEmpty())
+        assertEquals(beforeSamples, emptied.samples)
+        assertEquals(0, emptied.session.totalRepetitions)
+        assertEquals(0, emptied.session.validRepetitions)
+        assertNull(emptied.session.bestMcv)
+        assertNull(emptied.session.setVelocityLoss)
+        assertEquals("nota previa", emptied.session.notes)
+        // LVP/history candidates read back zero rows for a session without valid repetitions.
+        assertEquals(0, dao.athleteEncoderRecordCandidates(1L).first().count { it.sessionId == id })
+        assertEquals(0, dao.athleteEncoderStats(1L, "SQUAT", 100.0).count)
+        assertTrue(!repository.replaceRepetitions(id + 999L, empty))
+    }
 
     @Test
     fun encoderSeriesSeparateExerciseAndLoadWithStrictTolerance() = runBlocking {

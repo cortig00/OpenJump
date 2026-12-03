@@ -21,12 +21,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -76,6 +81,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -87,17 +93,24 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.util.UnstableApi
 import com.openjump.app.R
 import com.openjump.app.OpenJumpApp
+import com.openjump.app.ui.components.PlateDiameterRulerSheet
 import com.openjump.app.data.anthropometricsSnapshotFor
 import com.openjump.app.encoder.EncoderDraft
+import com.openjump.app.math.ProtocolCalculator
 import com.openjump.app.protocol.EventKey
 import com.openjump.app.protocol.EventMark
 import com.openjump.app.protocol.EventType
 import com.openjump.app.protocol.HorizontalJumpStage
 import com.openjump.app.protocol.MeasurementDraft
 import com.openjump.app.protocol.MeasurementSide
+import com.openjump.app.protocol.MetricKey
 import com.openjump.app.protocol.ProtocolId
+import com.openjump.app.protocol.ProtocolResult
 import com.openjump.app.protocol.VideoSource
 import com.openjump.app.settings.EncoderSettings
+import com.openjump.app.settings.HorizontalDistanceUnit
+import com.openjump.app.settings.ShortLengthUnit
+import com.openjump.app.settings.UnitProfile
 import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.tracking.TrackingFrameResult
 import com.openjump.app.tracking.VideoPresentationGeometry
@@ -107,7 +120,6 @@ import com.openjump.app.ui.MeasurementFormatting
 import com.openjump.app.ui.MeasurementQuantity
 import com.openjump.app.ui.UnitAwareNumericInputState
 import com.openjump.app.ui.currentAppLocale
-import com.openjump.app.ui.components.JumpFlowProgress
 import com.openjump.app.ui.components.JumpFlowStep
 import com.openjump.app.ui.components.OpenJumpTopAppBar
 import com.openjump.app.ui.components.ProtocolFeedbackBanner
@@ -117,8 +129,10 @@ import com.openjump.app.ui.athletes.PersonalRecordFeedbackBanner
 import com.openjump.app.ui.components.ProtocolFeedbackLevel
 import com.openjump.app.ui.components.QuickAthletePicker
 import com.openjump.app.ui.components.VideoPreparationOverlay
+import com.openjump.app.ui.components.VideoSourceInfoAction
 import com.openjump.app.ui.components.VideoSourceInfoRow
 import com.openjump.app.ui.components.remainingVideoPreparationFeedbackDelayMs
+import java.util.Locale
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.titleResource
@@ -376,8 +390,15 @@ fun FrameSelectorScreen(
         encoderDraftPresent = encoderDraft != null,
     )
     // Estado visual por FUENTE, nunca por fotograma: avanzar/retroceder dentro del mismo vídeo
-    // conserva el encuadre y cambiar de vídeo o de protocolo vuelve a 1x centrado. No se persiste.
-    var jumpFitZoomState by remember(videoUri, draft?.protocolId) { mutableStateOf(CropViewportState()) }
+    // conserva el encuadre y cambiar de vídeo, protocolo o sesión de encoder vuelve a 1x centrado.
+    var jumpFitZoomState by remember(videoUri, draft?.protocolId, encoderDraft?.sessionKey) {
+        mutableStateOf(CropViewportState())
+    }
+    LaunchedEffect(trackingState.phase) {
+        if (trackingState.phase == TrackingPhase.PROCESSING && jumpFitZoomState != CropViewportState()) {
+            jumpFitZoomState = CropViewportState()
+        }
+    }
     val reviewActive = plateDetectionState.phase == PlateDetectionPhase.REVIEW
     // Review uses a synchronous effective viewport so the PlayerView and mapper
     // cannot expose one composition of the previous CROP transform. The user's
@@ -435,12 +456,28 @@ fun FrameSelectorScreen(
         }
     }
     // Guardas de seguridad de ESTA rama: botones y gesto exigen fuente real, fotograma ya
-    // renderizado, índice y mapper válidos, además de los gates heredados (carga, tracking,
-    // exportación y revisión). Las demás ramas conservan exactamente sus propias guardas.
-    val jumpFitZoomControlsEnabled = jumpFitZoomEligible && framingEnabled &&
+    // renderizado, índice y mapper válidos, además de los gates heredados (carga, tracking y
+    // exportación). En FIT zoom el modo REVIEW también permite ampliar para afinar el disco.
+    val jumpFitZoomControlsEnabled = jumpFitZoomEligible && !loading && !trackingState.isBusy &&
+        !plateDetectionState.isBusy && !exportState.blocksViewer &&
         player != null && hasVideoIndex && videoUri != null &&
         coordinateMapper != null && displayState.canMark
     val jumpFitZoomGestureEnabled = jumpFitZoomControlsEnabled
+    val basePlateMapper = remember(index, videoViewport) {
+        val frameIndex = index
+        if (frameIndex != null && frameIndex.width > 0 && frameIndex.height > 0 &&
+            videoViewport.width > 0 && videoViewport.height > 0
+        ) {
+            VideoCoordinateMapper(
+                video = VideoPresentationGeometry.fromEncoded(
+                    frameIndex.width,
+                    frameIndex.height,
+                    frameIndex.rotationDegrees,
+                ),
+                viewport = ViewportSize(videoViewport.width.toDouble(), videoViewport.height.toDouble()),
+            )
+        } else null
+    }
     val jumpFitZoomGeometry = remember(index) {
         index?.takeIf { it.width > 0 && it.height > 0 }?.let {
             VideoPresentationGeometry.fromEncoded(it.width, it.height, it.rotationDegrees)
@@ -471,10 +508,10 @@ fun FrameSelectorScreen(
             delta = delta,
         )
     }
-    val reviewMapperReady = isPlateReviewMapperReady(plateDetectionState.phase, coordinateMapper)
-    val plateProposalVisibleInViewport = coordinateMapper?.let { mapper ->
+    val reviewMapperReady = isPlateReviewMapperReady(plateDetectionState.phase, basePlateMapper)
+    val plateProposalVisibleInViewport = basePlateMapper?.let { mapper ->
         plateDetectionState.proposal?.let { proposal ->
-            mapper.isPlateCircleVisible(proposal.center, proposal.diameterPx, proposal.angleRadians)
+            mapper.isPlateEllipseVisible(proposal.center, proposal.diameterPx, proposal.minorAxisPx, proposal.angleRadians)
         }
     } == true
     val reviewPolicy = EncoderReviewPolicy.resolve(
@@ -668,15 +705,6 @@ fun FrameSelectorScreen(
             }
             bilateralSession?.let { session ->
                 val currentSide = session.currentSide
-                // Los dos lados se marcan sobre el mismo video: se dice de forma
-                // persistente para que nadie reimporte ni dude al volver a marcar.
-                // Ver F-030.
-                Text(
-                    stringResource(R.string.bilateral_same_video_hint),
-                    style = OpenJumpTypes.Secondary,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = Spacing.xs),
-                )
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
                     MeasurementSide.entries.forEach { side ->
                         val count = session.completedCount(side)
@@ -718,7 +746,8 @@ fun FrameSelectorScreen(
                 Spacer(Modifier.height(Spacing.sm))
             }
     }
-    val analysisVideoPane: @Composable (Modifier) -> Unit = { paneModifier ->
+    val videoFps = index?.detectedFps?.takeIf { it > 0 }?.toDouble()
+    val analysisVideoPane: @Composable (Modifier, Boolean) -> Unit = { paneModifier, showFloatingTransport ->
         Box(
             modifier = paneModifier
                 .background(Color.Black)
@@ -752,6 +781,95 @@ fun FrameSelectorScreen(
                         onRefreshFrame = viewModel::refreshCurrentFrame,
                         modifier = Modifier.fillMaxSize(),
                     )
+                    if (isEncoder) {
+                        coordinateMapper?.let { mapper ->
+                            accessibleCursor?.let { cursor ->
+                                AccessibleVideoPointOverlay(mapper, cursor)
+                            }
+                            val assistedPlateTap = plateDetectionState.acceptsAssistedTap
+                            val manualTargetTap = targetSelectionEnabled
+                            if (plateProposalVisible) {
+                                plateDetectionState.proposal?.let { proposal ->
+                                    PlateCalibrationOverlay(
+                                        mapper = mapper,
+                                        proposal = proposal,
+                                        onGeometryChanged = viewModel::updatePlateProposal,
+                                        interactive = reviewActive && !plateDetectionState.confirming,
+                                        modifier = Modifier.fillMaxSize().zIndex(2f),
+                                        onEllipseChanged = viewModel::updatePlateEllipse,
+                                        onEllipseRotatedChanged = viewModel::updatePlateEllipse,
+                                    )
+                                }
+                            }
+                            TrackingOverlay(
+                                mapper = mapper,
+                                current = currentTrackingResult,
+                                recent = recentTrackingResults,
+                                trackingPhase = trackingState.phase,
+                                plateDetection = plateDetectionState.detection.takeUnless { reviewActive },
+                                selectionEnabled = markingEnabled && navigationEnabled &&
+                                    (canResumeAfterLossHere ||
+                                        (!reviewActive && !reviewPolicy.visible && (assistedPlateTap || manualTargetTap))),
+                                onTargetSelected = when {
+                                    canResumeAfterLossHere -> { point ->
+                                        resumeAfterLossActive = false
+                                        viewModel.resumeTrackingAfterLoss(point)
+                                    }
+                                    assistedPlateTap -> viewModel::detectPlateNear
+                                    else -> viewModel::selectTrackingTarget
+                                },
+                                modifier = Modifier.fillMaxSize(),
+                                trackedPerspective = if (trackingState.targetsPlate) encoderDraft?.calibration?.perspective else null,
+                            )
+                            val manualPlateCalibration = encoderDraft?.timingDecision != null &&
+                                encoderDraft?.calibration == null &&
+                                (plateDetectionState.phase == PlateDetectionPhase.MANUAL ||
+                                    (plateDetectionState.phase == PlateDetectionPhase.DETECTED &&
+                                        (plateDetectionState.detection?.autoCalibrationAccepted != true ||
+                                            plateDetectionState.manualCalibrationRequested)))
+                            if (manualPlateCalibration) {
+                                MetricCalibrationOverlay(
+                                    mapper = mapper,
+                                    pointA = encoderDraft?.calibrationPointA,
+                                    pointB = encoderDraft?.calibrationPointB,
+                                    enabled = markingEnabled,
+                                    onPoint = viewModel::markCalibrationPoint,
+                                    onMovePoint = viewModel::moveCalibrationPoint,
+                                    precisionReticles = true,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
+                    }
+                    if (isHorizontal && horizontalDraft != null) {
+                        coordinateMapper?.let { mapper ->
+                            accessibleCursor?.let { cursor ->
+                                AccessibleVideoPointOverlay(mapper, cursor)
+                            }
+                            if (horizontalDraft.calibration == null) {
+                                MetricCalibrationOverlay(
+                                    mapper = mapper,
+                                    pointA = horizontalDraft.calibrationPointA,
+                                    pointB = horizontalDraft.calibrationPointB,
+                                    enabled = markingEnabled,
+                                    onPoint = viewModel::markHorizontalCalibrationPoint,
+                                    onMovePoint = viewModel::moveHorizontalCalibrationPoint,
+                                    precisionReticles = true,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else {
+                                HorizontalJumpOverlay(
+                                    mapper = mapper,
+                                    draft = horizontalDraft,
+                                    enabled = markingEnabled,
+                                    onPoint = viewModel::markHorizontalPoint,
+                                    onMoveStart = viewModel::moveHorizontalStartPoint,
+                                    onMoveLanding = viewModel::moveHorizontalLandingHeel,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                        }
+                    }
                 }
             } else {
                 AnalysisVideoSurface(
@@ -763,9 +881,8 @@ fun FrameSelectorScreen(
                 )
             }
             coordinateMapper?.let { mapper ->
-                // Visual target tracking belongs to the linear encoder flow only.
-                // Jump protocols use event marks or their dedicated horizontal-point overlay.
-                if (isEncoder || isHorizontal) {
+                // Non-fitZoom fallback only; active fit-zoom branches render overlays inside JumpFitZoomGestureArena.
+                if (isEncoder && !jumpFitZoomEligible) {
                     accessibleCursor?.let { cursor ->
                         AccessibleVideoPointOverlay(mapper, cursor)
                     }
@@ -779,6 +896,8 @@ fun FrameSelectorScreen(
                                 onGeometryChanged = viewModel::updatePlateProposal,
                                 interactive = reviewActive && !plateDetectionState.confirming,
                                 modifier = Modifier.fillMaxSize().zIndex(2f),
+                                onEllipseChanged = viewModel::updatePlateEllipse,
+                                onEllipseRotatedChanged = viewModel::updatePlateEllipse,
                             )
                         }
                     }
@@ -800,9 +919,11 @@ fun FrameSelectorScreen(
                             else -> viewModel::selectTrackingTarget
                         },
                         modifier = Modifier.fillMaxSize(),
+                        trackedPerspective = if (trackingState.targetsPlate) encoderDraft?.calibration?.perspective else null,
                     )
                 }
-                val manualPlateCalibration = isEncoder && encoderDraft?.timingDecision != null &&
+                val manualPlateCalibration = isEncoder && !jumpFitZoomEligible &&
+                    encoderDraft?.timingDecision != null &&
                     encoderDraft?.calibration == null &&
                     (plateDetectionState.phase == PlateDetectionPhase.MANUAL ||
                         (plateDetectionState.phase == PlateDetectionPhase.DETECTED &&
@@ -815,10 +936,15 @@ fun FrameSelectorScreen(
                         pointB = encoderDraft?.calibrationPointB,
                         enabled = markingEnabled,
                         onPoint = viewModel::markCalibrationPoint,
+                        onMovePoint = viewModel::moveCalibrationPoint,
+                        precisionReticles = true,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
-                if (isHorizontal && horizontalDraft != null) {
+                if (isHorizontal && !jumpFitZoomEligible && horizontalDraft != null) {
+                    accessibleCursor?.let { cursor ->
+                        AccessibleVideoPointOverlay(mapper, cursor)
+                    }
                     if (horizontalDraft.calibration == null) {
                         MetricCalibrationOverlay(
                             mapper = mapper,
@@ -826,6 +952,8 @@ fun FrameSelectorScreen(
                             pointB = horizontalDraft.calibrationPointB,
                             enabled = markingEnabled,
                             onPoint = viewModel::markHorizontalCalibrationPoint,
+                            onMovePoint = viewModel::moveHorizontalCalibrationPoint,
+                            precisionReticles = true,
                             modifier = Modifier.fillMaxSize(),
                         )
                     } else {
@@ -834,6 +962,8 @@ fun FrameSelectorScreen(
                             draft = horizontalDraft,
                             enabled = markingEnabled,
                             onPoint = viewModel::markHorizontalPoint,
+                            onMoveStart = viewModel::moveHorizontalStartPoint,
+                            onMoveLanding = viewModel::moveHorizontalLandingHeel,
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -1003,8 +1133,7 @@ fun FrameSelectorScreen(
                 )
             }
             if (hasVideoIndex && !isCropFraming) {
-                // Frame + PTS time only: the effective PTS rate lives in the
-                // shared source row below, so the FPS text is not duplicated here.
+                // Frame + PTS time only: the effective PTS rate lives in the TopAppBar info action.
                 val frameLabel = when {
                     dragIndex != null -> stringResource(R.string.selector_target_frame, displayIndex, frameCount)
                     displayState.isPlaying -> stringResource(R.string.selector_playing_frame, displayIndex, frameCount)
@@ -1012,21 +1141,41 @@ fun FrameSelectorScreen(
                     else -> stringResource(R.string.selector_frame, displayIndex, frameCount)
                 }
                 VideoInfoChip(
-                    text = "$frameLabel · ${timeLabel(displayIndex - 1)}",
+                    text = if (showFloatingTransport) {
+                        timeLabel(displayIndex - 1)
+                    } else {
+                        "$frameLabel · ${timeLabel(displayIndex - 1)}"
+                    },
                     modifier = Modifier
-                        .align(Alignment.BottomStart)
+                        .align(if (showFloatingTransport) Alignment.TopStart else Alignment.BottomStart)
                         .padding(8.dp)
+                        .zIndex(2f),
+                )
+            }
+            if (showFloatingTransport && hasVideoIndex && !isCropFraming && !terminalErrorWithoutIndex) {
+                FloatingVideoTransportOverlay(
+                    isPlaying = displayState.isPlaying,
+                    enabled = navigationEnabled,
+                    onPreviousFrame = { viewModel.stepFrames(-1) },
+                    onTogglePlayback = viewModel::togglePlayback,
+                    onNextFrame = { viewModel.stepFrames(1) },
+                    fps = videoFps,
+                    onStepFrames = viewModel::stepFrames,
+                    containerTag = "jump-floating-transport",
+                    playTag = "jump-floating-play",
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = Spacing.sm)
                         .zIndex(2f),
                 )
             }
 
         }
     }
-    val analysisControlsPane: @Composable () -> Unit = {
-        // Compact secondary source row: encoded resolution, effective PTS rate
-        // and real file size, with declared details on demand. Below the
-        // viewport, never over the video; hidden while indexing.
-        if (hasVideoIndex && videoUri != null) {
+    val analysisControlsPane: @Composable (Boolean) -> Unit = { showFloatingTransport ->
+        // Source metadata lives in the TopAppBar `ℹ` action for jumps; keep the legacy row only
+        // for non-jump fallback flows that do not render the TopAppBar info icon.
+        if (hasVideoIndex && videoUri != null && !isTemporalJump && !isHorizontal) {
             Spacer(Modifier.height(Spacing.xs))
             VideoSourceInfoRow(
                 videoUri = videoUri?.toString(),
@@ -1046,8 +1195,12 @@ fun FrameSelectorScreen(
         }
 
         error?.takeUnless { terminalErrorWithoutIndex }?.let {
-            Spacer(Modifier.height(8.dp))
-            Surface(color = MaterialTheme.colorScheme.errorContainer) {
+            Spacer(Modifier.height(Spacing.xs))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = ShapeTokens.medium,
+                color = MaterialTheme.colorScheme.errorContainer,
+            ) {
                 Text(
                     it,
                     Modifier.padding(12.dp),
@@ -1057,54 +1210,44 @@ fun FrameSelectorScreen(
         }
         // Timing quality warnings appear on affected repetitions after analysis,
         // rather than inferring repetition quality from the video index alone.
-        Spacer(Modifier.height(Spacing.md))
+        if (!showFloatingTransport) {
+            Spacer(Modifier.height(Spacing.sm))
+        }
 
         if (!terminalErrorWithoutIndex) {
             // ── Timeline temporal por PTS ───────────────────────────────────────
             if (frameCount > 1 && timelineMapper != null) {
-            SportsTimeline(
-                mapper = timelineMapper,
-                selectedIndex = labelIndex,
-                selectedTimeLabel = timeLabel(labelIndex),
-                enabled = navigationEnabled,
-                markers = timelineMarkers,
-                onPreviewFrame = { dragIndex = it },
-                onScrubStart = viewModel::beginScrubbing,
-                onScrubToFrame = viewModel::scrubToFrame,
-                onScrubEnd = viewModel::endScrubbing,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(stringResource(R.string.selector_timeline_start), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(stringResource(R.string.selector_timeline_end), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                SportsTimeline(
+                    mapper = timelineMapper,
+                    selectedIndex = labelIndex,
+                    selectedTimeLabel = timeLabel(labelIndex),
+                    enabled = navigationEnabled,
+                    markers = timelineMarkers,
+                    onPreviewFrame = { dragIndex = it },
+                    onScrubStart = viewModel::beginScrubbing,
+                    onScrubToFrame = viewModel::scrubToFrame,
+                    onScrubEnd = viewModel::endScrubbing,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
-        }
 
-        if (hasVideoIndex) {
-            Spacer(Modifier.height(8.dp))
+            if (hasVideoIndex && !showFloatingTransport) {
+                Spacer(Modifier.height(Spacing.xs))
 
-            VideoTransportControls(
-                isPlaying = displayState.isPlaying,
-                enabled = navigationEnabled,
-                onPreviousFrame = { viewModel.stepFrames(-1) },
-                onTogglePlayback = viewModel::togglePlayback,
-                onNextFrame = { viewModel.stepFrames(1) },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(Spacing.sm))
-            Text(
-                stringResource(R.string.selector_hold_frame_step),
-                modifier = Modifier.fillMaxWidth(),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
-
-            Spacer(Modifier.height(Spacing.md))
-        }
+                VideoTransportControls(
+                    isPlaying = displayState.isPlaying,
+                    enabled = navigationEnabled,
+                    onPreviousFrame = { viewModel.stepFrames(-1) },
+                    onTogglePlayback = viewModel::togglePlayback,
+                    onNextFrame = { viewModel.stepFrames(1) },
+                    fps = videoFps,
+                    onStepFrames = viewModel::stepFrames,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(Spacing.sm))
+            } else if (hasVideoIndex) {
+                Spacer(Modifier.height(Spacing.xs))
+            }
 
             // ── Flujo de eventos definido por el protocolo ─────────────────────
             if (requiredEvents.isNotEmpty()) {
@@ -1120,7 +1263,9 @@ fun FrameSelectorScreen(
                 )
             }
 
-            Spacer(Modifier.height(Spacing.lg))
+            if (!showFloatingTransport) {
+                Spacer(Modifier.height(Spacing.lg))
+            }
 
             when {
             isEncoder && encoderDraft != null -> EncoderControls(
@@ -1181,6 +1326,7 @@ fun FrameSelectorScreen(
                     onRecalibrate = AppSession::clearHorizontalCalibration,
                     onClearStart = AppSession::clearHorizontalStartPoint,
                     onClearLanding = AppSession::clearHorizontalLandingHeel,
+                    onJumpToStart = viewModel::jumpToHorizontalStart,
                     onJumpToLanding = viewModel::jumpToLanding,
                     onCompute = {
                         if (!resultNavigationInFlight) {
@@ -1189,6 +1335,7 @@ fun FrameSelectorScreen(
                             onCompute()
                         }
                     },
+                    showInlineComputeButton = false,
                     modifier = Modifier.bringIntoViewRequester(horizontalPanelRequester),
                 )
                 AccessibleVideoPointControls(
@@ -1273,17 +1420,12 @@ fun FrameSelectorScreen(
                         }
 
                         isTemporalJump || isHorizontal -> {
-                            Text(
-                                stringResource(
-                                    R.string.selector_mark_flow_progress,
-                                    3,
-                                    4,
-                                    stringResource(R.string.jump_flow_mark),
-                                ),
-                                modifier = Modifier.padding(end = Spacing.sm),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                style = MaterialTheme.typography.labelMedium,
-                            )
+                            if (hasVideoIndex && videoUri != null) {
+                                VideoSourceInfoAction(
+                                    videoUri = videoUri?.toString(),
+                                    index = index,
+                                )
+                            }
                         }
                     }
                 },
@@ -1300,9 +1442,45 @@ fun FrameSelectorScreen(
                         }
                     },
                     enabled = reviewPolicy.canAnalyze && !resultNavigationInFlight,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.md, vertical = Spacing.xs).heightIn(min = 54.dp),
+                    modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = Spacing.md, vertical = Spacing.xs).heightIn(min = 54.dp),
                 ) { Text(stringResource(R.string.selector_analyze_trajectory)) }
+            } else if (isHorizontal && horizontalDraft != null && horizontalDraft.stage == HorizontalJumpStage.COMPLETE && !terminalErrorWithoutIndex) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    tonalElevation = 3.dp,
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = Spacing.md, vertical = Spacing.xs),
+                    ) {
+                        Button(
+                            onClick = {
+                                if (!resultNavigationInFlight) {
+                                    resultNavigationInFlight = true
+                                    viewModel.pausePlayback()
+                                    onCompute()
+                                }
+                            },
+                            enabled = horizontalDraft.validationIssue() == null && !resultNavigationInFlight,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                        ) {
+                            Text(
+                                stringResource(
+                                    seriesPresentation.computeResource,
+                                    *seriesPresentation.computeArgs.toTypedArray(),
+                                ),
+                            )
+                        }
+                    }
+                }
             } else if (!terminalErrorWithoutIndex) {
+                val unitProfile = LocalUnitSystem.current
+                val locale = currentAppLocale()
+                val jumpPreviewLabel = remember(draft, unitProfile, locale) {
+                    computeJumpPreviewLabel(draft, unitProfile, locale)
+                }
                 JumpMarkingActionBar(
                     action = effectiveMarkingAction,
                     seriesPresentation = seriesPresentation,
@@ -1314,7 +1492,8 @@ fun FrameSelectorScreen(
                             onCompute()
                         }
                     },
-                    contextText = screenSubtitle,
+                    contextText = null,
+                    previewLabel = jumpPreviewLabel,
                 )
             }
         },
@@ -1326,15 +1505,18 @@ fun FrameSelectorScreen(
         BoxWithConstraints(
             modifier = Modifier.fillMaxSize().padding(contentPadding),
         ) {
+            val layoutMode = AnalysisLayout.forDimensions(maxWidth.value, maxHeight.value)
+            val fixedPortraitJump = layoutMode == AnalysisLayoutMode.PORTRAIT && (isTemporalJump || isHorizontal)
             AnalysisPaneLayout(
-                mode = AnalysisLayout.forDimensions(maxWidth.value, maxHeight.value),
+                mode = layoutMode,
                 aspectRatio = presentationAspectRatio,
                 portraitScrollState = screenScrollState,
                 landscapeControlsScrollState = landscapeControlsScrollState,
                 controlsScrollEnabled = !effectiveIsCropFraming,
                 header = analysisHeaderPane,
-                video = analysisVideoPane,
-                controls = analysisControlsPane,
+                video = { paneModifier -> analysisVideoPane(paneModifier, fixedPortraitJump) },
+                controls = { analysisControlsPane(fixedPortraitJump) },
+                fixedPortraitVideo = fixedPortraitJump,
             )
         }
     }
@@ -1706,6 +1888,7 @@ internal fun PlateDiameterSummary(
     enabled: Boolean,
     onChange: (Double) -> Unit,
     valueStyle: androidx.compose.ui.text.TextStyle = MaterialTheme.typography.bodyLarge,
+    compact: Boolean = false,
 ) {
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
@@ -1718,90 +1901,77 @@ internal fun PlateDiameterSummary(
         locale,
     )
     var dialogOpen by remember(draft.sessionKey) { mutableStateOf(false) }
-    Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(stringResource(R.string.selector_plate_diameter_summary), style = MaterialTheme.typography.labelMedium)
-            Text(
-                "$displayValue ${displayUnit.symbol}",
-                style = valueStyle,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
-        TextButton(
-            onClick = { dialogOpen = true },
-            enabled = enabled,
-            modifier = Modifier.heightIn(min = 48.dp),
-        ) { Text(stringResource(R.string.selector_plate_diameter_change)) }
-    }
-    if (dialogOpen) {
-        var input by rememberSaveable(draft.sessionKey, stateSaver = UnitAwareNumericInputState.Saver) {
-            mutableStateOf(UnitAwareNumericInputState.initial(displayValue, unitSystem, draft.sessionPlateDiameterCm))
-        }
-        LaunchedEffect(unitSystem) {
-            input = UnitAwareNumericInputState.rebase(input, unitSystem, quantity, locale)
-        }
-        val text = input.text
-        val value = UnitAwareNumericInputState.canonical(input, quantity, locale, unitSystem)
-        val inputInvalid = UnitAwareNumericInputState.hasInvalidCurrentValue(input, quantity, locale)
-        val valid = !input.requiresReview && !inputInvalid && value?.let(EncoderSettings::isValidPlateDiameterCm) == true
-        val changed = value != null && value != draft.sessionPlateDiameterCm
-        val rangeDecimals = MeasurementFormatting.unit(quantity, unitSystem).decimals
-        val minimum = MeasurementFormatting.format(
-            EncoderSettings.MINIMUM_PLATE_DIAMETER_CM,
-            quantity,
-            unitSystem,
-            locale,
-            decimals = rangeDecimals,
-        )
-        val maximum = MeasurementFormatting.format(
-            EncoderSettings.MAXIMUM_PLATE_DIAMETER_CM,
-            quantity,
-            unitSystem,
-            locale,
-            decimals = rangeDecimals,
-        )
-        AlertDialog(
-            onDismissRequest = { dialogOpen = false },
-            title = { Text(stringResource(R.string.selector_plate_diameter_dialog_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                    Text(stringResource(R.string.selector_plate_diameter_dialog_body))
-                    OutlinedTextField(
-                        value = text,
-                        onValueChange = { value -> input = UnitAwareNumericInputState.edited(value, unitSystem, quantity, locale) },
-                        label = { Text(stringResource(R.string.selector_plate_diameter)) },
-                        suffix = { Text(displayUnit.symbol) },
-                        singleLine = true,
-                        isError = input.requiresReview || inputInvalid || text.isNotBlank() && !valid,
-                        supportingText = when {
-                            input.requiresReview -> { { Text(stringResource(R.string.unit_input_review_required)) } }
-                            inputInvalid -> { { Text(stringResource(R.string.unit_input_invalid)) } }
-                            text.isNotBlank() && !valid -> { { Text(stringResource(R.string.settings_plate_range_error_values, minimum, maximum)) } }
-                            else -> null
-                        },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                        modifier = Modifier.fillMaxWidth(),
+    if (compact) {
+        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            Surface(
+                onClick = { dialogOpen = true },
+                enabled = enabled,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = CircleShape,
+                modifier = Modifier.heightIn(min = 40.dp).testTag("reference-plate-diameter-chip"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.selector_plate_diameter_summary),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "$displayValue ${displayUnit.symbol}",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = "·",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                    )
+                    Text(
+                        text = stringResource(R.string.selector_plate_diameter_change),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.primary,
                     )
                 }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onChange(requireNotNull(value))
-                        dialogOpen = false
-                    },
-                    enabled = valid && changed,
-                    modifier = Modifier.heightIn(min = 48.dp),
-                ) { Text(stringResource(R.string.common_apply)) }
-            },
-            dismissButton = {
-                TextButton(onClick = { dialogOpen = false }, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(stringResource(R.string.common_cancel))
-                }
+            }
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.selector_plate_diameter_summary), style = MaterialTheme.typography.labelMedium)
+                Text(
+                    "$displayValue ${displayUnit.symbol}",
+                    style = valueStyle,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            TextButton(
+                onClick = { dialogOpen = true },
+                enabled = enabled,
+                modifier = Modifier.heightIn(min = 48.dp),
+            ) { Text(stringResource(R.string.selector_plate_diameter_change)) }
+        }
+    }
+    if (dialogOpen) {
+        PlateDiameterRulerSheet(
+            title = stringResource(R.string.selector_plate_diameter_dialog_title),
+            initialCanonicalCm = draft.sessionPlateDiameterCm,
+            unitProfile = unitSystem,
+            confirmLabel = stringResource(R.string.common_apply),
+            dismissLabel = stringResource(R.string.common_cancel),
+            onDismiss = { dialogOpen = false },
+            onConfirmCanonicalCm = { canonicalCm ->
+                onChange(canonicalCm)
+                dialogOpen = false
             },
         )
     }
@@ -1815,21 +1985,66 @@ internal fun ManualEncoderCalibration(
 ) {
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
-    val quantity = MeasurementQuantity.DISTANCE_M
-    val displayUnit = MeasurementFormatting.unit(quantity, unitSystem)
+    val longUnit = MeasurementFormatting.unit(MeasurementQuantity.DISTANCE_M, unitSystem)
+    val shortUnit = MeasurementFormatting.unit(MeasurementQuantity.SHORT_LENGTH_CM, unitSystem)
+    var useShortUnit by rememberSaveable(draft.sessionKey, title) { mutableStateOf(false) }
+    val activeQuantity = if (useShortUnit) MeasurementQuantity.SHORT_LENGTH_CM else MeasurementQuantity.DISTANCE_M
+    val displayUnit = if (useShortUnit) shortUnit else longUnit
     // P1 first use: explicit blank distance. No 0.45 m or diameter-derived preload;
     // confirmation stays disabled until the user enters a valid explicit value.
     var lengthInput by rememberSaveable(draft.sessionKey, title, stateSaver = UnitAwareNumericInputState.Saver) {
         mutableStateOf(UnitAwareNumericInputState.initial("", unitSystem, null))
     }
     LaunchedEffect(unitSystem) {
-        lengthInput = UnitAwareNumericInputState.rebase(lengthInput, unitSystem, quantity, locale)
+        lengthInput = UnitAwareNumericInputState.rebase(lengthInput, unitSystem, activeQuantity, locale)
     }
     var calibrationError by remember { mutableStateOf<String?>(null) }
     val lengthText = lengthInput.text
-    val length = UnitAwareNumericInputState.canonical(lengthInput, quantity, locale, unitSystem)
-    val lengthInvalid = UnitAwareNumericInputState.hasInvalidCurrentValue(lengthInput, quantity, locale)
-    Text(title, fontWeight = FontWeight.SemiBold)
+    val rawCanonical = UnitAwareNumericInputState.canonical(lengthInput, activeQuantity, locale, unitSystem)
+    val length = rawCanonical?.let { if (useShortUnit) it / 100.0 else it }
+    val lengthInvalid = UnitAwareNumericInputState.hasInvalidCurrentValue(lengthInput, activeQuantity, locale)
+    val likelyCentimetersInMeters = !useShortUnit &&
+        unitSystem.horizontalDistance == HorizontalDistanceUnit.METER &&
+        unitSystem.shortLength == ShortLengthUnit.CENTIMETER &&
+        length != null && length > 4.0 && length <= 400.0
+    fun switchUnit(targetShort: Boolean) {
+        if (targetShort == useShortUnit) return
+        val currentMeters = length
+        useShortUnit = targetShort
+        calibrationError = null
+        val targetQuantity = if (targetShort) MeasurementQuantity.SHORT_LENGTH_CM else MeasurementQuantity.DISTANCE_M
+        lengthInput = when {
+            currentMeters != null && currentMeters > 0.0 -> {
+                val targetCanonical = if (targetShort) currentMeters * 100.0 else currentMeters
+                val formatted = MeasurementFormatting.formatValue(targetCanonical, targetQuantity, unitSystem, locale)
+                UnitAwareNumericInputState.initial(formatted, unitSystem, targetCanonical)
+            }
+            lengthInput.text.isBlank() -> UnitAwareNumericInputState.initial("", unitSystem, null)
+            else -> UnitAwareNumericInputState.edited(lengthInput.text, unitSystem, targetQuantity, locale)
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(title, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(Spacing.sm))
+        Row(horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+            FilterChip(
+                selected = !useShortUnit,
+                onClick = { switchUnit(false) },
+                label = { Text(longUnit.symbol) },
+                modifier = Modifier.testTag("manual-unit-long"),
+            )
+            FilterChip(
+                selected = useShortUnit,
+                onClick = { switchUnit(true) },
+                label = { Text(shortUnit.symbol) },
+                modifier = Modifier.testTag("manual-unit-short"),
+            )
+        }
+    }
     Text(
         when {
             draft.calibrationPointA == null -> stringResource(R.string.selector_touch_reference_a)
@@ -1843,7 +2058,7 @@ internal fun ManualEncoderCalibration(
         val field: @Composable (Modifier) -> Unit = { modifier ->
             OutlinedTextField(
                 value = lengthText,
-                onValueChange = { value -> lengthInput = UnitAwareNumericInputState.edited(value, unitSystem, quantity, locale); calibrationError = null },
+                onValueChange = { value -> lengthInput = UnitAwareNumericInputState.edited(value, unitSystem, activeQuantity, locale); calibrationError = null },
                 // A blank, unfocused Material field hides its suffix; keep units visible in the label.
                 label = { Text("${stringResource(R.string.selector_length)} (${displayUnit.symbol})") },
                 suffix = { Text(displayUnit.symbol) },
@@ -1875,6 +2090,39 @@ internal fun ManualEncoderCalibration(
             field(Modifier.fillMaxWidth()); confirm(Modifier.fillMaxWidth())
         } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.sm), verticalAlignment = Alignment.CenterVertically) {
             field(Modifier.weight(1f)); confirm(Modifier)
+        }
+    }
+    val cmCandidate = length?.takeIf { likelyCentimetersInMeters }
+    if (cmCandidate != null) {
+        val largeLabel = MeasurementFormatting.format(cmCandidate, MeasurementQuantity.DISTANCE_M, unitSystem, locale)
+        val metersLabel = MeasurementFormatting.format(cmCandidate / 100.0, MeasurementQuantity.DISTANCE_M, unitSystem, locale)
+        val cmLabel = MeasurementFormatting.format(cmCandidate, MeasurementQuantity.SHORT_LENGTH_CM, unitSystem, locale)
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            shape = ShapeTokens.medium,
+            modifier = Modifier.fillMaxWidth().testTag("manual-cm-warning"),
+        ) {
+            Column(
+                Modifier.padding(horizontal = Spacing.md, vertical = Spacing.sm),
+                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+            ) {
+                Text(
+                    stringResource(R.string.encoder_reference_ab_large_warning, largeLabel, metersLabel),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+                TextButton(
+                    onClick = {
+                        val formattedCm = MeasurementFormatting.formatValue(cmCandidate, MeasurementQuantity.SHORT_LENGTH_CM, unitSystem, locale)
+                        useShortUnit = true
+                        lengthInput = UnitAwareNumericInputState.initial(formattedCm, unitSystem, cmCandidate)
+                        calibrationError = null
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp).testTag("manual-use-cm"),
+                ) {
+                    Text(stringResource(R.string.encoder_reference_ab_use_centimeters, cmLabel))
+                }
+            }
         }
     }
     calibrationError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
@@ -2209,6 +2457,43 @@ internal fun visibleTimelineMarks(draft: MeasurementDraft?): List<EventMark> {
         .sortedBy { it.ptsUs }
 }
 
+internal fun computeJumpPreviewLabel(
+    draft: MeasurementDraft?,
+    unitProfile: UnitProfile,
+    locale: Locale,
+): String? {
+    val active = draft ?: return null
+    if (active.protocolId == ProtocolId.HORIZONTAL || active.markingEvents.isEmpty()) return null
+    if (active.nextRequiredEvent() != null || active.validationError() != null) return null
+    val result = runCatching { ProtocolCalculator.compute(active) }.getOrNull() ?: return null
+    return formatJumpPreviewMetric(result, unitProfile, locale)
+}
+
+internal fun formatJumpPreviewMetric(
+    result: ProtocolResult,
+    unitProfile: UnitProfile,
+    locale: Locale,
+): String {
+    if (result.protocolId == ProtocolId.DROP_JUMP) {
+        val heightCm = result.secondaryMetrics.firstOrNull { it.key == MetricKey.HEIGHT_CM }?.value
+        val rsi = result.primaryMetric.value
+        val rsiText = String.format(locale, "%.2f", rsi)
+        return if (heightCm != null && heightCm.isFinite()) {
+            val heightText = MeasurementFormatting.format(heightCm, MeasurementQuantity.SHORT_LENGTH_CM, unitProfile, locale)
+            "~$heightText · RSI $rsiText"
+        } else {
+            "~RSI $rsiText"
+        }
+    }
+    val heightText = MeasurementFormatting.format(
+        result.primaryMetric.value,
+        MeasurementQuantity.SHORT_LENGTH_CM,
+        unitProfile,
+        locale,
+    )
+    return "~$heightText"
+}
+
 @Composable
 internal fun EventSection(
     markingEvents: List<EventType>,
@@ -2220,38 +2505,42 @@ internal fun EventSection(
     onJump: (EventType) -> Unit,
     onReplace: (EventType) -> Unit,
 ) {
-    Surface(
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-        shape = ShapeTokens.medium,
+        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
     ) {
-        Column(Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs)) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = Spacing.sm),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    stringResource(R.string.selector_events_title),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    stringResource(R.string.selector_events_count, completedEvents, markingEvents.size),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                stringResource(R.string.selector_events_title),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                stringResource(R.string.selector_events_count, completedEvents, markingEvents.size),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        val scrollable = markingEvents.size > 2
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (scrollable) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+        ) {
             markingEvents.forEachIndexed { index, type ->
-                if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 val mark = events[EventKey(type)]
                 val state = when {
                     mark != null -> EventRowState.MARKED
                     index == completedEvents -> EventRowState.NEXT
                     else -> EventRowState.PENDING
                 }
-                EventRow(
-                    ordinal = index + 1,
+                CompactEventPill(
                     label = labels.getValue(type),
                     state = state,
                     timeUs = mark?.ptsUs,
@@ -2259,6 +2548,7 @@ internal fun EventSection(
                     canReplace = canReplace,
                     onJump = { onJump(type) },
                     onReplace = { onReplace(type) },
+                    modifier = if (scrollable) Modifier.widthIn(min = 136.dp) else Modifier.weight(1f),
                 )
             }
         }
@@ -2266,8 +2556,7 @@ internal fun EventSection(
 }
 
 @Composable
-private fun EventRow(
-    ordinal: Int,
+private fun CompactEventPill(
     label: String,
     state: EventRowState,
     timeUs: Long?,
@@ -2275,68 +2564,98 @@ private fun EventRow(
     canReplace: Boolean,
     onJump: () -> Unit,
     onReplace: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val timestamp = timeUs?.let(Formatting::usToClockMs)
     val rowDescription = timestamp?.let {
         stringResource(R.string.selector_event_go_description, label, it)
     }
     val editDescription = stringResource(R.string.selector_event_change_description, label)
-    Row(
-        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    val containerColor = when (state) {
+        EventRowState.MARKED -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        EventRowState.NEXT -> MaterialTheme.colorScheme.surfaceContainerHigh
+        EventRowState.PENDING -> MaterialTheme.colorScheme.surfaceContainerLow
+    }
+    val border = when (state) {
+        EventRowState.NEXT -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f))
+        EventRowState.MARKED -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.30f))
+        EventRowState.PENDING -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+    }
+    Surface(
+        modifier = modifier.heightIn(min = 52.dp),
+        color = containerColor,
+        shape = ShapeTokens.medium,
+        border = border,
     ) {
-        Text(
-            if (state == EventRowState.MARKED) "✓" else ordinal.toString(),
-            modifier = Modifier.padding(horizontal = Spacing.xs),
-            color = if (state == EventRowState.MARKED) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            },
-            fontWeight = FontWeight.Bold,
-        )
         if (state == EventRowState.MARKED && timestamp != null) {
             Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .clickable(enabled = canJump, onClick = onJump)
-                    .semantics {
-                        contentDescription = rowDescription.orEmpty()
-                        role = Role.Button
-                    },
+                modifier = Modifier.padding(start = Spacing.sm),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text(label, style = MaterialTheme.typography.bodyMedium)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .clickable(enabled = canJump, onClick = onJump)
+                        .semantics {
+                            contentDescription = rowDescription.orEmpty()
+                            role = Role.Button
+                        },
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "✓",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                     Text(
-                        stringResource(R.string.selector_event_marked, timestamp),
-                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        timestamp,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
                     )
                 }
-                Text(
-                    stringResource(R.string.selector_event_go),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-            IconButton(
-                onClick = onReplace,
-                enabled = canReplace,
-                modifier = Modifier
-                    .size(48.dp)
-                    .semantics { contentDescription = editDescription },
-            ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_edit),
-                    contentDescription = null,
-                )
+                IconButton(
+                    onClick = onReplace,
+                    enabled = canReplace,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .semantics { contentDescription = editDescription },
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_edit),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         } else {
-            Column(Modifier.weight(1f)) {
-                Text(label, style = MaterialTheme.typography.bodyMedium)
+            Column(
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .padding(horizontal = Spacing.sm, vertical = Spacing.xs),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (state == EventRowState.NEXT) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 Text(
                     stringResource(
                         if (state == EventRowState.NEXT) {
@@ -2345,13 +2664,14 @@ private fun EventRow(
                             R.string.selector_event_pending
                         },
                     ),
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.labelSmall,
                     color = if (state == EventRowState.NEXT) {
                         MaterialTheme.colorScheme.primary
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     },
                     fontWeight = if (state == EventRowState.NEXT) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
                 )
             }
         }

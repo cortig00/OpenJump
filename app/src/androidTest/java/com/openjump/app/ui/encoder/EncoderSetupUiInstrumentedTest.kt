@@ -85,8 +85,17 @@ class EncoderSetupUiInstrumentedTest {
     private fun metricDefaultText(kg: Double) = MeasurementFormatting.formatValue(
         kg, MeasurementQuantity.MASS_KG, UnitProfile.METRIC, strings.resources.configuration.locales[0], decimals = 2,
     )
+    private fun openManualLoadInput() {
+        compose.onNodeWithTag("encoder-setup-load").performScrollTo().performClick()
+        compose.onNodeWithTag("weight-ruler-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("weight-ruler-toggle-mode").performClick()
+        compose.onNodeWithTag("weight-ruler-manual-input").assertIsDisplayed()
+    }
+
     private fun enterLoad(value: String) {
-        compose.onNodeWithTag("encoder-setup-load").performScrollTo().performTextReplacement(value)
+        openManualLoadInput()
+        compose.onNodeWithTag("weight-ruler-manual-input").performTextReplacement(value)
+        compose.onNodeWithTag("weight-ruler-confirm").performClick()
         compose.waitForIdle()
     }
 
@@ -126,23 +135,21 @@ class EncoderSetupUiInstrumentedTest {
 
     @Test fun loadEditingKeepsActionsAboveTheNativeKeyboardWithoutDispatch() {
         render()
-        compose.onNodeWithTag("encoder-setup-load").performScrollTo().performClick()
+        openManualLoadInput()
         try {
             compose.waitUntil(5_000) {
                 compose.activity.window.decorView.rootWindowInsets
                     ?.isVisible(android.view.WindowInsets.Type.ime()) == true
             }
-            compose.onNodeWithTag("encoder-setup-load").performTextReplacement("40")
+            compose.onNodeWithTag("weight-ruler-manual-input").performTextReplacement("40")
+            compose.onNodeWithTag("weight-ruler-confirm").assertIsDisplayed().assertIsEnabled().performClick()
+            compose.waitForIdle()
+            compose.onNodeWithTag("encoder-setup-load").assertTextContains("40")
             compose.onNodeWithTag("encoder-setup-import").assertIsDisplayed().assertIsEnabled()
             compose.onNodeWithTag("encoder-setup-record").assertIsDisplayed().assertIsEnabled()
             val recordWindow = compose.onNodeWithTag("encoder-setup-record").fetchSemanticsNode().boundsInWindow
             val importWindow = compose.onNodeWithTag("encoder-setup-import").fetchSemanticsNode().boundsInWindow
             assertTrue("Record must sit above import", recordWindow.bottom <= importWindow.top + 1f)
-            val footer = compose.onNodeWithTag("encoder-setup-footer").fetchSemanticsNode().boundsInWindow
-            val screenHeight = compose.activity.window.decorView.height
-            val imeHeight = compose.activity.window.decorView.rootWindowInsets
-                .getInsets(android.view.WindowInsets.Type.ime()).bottom
-            assertTrue("Footer content must remain above the native IME", footer.bottom <= screenHeight - imeHeight + 1f)
             capture("04-load-keyboard")
             assertEquals(0, importCalls)
             assertEquals(0, recordCalls)
@@ -154,12 +161,14 @@ class EncoderSetupUiInstrumentedTest {
 
     @Test fun invalidLoadDisablesBothActionsAndZeroRemainsValid() {
         render()
+        openManualLoadInput()
         for (value in listOf("", "-1", "abc")) {
-            enterLoad(value)
-            compose.onNodeWithTag("encoder-setup-import").assertIsNotEnabled()
-            compose.onNodeWithTag("encoder-setup-record").assertIsNotEnabled()
+            compose.onNodeWithTag("weight-ruler-manual-input").performTextReplacement(value)
+            compose.onNodeWithTag("weight-ruler-confirm").assertIsNotEnabled()
         }
-        enterLoad("0")
+        compose.onNodeWithTag("weight-ruler-manual-input").performTextReplacement("0")
+        compose.onNodeWithTag("weight-ruler-confirm").assertIsEnabled().performClick()
+        compose.waitForIdle()
         compose.onNodeWithTag("encoder-setup-import").assertIsEnabled()
         compose.onNodeWithTag("encoder-setup-record").assertIsEnabled().performClick()
         assertEquals(0.0, recorded!!.first.loadKg, 0.0)

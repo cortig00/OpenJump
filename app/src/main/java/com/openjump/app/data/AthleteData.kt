@@ -212,8 +212,11 @@ interface AthleteDao {
         deleteEncoderSessionsForAthlete(id)
         deleteTestingParticipantsForAthlete(id)
         if (testingSessionIds.isNotEmpty()) {
-            repairTestingSessionCursor(testingSessionIds, updatedAt)
-            deleteEmptyTestingSessions(testingSessionIds)
+            // Keep IN (:sessionIds) safely below SQLite's 999 bind-variable limit on API 26–29.
+            testingSessionIds.chunked(500).forEach { chunk ->
+                repairTestingSessionCursor(chunk, updatedAt)
+                deleteEmptyTestingSessions(chunk)
+            }
         }
         return if (deleteAthleteById(id) == 1) {
             AthletePermanentDeleteResult.DELETED

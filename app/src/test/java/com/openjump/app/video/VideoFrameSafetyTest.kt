@@ -67,4 +67,38 @@ class VideoFrameSafetyTest {
         val counterClockwise = frame(270)
         assertArrayEquals(byteArrayOf(4, 14, 3, 13, 2, 12, 1, 11), counterClockwise.pixels)
     }
+
+    @Test
+    fun `anti-aliased box downsampling averages source blocks and respects all four rotations`() {
+        fun frame(rotation: Int) = VideoFrameSafety.toGray(
+            sourceWidth = 4,
+            sourceHeight = 4,
+            rotationDegrees = rotation,
+            maximumDimension = 2,
+            antiAlias = true,
+            readRow = { y, row ->
+                for (x in row.indices) {
+                    // Top-left 2x2 quadrant has avg 20, top-right 60, bottom-left 100, bottom-right 140
+                    val base = (if (y < 2) 0 else 80) + (if (x < 2) 0 else 40)
+                    val delta = ((x and 1) + (y and 1)) * 10 // 0, 10, 10, 20 -> avg +10, so +20 = 20, 60, 100, 140
+                    val value = base + 10 + delta
+                    row[x] = (value shl 16) or (value shl 8) or value
+                }
+            },
+        )
+
+        val r0 = frame(0)
+        assertEquals(2, r0.width)
+        assertEquals(2, r0.height)
+        assertArrayEquals(byteArrayOf(20, 60, 100, 140.toByte()), r0.pixels)
+
+        val r90 = frame(90)
+        assertArrayEquals(byteArrayOf(100, 20, 140.toByte(), 60), r90.pixels)
+
+        val r180 = frame(180)
+        assertArrayEquals(byteArrayOf(140.toByte(), 100, 60, 20), r180.pixels)
+
+        val r270 = frame(270)
+        assertArrayEquals(byteArrayOf(60, 140.toByte(), 20, 100), r270.pixels)
+    }
 }

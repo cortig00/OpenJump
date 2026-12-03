@@ -42,6 +42,8 @@ internal fun CameraViewfinderHud(
     status: (@Composable () -> Unit)?,
     blockingError: (@Composable () -> Unit)?,
     modifier: Modifier = Modifier,
+    centerOverlay: (@Composable () -> Unit)? = null,
+    secondaryControl: (@Composable () -> Unit)? = null,
 ) {
     BoxWithConstraints(modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
         val landscape = maxWidth > maxHeight
@@ -54,6 +56,13 @@ internal fun CameraViewfinderHud(
         val informationHeight = if (landscape) maxHeight * 0.30f else
             (maxHeight * 0.44f - with(density) { toolbarHeightPx.toDp() } - Spacing.lg)
                 .coerceIn(48.dp, 176.dp)
+        // Non-blocking viewfinder center slot (horizon level or active countdown) stays behind HUD controls.
+        centerOverlay?.let { content ->
+            Box(
+                modifier = Modifier.align(Alignment.Center),
+                contentAlignment = Alignment.Center,
+            ) { content() }
+        }
         Column(
             modifier = Modifier.align(Alignment.TopStart).fillMaxWidth()
                 .padding(horizontal = Spacing.md, vertical = Spacing.sm)
@@ -109,6 +118,19 @@ internal fun CameraViewfinderHud(
                     .padding(if (landscape) Spacing.lg else Spacing.md)
                     .size(88.dp)
                     .testTag("camera-record-position"),
+                contentAlignment = Alignment.Center,
+            ) { content() }
+        }
+        secondaryControl?.let { content ->
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(
+                        end = if (landscape) Spacing.lg + 20.dp else Spacing.xl,
+                        bottom = if (landscape) Spacing.lg else Spacing.md + 20.dp,
+                    )
+                    .size(48.dp)
+                    .testTag("camera-secondary-control-position"),
                 contentAlignment = Alignment.Center,
             ) { content() }
         }

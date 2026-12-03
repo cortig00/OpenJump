@@ -104,6 +104,28 @@ class ProtocolCalculatorTest {
         assertEquals(MetricUnit.METER, result.primaryMetric.unit)
         assertEquals(2.43, result.primaryMetric.value, 1e-9)
         assertEquals(MeasurementMethod.MANUAL_CALIBRATED_DISTANCE, result.method)
+        assertEquals(600.0, value(result, MetricKey.FLIGHT_TIME_MS), 1e-9)
+        assertEquals(2.43 / 0.6, value(result, MetricKey.MEAN_HORIZONTAL_VELOCITY_MPS), 1e-9)
+    }
+
+    @Test
+    fun `direct manual horizontal jump computes distance and relative height without video calibration`() {
+        val measurement = MeasurementDraft(
+            sessionKey = "horizontal-manual",
+            protocolId = ProtocolId.HORIZONTAL,
+            setup = ProtocolSetup(distanceCm = 245.0),
+            athleteAnthropometrics = AthleteAnthropometrics(heightCm = 175.0),
+        )
+        assertTrue(measurement.isManualHorizontalDistance)
+        assertTrue(measurement.isComplete())
+        assertNull(measurement.validationError())
+
+        val result = ProtocolCalculator.compute(measurement)
+        assertEquals(MetricKey.DISTANCE_M, result.primaryMetric.key)
+        assertEquals(2.45, result.primaryMetric.value, 1e-9)
+        assertEquals(MeasurementMethod.DIRECT_MANUAL_DISTANCE, result.method)
+        assertFalse(result.allMetrics.any { it.key == MetricKey.FLIGHT_TIME_MS })
+        assertEquals(140.0, value(result, MetricKey.RELATIVE_HORIZONTAL_DISTANCE_PERCENT), 1e-9)
     }
 
     @Test

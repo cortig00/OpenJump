@@ -46,10 +46,12 @@ import androidx.compose.ui.unit.dp
 import androidx.navigation.NavDestination
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import com.openjump.app.R
@@ -92,6 +94,8 @@ import com.openjump.app.ui.comparison.ComparisonScreen
 import com.openjump.app.ui.encoder.EncoderMethodologyScreen
 import com.openjump.app.ui.encoder.EncoderResultScreen
 import com.openjump.app.ui.encoder.EncoderSetupScreen
+import com.openjump.app.ui.encoder.LiveEncoderScreen
+import com.openjump.app.ui.encoder.LoadVelocityProfileScreen
 import com.openjump.app.ui.encoder.SavedEncoderResultScreen
 import com.openjump.app.ui.fvp.FvpConditionsScreen
 import com.openjump.app.ui.fvp.FvpDraftSession
@@ -139,6 +143,8 @@ import java.util.UUID
 
 /** Ruta de la cámara de Saltos/Encoder (grabación del borrador activo). */
 internal const val CAMERA_ROUTE = "camera"
+/** Ruta del modo Encoder en vivo (tracking en tiempo real sobre CameraX ImageAnalysis). */
+internal const val ENCODER_LIVE_ROUTE = "encoder/live"
 
 internal const val HOME_ROUTE = "home"
 private const val ONBOARDING_ROUTE = "onboarding"
@@ -399,6 +405,7 @@ fun AppNav() {
     OpenJumpTheme(
         darkTheme = darkTheme,
         dynamicColor = displayPreferences.dynamicColor,
+        colorblindMode = displayPreferences.colorblindMode,
     ) {
         CompositionLocalProvider(LocalUnitSystem provides displayPreferences.unitProfile) {
             val navController = rememberNavController()
@@ -461,18 +468,31 @@ fun OpenJumpNavHost(
     val showJumpDemoInSetup = recentJumpsOrNull?.isEmpty() == true
     val showEncoderDemoInSetup = recentEncodersOrNull?.isEmpty() == true
 
+    var demoLaunchInFlight by remember { mutableStateOf(false) }
     val launchDemoJumpForAthlete: (Long) -> Unit = { athleteId ->
-        navScope.launch {
-            val uri = runCatching { DemoSampleVideo.ensureCachedUri(context) }.getOrNull()
-                ?: return@launch
-            AppSession.begin(
-                protocolId = ProtocolId.CMJ,
-                athleteId = athleteId,
-                athleteAnthropometrics = activeAthletes.anthropometricsSnapshotFor(athleteId),
-                markMovementStart = false,
-            )
-            AppSession.attachVideo(uri, VideoSource.IMPORTED)
-            navController.navigate("selector")
+        if (!demoLaunchInFlight) {
+            demoLaunchInFlight = true
+            navScope.launch {
+                try {
+                    val uri = try {
+                        DemoSampleVideo.ensureCachedUri(context)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    } ?: return@launch
+                    AppSession.begin(
+                        protocolId = ProtocolId.CMJ,
+                        athleteId = athleteId,
+                        athleteAnthropometrics = activeAthletes.anthropometricsSnapshotFor(athleteId),
+                        markMovementStart = false,
+                    )
+                    AppSession.attachVideo(uri, VideoSource.IMPORTED)
+                    navController.navigate("selector")
+                } finally {
+                    demoLaunchInFlight = false
+                }
+            }
         }
     }
     val launchDemoJump: () -> Unit = {
@@ -481,19 +501,31 @@ fun OpenJumpNavHost(
         if (targetAthlete != null) launchDemoJumpForAthlete(targetAthlete.id)
     }
     val launchDemoEncoderForAthlete: (Long) -> Unit = { athleteId ->
-        navScope.launch {
-            val uri = runCatching { DemoSampleVideo.ensureEncoderCachedUri(context) }.getOrNull()
-                ?: return@launch
-            AppSession.beginEncoder(
-                com.openjump.app.encoder.EncoderSetup(
-                    com.openjump.app.encoder.EncoderExercise.SQUAT,
-                    DemoSampleVideo.ENCODER_DEMO_LOAD_KG,
-                ),
-                DemoSampleVideo.ENCODER_DEMO_PLATE_DIAMETER_CM,
-                athleteId,
-            )
-            AppSession.attachVideo(uri, VideoSource.IMPORTED)
-            navController.navigate("selector")
+        if (!demoLaunchInFlight) {
+            demoLaunchInFlight = true
+            navScope.launch {
+                try {
+                    val uri = try {
+                        DemoSampleVideo.ensureEncoderCachedUri(context)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    } ?: return@launch
+                    AppSession.beginEncoder(
+                        com.openjump.app.encoder.EncoderSetup(
+                            com.openjump.app.encoder.EncoderExercise.SQUAT,
+                            DemoSampleVideo.ENCODER_DEMO_LOAD_KG,
+                        ),
+                        DemoSampleVideo.ENCODER_DEMO_PLATE_DIAMETER_CM,
+                        athleteId,
+                    )
+                    AppSession.attachVideo(uri, VideoSource.IMPORTED)
+                    navController.navigate("selector")
+                } finally {
+                    demoLaunchInFlight = false
+                }
+            }
         }
     }
     val launchDemoEncoder: () -> Unit = {
@@ -680,7 +712,78 @@ fun OpenJumpNavHost(
             composable(JUMPS_ROUTE) {
                 JumpsScreen(
                     onBack = { navController.popBackStack() },
-                    onProtocolSelected = { navController.navigate("protocol/${it.storageKey}") },
+                    initialProtocol = jumpSettings.lastProtocolId,
+                    onProtocolSelected = { jumpSettings.lastProtocolId = it },
+                    activeAthletes = activeAthletes,
+                    athletesLoading = athletesLoading,
+                    selectedAthleteId = selectedAthleteId,
+                    onAthleteSelected = { athleteId ->
+                        navScope.launch { app.selectedAthleteStore.select(app.athleteRepository, athleteId) }
+                    },
+                    markMovementStart = jumpSettings.markMovementStart,
+                    initialDropHeightCm = jumpSettings.lastDropHeightCm,
+                    onTryDemoJump = launchDemoJumpForAthlete.takeIf { showJumpDemoInSetup },
+                    onManualHorizontalDistance = { distanceMeters, athleteId ->
+                        AppSession.beginManualHorizontal(
+                            distanceMeters = distanceMeters,
+                            athleteId = athleteId,
+                            athleteAnthropometrics = activeAthletes.anthropometricsSnapshotFor(athleteId),
+                        )
+                        navController.navigate("result")
+                    },
+                    onImport = { protocolId, uri, setup, athleteId, targetAttempts ->
+                        if (protocolId == ProtocolId.DROP_JUMP) {
+                            setup.dropHeightCm?.let { jumpSettings.lastDropHeightCm = it }
+                        }
+                        val pendingImport = app.videoUriGrantReconciler.registerOwner(setOf(uri.toString()))
+                        try {
+                            if (protocolId == ProtocolId.ASYMMETRY) {
+                                AppSession.beginBilateral(
+                                    targetAttempts = targetAttempts,
+                                    athleteId = athleteId,
+                                    athleteAnthropometrics = activeAthletes.anthropometricsSnapshotFor(athleteId),
+                                    markMovementStart = jumpSettings.markMovementStart,
+                                )
+                            } else {
+                                AppSession.begin(
+                                    protocolId,
+                                    setup,
+                                    athleteId,
+                                    athleteAnthropometrics = activeAthletes.anthropometricsSnapshotFor(athleteId),
+                                    targetAttempts = targetAttempts,
+                                    markMovementStart = jumpSettings.markMovementStart,
+                                )
+                            }
+                            AppSession.attachVideo(uri, VideoSource.IMPORTED)
+                            navController.navigate("selector")
+                        } finally {
+                            pendingImport.close()
+                            app.requestVideoUriReconciliation()
+                        }
+                    },
+                    onRecord = { protocolId, setup, athleteId, targetAttempts ->
+                        if (protocolId == ProtocolId.DROP_JUMP) {
+                            setup.dropHeightCm?.let { jumpSettings.lastDropHeightCm = it }
+                        }
+                        if (protocolId == ProtocolId.ASYMMETRY) {
+                            AppSession.beginBilateral(
+                                targetAttempts = targetAttempts,
+                                athleteId = athleteId,
+                                athleteAnthropometrics = activeAthletes.anthropometricsSnapshotFor(athleteId),
+                                markMovementStart = jumpSettings.markMovementStart,
+                            )
+                        } else {
+                            AppSession.begin(
+                                protocolId,
+                                setup,
+                                athleteId,
+                                athleteAnthropometrics = activeAthletes.anthropometricsSnapshotFor(athleteId),
+                                targetAttempts = targetAttempts,
+                                markMovementStart = jumpSettings.markMovementStart,
+                            )
+                        }
+                        navController.navigate(CAMERA_ROUTE)
+                    },
                 )
             }
 
@@ -728,6 +831,7 @@ fun OpenJumpNavHost(
                     val angleDefaults = AngleEditorDefaults(
                         namePrefix = stringResource(R.string.angle_default_name_prefix),
                         colorArgb = AngleColorPalette.first(),
+                        colorPalette = AngleColorPalette,
                     )
                     // Una clave de sesion UUID por ANALISIS: se genera al entrar y se conserva
                     // (`rememberSaveable`) ante recreacion o muerte de proceso, de modo que un
@@ -900,6 +1004,7 @@ fun OpenJumpNavHost(
                         onEncoderSelected = { navController.navigate("encoder/session/$it") },
                         onRecordsSelected = { navController.navigate("athlete/$personalAthleteId/records") },
                         onProgressSelected = { navController.navigate("athlete/$personalAthleteId/progress") },
+                        onLoadVelocityProfileSelected = { navController.navigate("encoder/lvp/$personalAthleteId") },
                     )
                 } else if (mode == ExperienceMode.PERSONAL) {
                     AthletesScreen(
@@ -1089,6 +1194,7 @@ fun OpenJumpNavHost(
                             navController.navigate(if (ordinal == null) "measurement/$id" else "measurement/$id/attempt/$ordinal")
                         },
                         onEncoderSelected = { navController.navigate("encoder/session/$it") },
+                        onLoadVelocityProfile = { ex -> navController.navigate("encoder/lvp/$athleteId?exercise=${ex.name}") },
                     )
                 }
             }
@@ -1139,11 +1245,23 @@ fun OpenJumpNavHost(
                         onEncoderSelected = { navController.navigate("encoder/session/$it") },
                         onRecordsSelected = { navController.navigate("athlete/$athleteId/records") },
                         onProgressSelected = { navController.navigate("athlete/$athleteId/progress") },
+                        onLoadVelocityProfileSelected = { navController.navigate("encoder/lvp/$athleteId") },
                     )
                 }
             }
 
-            composable("encoder/setup") {
+            composable(
+                route = "encoder/setup?exercise={exercise}",
+                arguments = listOf(
+                    navArgument("exercise") {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    },
+                ),
+            ) { entry ->
+                val initialExercise = entry.arguments?.getString("exercise")
+                    ?.let { raw -> runCatching { EncoderExercise.valueOf(raw) }.getOrNull() }
                 EncoderSetupScreen(
                     onBack = { navController.popBackStack() },
                     onHowItWorks = { navController.navigate("encoder/methodology") },
@@ -1162,8 +1280,51 @@ fun OpenJumpNavHost(
                         AppSession.beginEncoder(setup, encoderSettings.defaultPlateDiameterCm, athleteId)
                         navController.navigate(CAMERA_ROUTE)
                     },
+                    onLive = { setup, athleteId ->
+                        AppSession.beginEncoder(setup, encoderSettings.defaultPlateDiameterCm, athleteId)
+                        navController.navigate(ENCODER_LIVE_ROUTE)
+                    },
                     onTryDemoEncoder = launchDemoEncoderForAthlete.takeIf { showEncoderDemoInSetup },
+                    onEncoderSessionSelected = { navController.navigate("encoder/session/$it") },
+                    initialExercise = initialExercise,
                 )
+            }
+
+            composable(ENCODER_LIVE_ROUTE) {
+                if (!TransientSessionPolicy.canOpenEncoderResult(encoderDraft != null)) {
+                    ExpiredSession(onHome = { navController.popBackStack(HOME_ROUTE, false) })
+                } else {
+                    LiveEncoderScreen(
+                        onBack = { navController.popBackStack() },
+                        onOpenFullAnalysis = { navController.navigate("encoder/result") },
+                    )
+                }
+            }
+
+            composable(
+                route = "encoder/lvp/{athleteId}?exercise={exercise}",
+                arguments = listOf(
+                    navArgument("exercise") {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    },
+                ),
+            ) { entry ->
+                val athleteId = entry.arguments?.getString("athleteId")?.toLongOrNull()
+                val initialExercise = entry.arguments?.getString("exercise")
+                    ?.let { raw -> runCatching { EncoderExercise.valueOf(raw) }.getOrNull() }
+                if (athleteId == null || athleteId <= 0L) {
+                    UnknownMeasurement(onBack = { navController.popBackStack() })
+                } else {
+                    LoadVelocityProfileScreen(
+                        athleteId = athleteId,
+                        initialExercise = initialExercise,
+                        onBack = { navController.popBackStack() },
+                        onEncoderSessionSelected = { navController.navigate("encoder/session/$it") },
+                        onRecordNewLoad = { ex -> navController.navigate("encoder/setup?exercise=${ex.name}") },
+                    )
+                }
             }
 
             composable("encoder/methodology") {
@@ -1185,8 +1346,22 @@ fun OpenJumpNavHost(
                             navScope.launch { app.selectedAthleteStore.select(app.athleteRepository, athleteId) }
                         },
                         markMovementStart = jumpSettings.markMovementStart,
+                        initialDropHeightCm = jumpSettings.lastDropHeightCm,
                         onTryDemoJump = launchDemoJumpForAthlete.takeIf { definition.id == ProtocolId.CMJ && showJumpDemoInSetup },
+                        onManualHorizontalDistance = if (definition.id == ProtocolId.HORIZONTAL) {
+                            { distanceMeters, athleteId ->
+                                AppSession.beginManualHorizontal(
+                                    distanceMeters = distanceMeters,
+                                    athleteId = athleteId,
+                                    athleteAnthropometrics = activeAthletes.anthropometricsSnapshotFor(athleteId),
+                                )
+                                navController.navigate("result")
+                            }
+                        } else null,
                         onImport = { uri, setup, athleteId, targetAttempts ->
+                            if (definition.id == ProtocolId.DROP_JUMP) {
+                                setup.dropHeightCm?.let { jumpSettings.lastDropHeightCm = it }
+                            }
                             val pendingImport = app.videoUriGrantReconciler.registerOwner(setOf(uri.toString()))
                             try {
                                 if (definition.id == ProtocolId.ASYMMETRY) {
@@ -1214,6 +1389,9 @@ fun OpenJumpNavHost(
                             }
                         },
                         onRecord = { setup, athleteId, targetAttempts ->
+                            if (definition.id == ProtocolId.DROP_JUMP) {
+                                setup.dropHeightCm?.let { jumpSettings.lastDropHeightCm = it }
+                            }
                             if (definition.id == ProtocolId.ASYMMETRY) {
                                 AppSession.beginBilateral(
                                     targetAttempts = targetAttempts,

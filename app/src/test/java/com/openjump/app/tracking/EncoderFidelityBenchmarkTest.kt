@@ -4,16 +4,22 @@ import com.openjump.app.encoder.EncoderAnalyzer
 import com.openjump.app.encoder.EncoderExercise
 import com.openjump.app.encoder.EncoderMetricKey
 import com.openjump.app.encoder.EncoderSetup
+import com.openjump.app.encoder.GeometricPlateDetector
 import com.openjump.app.encoder.MetricCalibrator
+import com.openjump.app.encoder.PlateDetectionOutcome
 import com.openjump.app.encoder.RepetitionQuality
 import com.openjump.app.encoder.VideoTimingDecision
 import com.openjump.app.encoder.VideoTimingMode
+import com.openjump.app.measurement.MetricCalibration
+import com.openjump.app.measurement.PlanePerspectiveModel
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -206,6 +212,297 @@ class EncoderFidelityBenchmarkTest {
         }
     }
 
+    @Test
+    fun `AB benchmark oblique 30deg yaw with foreground rack upright proves elliptical pipeline accuracy`() = runBlocking {
+        val scenario = buildObliqueSetScenario(
+            width = 640,
+            height = 360,
+            fps = 60,
+            reps = 4,
+            romMeters = 0.60,
+            horizontalJCurveMeters = 0.03,
+            eccentricSec = 0.90,
+            concentricSec = 0.75,
+            pauseSec = 0.15,
+            unprojectedPlateDiameterPx = 76.0,
+            yawDeg = 30.0,
+            pitchDeg = 0.0,
+            spinRadPerRep = 1.6,
+            foregroundRackOffsetPx = 19.0, // Foreground perforated rack post overlapping right third of plate
+            foregroundRackHalfWidthPx = 6,
+            noiseAmplitude = 4,
+        )
+
+        val avgDiamPx = 0.5 * (scenario.truePerspective.majorAxisPx + scenario.truePerspective.minorAxisPx)
+        val seed = scenario.samples.first()
+        val legacyCalibration = MetricCalibrator.create(
+            frameIndex = 0,
+            pointA = ImagePoint(seed.trueCenterX - avgDiamPx / 2.0, seed.trueCenterY),
+            pointB = ImagePoint(seed.trueCenterX + avgDiamPx / 2.0, seed.trueCenterY),
+            referenceLengthM = scenario.plateDiameterMeters,
+        )
+        val legacy = evaluateTracker(
+            label = "Legacy isotropic+circular (30deg yaw + FG rack)",
+            scenario = scenario,
+            tracker = PyramidalKltMotionTracker(
+                config = PyramidalKltMotionTracker.Config(
+                    targetDiameterPx = avgDiamPx,
+                    enableCircularReanchor = true,
+                ),
+            ),
+            calibrationOverride = legacyCalibration,
+        )
+
+        // Full end-to-end production pipeline: GeometricPlateDetector -> MetricCalibrator.createFromEllipse -> Elliptical KLT -> EncoderAnalyzer
+        val detector = GeometricPlateDetector()
+        val detectedOutcome = detector.detectAssisted(
+            scenario.frames.first().image,
+            ImagePoint(seed.trueCenterX - 8.0, seed.trueCenterY),
+        )
+        assertTrue("Detector must find oblique occluded plate: $detectedOutcome", detectedOutcome is PlateDetectionOutcome.Found)
+        val detection = (detectedOutcome as PlateDetectionOutcome.Found).detection
+        assertTrue("Oblique 30deg plate must be auto-calibrated", detection.autoCalibrationAccepted)
+        val detectedPerspective = requireNotNull(detection.perspectiveModel())
+        val ellipticalCalibration = MetricCalibrator.createFromEllipse(
+            frameIndex = 0,
+            center = detection.center,
+            perspective = detectedPerspective,
+            referenceLengthM = scenario.plateDiameterMeters,
+        )
+        val elliptical = evaluateTracker(
+            label = "New elliptical pipeline (30deg yaw + FG rack, det=${detection.source})",
+            scenario = scenario,
+            tracker = PyramidalKltMotionTracker(
+                config = PyramidalKltMotionTracker.Config(
+                    targetEllipse = PlateEllipseTarget(
+                        semiMajorPx = detectedPerspective.semiMajorPx,
+                        semiMinorPx = detectedPerspective.semiMinorPx,
+                        angleRadians = detectedPerspective.angleRadians,
+                    ),
+                    enableCircularReanchor = true,
+                ),
+            ),
+            calibrationOverride = ellipticalCalibration,
+            seedOverride = detection.center,
+        )
+
+        println("=== A/B BENCHMARK: Oblique 30deg yaw + foreground rack upright (640x360 @ 60fps) ===")
+        println("Detected frame 0: source=${detection.source} center=(%.2f,%.2f) vs true=(%.2f,%.2f) axes=%.1f/%.1f ratio=%.3f".format(
+            detection.center.x, detection.center.y, seed.trueCenterX, seed.trueCenterY,
+            detection.ellipseMajorAxisPx, detection.ellipseMinorAxisPx, detection.perspectiveRatio,
+        ))
+        println(formatReport(legacy))
+        println(formatReport(elliptical))
+
+        assertEquals("Elliptical tracker must have 0 lost frames", 0, elliptical.lostCount)
+        assertEquals("Elliptical tracker must detect all 4 reps", 4, elliptical.detectedReps)
+        assertTrue(
+            "Elliptical ROM error (${elliptical.romErrorCm} cm) must be <= 2.0 cm and clearly beat legacy (${legacy.romErrorCm} cm)",
+            elliptical.romErrorCm <= 2.0 && elliptical.romErrorCm < legacy.romErrorCm * 0.5,
+        )
+        assertTrue(
+            "Elliptical MCV error (${elliptical.mcvErrorMps} m/s) must be <= 0.04 m/s and beat legacy (${legacy.mcvErrorMps} m/s)",
+            elliptical.mcvErrorMps <= 0.04 && elliptical.mcvErrorMps < legacy.mcvErrorMps,
+        )
+        assertTrue("Elliptical MAE (${elliptical.maePositionMm} mm) <= 8.0 mm", elliptical.maePositionMm <= 8.0)
+    }
+
+    @Test
+    fun `AB benchmark combined yaw and pitch with bench press J-curve decouples shear error`() = runBlocking {
+        // Bench press filmed from -28 deg side yaw + 25 deg elevated pitch with 12 cm horizontal J-curve
+        val scenario = buildObliqueSetScenario(
+            width = 640,
+            height = 360,
+            fps = 60,
+            reps = 4,
+            romMeters = 0.45,
+            horizontalJCurveMeters = 0.12,
+            eccentricSec = 0.85,
+            concentricSec = 0.65,
+            pauseSec = 0.15,
+            unprojectedPlateDiameterPx = 76.0,
+            yawDeg = -28.0,
+            pitchDeg = 25.0,
+            spinRadPerRep = 1.1,
+            foregroundRackOffsetPx = null,
+            foregroundRackHalfWidthPx = 0,
+            noiseAmplitude = 4,
+        )
+
+        val avgDiamPx = 0.5 * (scenario.truePerspective.majorAxisPx + scenario.truePerspective.minorAxisPx)
+        val seed = scenario.samples.first()
+        val legacyCalibration = MetricCalibrator.create(
+            frameIndex = 0,
+            pointA = ImagePoint(seed.trueCenterX - avgDiamPx / 2.0, seed.trueCenterY),
+            pointB = ImagePoint(seed.trueCenterX + avgDiamPx / 2.0, seed.trueCenterY),
+            referenceLengthM = scenario.plateDiameterMeters,
+        )
+        val legacy = evaluateTracker(
+            label = "Legacy isotropic (-28deg yaw + 25deg pitch + 12cm J-curve)",
+            scenario = scenario,
+            tracker = PyramidalKltMotionTracker(
+                config = PyramidalKltMotionTracker.Config(
+                    targetDiameterPx = avgDiamPx,
+                    enableCircularReanchor = true,
+                ),
+            ),
+            calibrationOverride = legacyCalibration,
+        )
+
+        val detector = GeometricPlateDetector()
+        val detectedOutcome = detector.detectAssisted(
+            scenario.frames.first().image,
+            ImagePoint(seed.trueCenterX, seed.trueCenterY),
+        )
+        assertTrue("Detector must find combined yaw+pitch plate: $detectedOutcome", detectedOutcome is PlateDetectionOutcome.Found)
+        val detection = (detectedOutcome as PlateDetectionOutcome.Found).detection
+        val detectedPerspective = requireNotNull(detection.perspectiveModel())
+        val ellipticalCalibration = MetricCalibrator.createFromEllipse(
+            frameIndex = 0,
+            center = detection.center,
+            perspective = detectedPerspective,
+            referenceLengthM = scenario.plateDiameterMeters,
+        )
+        val elliptical = evaluateTracker(
+            label = "New Cholesky elliptical (-28deg yaw + 25deg pitch + 12cm J-curve)",
+            scenario = scenario,
+            tracker = PyramidalKltMotionTracker(
+                config = PyramidalKltMotionTracker.Config(
+                    targetEllipse = PlateEllipseTarget(
+                        semiMajorPx = detectedPerspective.semiMajorPx,
+                        semiMinorPx = detectedPerspective.semiMinorPx,
+                        angleRadians = detectedPerspective.angleRadians,
+                    ),
+                    enableCircularReanchor = true,
+                ),
+            ),
+            calibrationOverride = ellipticalCalibration,
+            seedOverride = detection.center,
+        )
+
+        // Exact noiseless oracle through the same EncoderAnalyzer phase-thresholding logic
+        val oracleCalibration = MetricCalibrator.createFromEllipse(
+            frameIndex = 0,
+            center = ImagePoint(seed.trueCenterX, seed.trueCenterY),
+            perspective = scenario.truePerspective,
+            referenceLengthM = scenario.plateDiameterMeters,
+        )
+        val oracleTracking = scenario.samples.map { gt ->
+            val pt = ImagePoint(gt.trueCenterX, gt.trueCenterY)
+            TrackingFrameResult(
+                frameIndex = gt.frameIndex,
+                result = TrackingResult(
+                    sample = TrackingSample(
+                        timestampUs = gt.timestampUs,
+                        point = pt,
+                        confidence = 1.0,
+                        status = TrackingStatus.TRACKING,
+                    ),
+                    region = ImageRegion(pt, scenario.plateDiameterPx, scenario.plateDiameterPx),
+                    featurePoints = listOf(pt),
+                    diagnostics = TrackingDiagnostics(
+                        attemptedFeatures = 1,
+                        validFeatures = 1,
+                        inlierFeatures = 1,
+                        medianResidualPx = 0.0,
+                        spatialCoverage = 1.0,
+                    ),
+                ),
+            )
+        }
+        val oracleAnalysis = EncoderAnalyzer.analyze(
+            setup = EncoderSetup(EncoderExercise.SQUAT, 100.0),
+            timingDecision = VideoTimingDecision(VideoTimingMode.REAL_TIME),
+            calibration = oracleCalibration,
+            tracking = oracleTracking,
+        )
+        val oracleMcv = oracleAnalysis.repetitions
+            .mapNotNull { rep -> rep.metrics.firstOrNull { it.key == EncoderMetricKey.MCV }?.value }
+            .average()
+        val legacyOracleMcvErr = abs(legacy.meanMcvMps - oracleMcv)
+        val ellipticalOracleMcvErr = abs(elliptical.meanMcvMps - oracleMcv)
+
+        println("=== A/B BENCHMARK: Combined -28deg yaw + 25deg pitch + 12cm bench J-curve ===")
+        println("Oracle MCV=%.3fm/s | Legacy MCV err vs oracle=%.3fm/s | Elliptical MCV err vs oracle=%.3fm/s".format(
+            oracleMcv, legacyOracleMcvErr, ellipticalOracleMcvErr,
+        ))
+        println(formatReport(legacy))
+        println(formatReport(elliptical))
+
+        assertEquals(0, elliptical.lostCount)
+        assertEquals(4, elliptical.detectedReps)
+        assertTrue(
+            "Cholesky elliptical ROM error (${elliptical.romErrorCm} cm) must be <= 1.5 cm and beat legacy (${legacy.romErrorCm} cm)",
+            elliptical.romErrorCm <= 1.5 && elliptical.romErrorCm < legacy.romErrorCm * 0.25,
+        )
+        assertTrue(
+            "Cholesky elliptical Peak V error (${elliptical.peakVelErrorMps} m/s) must be <= 0.02 m/s and beat legacy (${legacy.peakVelErrorMps} m/s)",
+            elliptical.peakVelErrorMps <= 0.02 && elliptical.peakVelErrorMps < legacy.peakVelErrorMps * 0.25,
+        )
+        assertTrue(
+            "Cholesky elliptical MCV error vs oracle ($ellipticalOracleMcvErr m/s) must be <= 0.015 m/s and beat legacy ($legacyOracleMcvErr m/s)",
+            ellipticalOracleMcvErr <= 0.015 && ellipticalOracleMcvErr < legacyOracleMcvErr,
+        )
+        assertTrue(
+            "Cholesky elliptical MAE (${elliptical.maePositionMm} mm) must be <= 2.0 mm and beat legacy (${legacy.maePositionMm} mm)",
+            elliptical.maePositionMm <= 2.0 && elliptical.maePositionMm < legacy.maePositionMm,
+        )
+    }
+
+    @Test
+    fun `AB benchmark spinning half-occluded plate passing wide foreground rack resists static capture`() = runBlocking {
+        val scenario = buildObliqueSetScenario(
+            width = 640,
+            height = 360,
+            fps = 60,
+            reps = 4,
+            romMeters = 0.58,
+            horizontalJCurveMeters = 0.02,
+            eccentricSec = 0.85,
+            concentricSec = 0.70,
+            pauseSec = 0.15,
+            unprojectedPlateDiameterPx = 74.0,
+            yawDeg = 22.0,
+            pitchDeg = 8.0,
+            spinRadPerRep = 2.8, // Fast plate spin while right hemisphere is occluded!
+            foregroundRackOffsetPx = 15.0,
+            foregroundRackHalfWidthPx = 10, // Wide 21 px foreground perforated rack upright
+            noiseAmplitude = 4,
+        )
+
+        val seed = scenario.samples.first()
+        val ellipticalCalibration = MetricCalibrator.createFromEllipse(
+            frameIndex = 0,
+            center = ImagePoint(seed.trueCenterX, seed.trueCenterY),
+            perspective = scenario.truePerspective,
+            referenceLengthM = scenario.plateDiameterMeters,
+        )
+        val elliptical = evaluateTracker(
+            label = "Elliptical 3-DOF + anti-capture (fast spin + wide FG rack)",
+            scenario = scenario,
+            tracker = PyramidalKltMotionTracker(
+                config = PyramidalKltMotionTracker.Config(
+                    targetEllipse = PlateEllipseTarget(
+                        semiMajorPx = scenario.truePerspective.semiMajorPx,
+                        semiMinorPx = scenario.truePerspective.semiMinorPx,
+                        angleRadians = scenario.truePerspective.angleRadians,
+                    ),
+                    enableCircularReanchor = true,
+                ),
+            ),
+            calibrationOverride = ellipticalCalibration,
+        )
+
+        println("=== BENCHMARK: Spinning half-occluded plate + wide foreground rack ===")
+        println(formatReport(elliptical))
+
+        assertEquals("Must not lose track behind foreground rack", 0, elliptical.lostCount)
+        assertEquals("Must detect all 4 reps", 4, elliptical.detectedReps)
+        assertTrue("ROM error (${elliptical.romErrorCm} cm) <= 1.8 cm", elliptical.romErrorCm <= 1.8)
+        assertTrue("MCV error (${elliptical.mcvErrorMps} m/s) <= 0.04 m/s", elliptical.mcvErrorMps <= 0.04)
+        assertTrue("Final drift (${elliptical.finalDriftMm} mm) <= 6.0 mm", elliptical.finalDriftMm <= 6.0)
+    }
+
     private data class Scenario(
         val width: Int,
         val height: Int,
@@ -216,20 +513,23 @@ class EncoderFidelityBenchmarkTest {
         val truePeakVelMps: Double,
         val samples: List<GroundTruthSample>,
         val frames: List<DecodedTrackingFrame>,
+        val truePerspective: PlanePerspectiveModel = PlanePerspectiveModel.circular(plateDiameterPx),
     )
 
     private suspend fun evaluateTracker(
         label: String,
         scenario: Scenario,
         tracker: MotionTracker,
+        calibrationOverride: MetricCalibration? = null,
+        seedOverride: ImagePoint? = null,
     ): BenchmarkMetrics {
         val source = InMemoryFrameSource(scenario.frames)
         val runner = OfflineVideoTracker(source, tracker)
         val seed = scenario.samples.first()
-        runner.initialize(0, ImagePoint(seed.trueCenterX, seed.trueCenterY))
+        runner.initialize(0, seedOverride ?: ImagePoint(seed.trueCenterX, seed.trueCenterY))
         val results = runner.trackRemaining { _, _, _ -> }
 
-        val metersPerPx = scenario.plateDiameterMeters / scenario.plateDiameterPx
+        val metersPerPx = scenario.plateDiameterMeters / scenario.truePerspective.effectiveVerticalDiameterPx
         val posErrorsMm = mutableListOf<Double>()
         var lostCount = 0
         for (res in results) {
@@ -252,7 +552,7 @@ class EncoderFidelityBenchmarkTest {
             Double.POSITIVE_INFINITY
         }
 
-        val calibration = MetricCalibrator.create(
+        val calibration = calibrationOverride ?: MetricCalibrator.create(
             frameIndex = 0,
             pointA = ImagePoint(seed.trueCenterX - scenario.plateDiameterPx / 2.0, seed.trueCenterY),
             pointB = ImagePoint(seed.trueCenterX + scenario.plateDiameterPx / 2.0, seed.trueCenterY),
@@ -502,6 +802,221 @@ class EncoderFidelityBenchmarkTest {
             }
         }
         return bg
+    }
+
+    private fun buildObliqueSetScenario(
+        width: Int,
+        height: Int,
+        fps: Int,
+        reps: Int,
+        romMeters: Double,
+        horizontalJCurveMeters: Double,
+        eccentricSec: Double,
+        concentricSec: Double,
+        pauseSec: Double,
+        unprojectedPlateDiameterPx: Double,
+        yawDeg: Double,
+        pitchDeg: Double,
+        spinRadPerRep: Double,
+        foregroundRackOffsetPx: Double?,
+        foregroundRackHalfWidthPx: Int,
+        noiseAmplitude: Int,
+    ): Scenario {
+        val plateDiameterMeters = 0.45
+        val scalePxPerM = unprojectedPlateDiameterPx / plateDiameterMeters
+        val yawRad = Math.toRadians(yawDeg)
+        val pitchRad = Math.toRadians(pitchDeg)
+        val radiusPx = unprojectedPlateDiameterPx / 2.0
+
+        val l11 = radiusPx * cos(yawRad)
+        val l21 = -radiusPx * sin(pitchRad) * sin(yawRad)
+        val l22 = radiusPx * cos(pitchRad)
+        val sXX = l11 * l11
+        val sXY = l11 * l21
+        val sYY = l21 * l21 + l22 * l22
+        val traceHalf = 0.5 * (sXX + sYY)
+        val disc = hypot(0.5 * (sXX - sYY), sXY)
+        val majorPx = 2.0 * sqrt(traceHalf + disc)
+        val minorPx = 2.0 * sqrt((traceHalf - disc).coerceAtLeast(1e-9))
+        val phi = if (disc <= 1e-12) 0.0 else 0.5 * atan2(2.0 * sXY, sXX - sYY)
+        val perspective = PlanePerspectiveModel(majorPx, minorPx, phi)
+
+        val topY = height * 0.28
+        val centerX = width * 0.50
+        val dtSec = 1.0 / fps
+        val dtUs = (1_000_000.0 / fps).roundToInt().toLong()
+
+        val leadInSec = 0.25
+        val repDurSec = eccentricSec + pauseSec + concentricSec + pauseSec
+        val totalSec = leadInSec + reps * repDurSec + 0.25
+        val frameCount = (totalSec * fps).roundToInt()
+
+        val trueMcv = romMeters / concentricSec
+        val truePeak = (PI / 2.0) * romMeters / concentricSec
+
+        val samples = ArrayList<GroundTruthSample>(frameCount)
+        val frames = ArrayList<DecodedTrackingFrame>(frameCount)
+        val fgRackX = foregroundRackOffsetPx?.let { (centerX + it).roundToInt() }
+
+        for (i in 0 until frameCount) {
+            val t = i * dtSec
+            var yDownM = 0.0
+            var vUpMps = 0.0
+            var angle = 0.0
+            if (t >= leadInSec && t < leadInSec + reps * repDurSec) {
+                val repTime = t - leadInSec
+                val repIdx = (repTime / repDurSec).toInt().coerceAtMost(reps - 1)
+                val localT = repTime - repIdx * repDurSec
+                angle = repIdx * spinRadPerRep + (localT / repDurSec) * spinRadPerRep
+                when {
+                    localT < eccentricSec -> {
+                        val u = localT / eccentricSec
+                        yDownM = 0.5 * romMeters * (1.0 - cos(PI * u))
+                        vUpMps = -(0.5 * romMeters * PI / eccentricSec) * sin(PI * u)
+                    }
+                    localT < eccentricSec + pauseSec -> {
+                        yDownM = romMeters
+                        vUpMps = 0.0
+                    }
+                    localT < eccentricSec + pauseSec + concentricSec -> {
+                        val u = (localT - eccentricSec - pauseSec) / concentricSec
+                        yDownM = 0.5 * romMeters * (1.0 + cos(PI * u))
+                        vUpMps = (0.5 * romMeters * PI / concentricSec) * sin(PI * u)
+                    }
+                    else -> {
+                        yDownM = 0.0
+                        vUpMps = 0.0
+                    }
+                }
+            } else if (t >= leadInSec + reps * repDurSec) {
+                angle = reps * spinRadPerRep
+            }
+            // Horizontal J-curve in the physical barbell plane: maximal horizontal excursion at bottom
+            val xWorldM = (yDownM / romMeters) * horizontalJCurveMeters
+            val cx = centerX + scalePxPerM * cos(yawRad) * xWorldM
+            val cy = topY - scalePxPerM * sin(pitchRad) * sin(yawRad) * xWorldM + scalePxPerM * cos(pitchRad) * yDownM
+
+            samples += GroundTruthSample(
+                frameIndex = i,
+                timestampUs = i * dtUs,
+                trueCenterX = cx,
+                trueCenterY = cy,
+                trueVelocityYMps = vUpMps,
+                plateAngleRad = angle,
+            )
+            val gray = renderObliqueGymFrame(
+                width = width,
+                height = height,
+                plateCx = cx,
+                plateCy = cy,
+                l11 = l11,
+                l21 = l21,
+                l22 = l22,
+                unprojectedRadiusPx = radiusPx,
+                plateAngle = angle,
+                fgRackX = fgRackX,
+                fgRackHalfW = foregroundRackHalfWidthPx,
+                frameSeed = i,
+                noiseAmplitude = noiseAmplitude,
+            )
+            frames += DecodedTrackingFrame(
+                frameIndex = i,
+                timestampUs = i * dtUs,
+                image = gray,
+                presentationWidth = width,
+                presentationHeight = height,
+            )
+        }
+
+        return Scenario(
+            width = width,
+            height = height,
+            plateDiameterPx = majorPx,
+            plateDiameterMeters = plateDiameterMeters,
+            trueRomCm = romMeters * 100.0,
+            trueMcvMps = trueMcv,
+            truePeakVelMps = truePeak,
+            samples = samples,
+            frames = frames,
+            truePerspective = perspective,
+        )
+    }
+
+    private fun renderObliqueGymFrame(
+        width: Int,
+        height: Int,
+        plateCx: Double,
+        plateCy: Double,
+        l11: Double,
+        l21: Double,
+        l22: Double,
+        unprojectedRadiusPx: Double,
+        plateAngle: Double,
+        fgRackX: Int?,
+        fgRackHalfW: Int,
+        frameSeed: Int,
+        noiseAmplitude: Int,
+    ): GrayFrame {
+        val pixels = ByteArray(width * height)
+        val cosA = cos(plateAngle)
+        val sinA = sin(plateAngle)
+        val bgUprightX = (width * 0.42).toInt()
+        val bgUprightHalfW = 4
+
+        for (y in 0 until height) {
+            val rowOff = y * width
+            for (x in 0 until width) {
+                var baseVal: Double
+                // Foreground rack upright occludes the plate directly in front of it!
+                if (fgRackX != null && abs(x - fgRackX) <= fgRackHalfW) {
+                    val hole = (y % 14) in 5..8 && abs(x - fgRackX) <= 2
+                    baseVal = if (hole) 195.0 else 155.0
+                } else {
+                    val dx = x - plateCx
+                    val dy = y - plateCy
+                    // Map pixel offset back into unit plate-disk coordinates (uNorm, vNorm)
+                    val uNorm = dx / l11
+                    val vNorm = ((l21 / l11) * dx - dy) / l22
+                    val normR = hypot(uNorm, vNorm)
+                    // Approximate pixel distance to ellipse boundary via gradient of normR
+                    val invD = 1.0 / unprojectedRadiusPx
+                    val signedDistPx = (normR - 1.0) / invD
+                    val bg = backgroundPixel(x, y, width, height, rackUprights = true, bgUprightX, -100, bgUprightHalfW)
+                    if (signedDistPx <= 0.85) {
+                        val pxLocal = uNorm * unprojectedRadiusPx
+                        val pyLocal = vNorm * unprojectedRadiusPx
+                        val rx = pxLocal * cosA + pyLocal * sinA
+                        val ry = -pxLocal * sinA + pyLocal * cosA
+                        val basePlate = when {
+                            normR < 0.16 -> 165.0
+                            normR < 0.24 -> 62.0
+                            normR < 0.84 -> {
+                                val rib = sin(rx * 0.42) * cos(ry * 0.42) * 22.0 +
+                                    if (abs(ry) < unprojectedRadiusPx * 0.14 && abs(rx) > unprojectedRadiusPx * 0.30 && abs(rx) < unprojectedRadiusPx * 0.72) 48.0 else 0.0
+                                42.0 + rib
+                            }
+                            else -> 32.0
+                        }
+                        baseVal = if (signedDistPx >= -0.85) {
+                            val blend = ((signedDistPx + 0.85) / 1.70).coerceIn(0.0, 1.0)
+                            basePlate * (1.0 - blend) + bg * blend
+                        } else {
+                            basePlate
+                        }
+                    } else {
+                        baseVal = bg
+                    }
+                }
+                val noise = if (noiseAmplitude > 0) {
+                    val h = ((x * 73856093) xor (y * 19349663) xor (frameSeed * 83492791))
+                    ((h and 0xFF) / 255.0 * 2.0 - 1.0) * noiseAmplitude
+                } else {
+                    0.0
+                }
+                pixels[rowOff + x] = (baseVal + noise).roundToInt().coerceIn(0, 255).toByte()
+            }
+        }
+        return GrayFrame(width, height, pixels)
     }
 
     private fun formatReport(m: BenchmarkMetrics): String =

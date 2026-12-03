@@ -46,6 +46,8 @@ class EncoderResultAnalysisInstrumentedTest {
         saving: Boolean = false,
         saved: Boolean = false,
         onRemoveRepetition: ((Int) -> Unit)? = null,
+        onLoadChange: ((Double) -> Unit)? = null,
+        loadEditEnabled: Boolean = false,
         ptsGapAt: Set<Int> = emptySet(),
         locale: Locale = Locale.US,
     ) {
@@ -74,6 +76,8 @@ class EncoderResultAnalysisInstrumentedTest {
                             saved = saved,
                             noteDraft = null,
                             onRemoveRepetition = onRemoveRepetition,
+                            onLoadChange = onLoadChange,
+                            loadEditEnabled = loadEditEnabled,
                         )
                     }
                 }
@@ -274,5 +278,28 @@ class EncoderResultAnalysisInstrumentedTest {
         render(saved = true, onRemoveRepetition = {})
         openAnalysisAt(1)
         compose.onNodeWithTag("encoder-delete-repetition").assertDoesNotExist()
+    }
+
+    @Test
+    fun readOnlyResultWithoutRemovalCallbackNeverOffersTheDeleteAction() {
+        render()
+        openAnalysisAt(1)
+        compose.onNodeWithTag("encoder-delete-repetition").assertDoesNotExist()
+    }
+
+    @Test
+    fun sharedSummaryLoadRulerConfirmsTheCorrectionWithoutReanalysis() {
+        val edits = mutableListOf<Double>()
+        render(onLoadChange = edits::add, loadEditEnabled = true)
+        compose.onNodeWithTag("encoder-result-content")
+            .performScrollToNode(hasTestTag("encoder-edit-load"))
+        compose.onNodeWithTag("encoder-edit-load").performClick()
+        compose.onNodeWithTag("weight-ruler-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("weight-ruler-toggle-mode").performClick()
+        compose.onNodeWithTag("weight-ruler-manual-input").performTextReplacement("95")
+        compose.onNodeWithTag("weight-ruler-confirm").performClick()
+        compose.waitForIdle()
+        assertEquals(listOf(95.0), edits)
+        compose.onNodeWithTag("weight-ruler-sheet").assertDoesNotExist()
     }
 }

@@ -241,6 +241,11 @@ class ResultPresenterTest {
         assertEquals(MeasurementMethod.MANUAL_CALIBRATED_DISTANCE, live.method)
         assertEquals(live.primaryMetric, stored.primaryMetric)
         assertEquals(live.horizontal, stored.horizontal)
+        assertEquals(
+            listOf(MetricKey.FLIGHT_TIME_MS, MetricKey.MEAN_HORIZONTAL_VELOCITY_MPS),
+            live.secondaryMetrics.map { it.key },
+        )
+        assertEquals(live.secondaryMetrics, stored.secondaryMetrics)
         assertNull(live.timeline)
         assertNull(live.warning)
         assertEquals("2.43 m", ResultText.formatMetric(result.primaryMetric, Locale.US))
@@ -249,6 +254,45 @@ class ResultPresenterTest {
             "7.97 ft",
             ResultText.formatMetric(result.primaryMetric, Locale.US, UnitSystem.US_CUSTOMARY),
         )
+    }
+
+    @Test
+    fun `direct manual horizontal result presents cleanly without calibration or spatial marks`() {
+        val draft = MeasurementDraft(
+            sessionKey = "horizontal-manual",
+            protocolId = ProtocolId.HORIZONTAL,
+            setup = ProtocolSetup(distanceCm = 245.0),
+        )
+        val result = ProtocolCalculator.compute(draft)
+        val live = ResultPresenter.presentLive(draft, result, detectedFps = 0)
+        val stored = ResultPresenter.presentStored(
+            StoredMeasurement(
+                id = 11L,
+                dateTime = 21L,
+                protocolId = ProtocolId.HORIZONTAL,
+                primaryMetric = result.primaryMetric,
+                attempts = listOf(
+                    StoredAttempt(
+                        ordinal = 0,
+                        side = null,
+                        source = VideoSource.UNKNOWN,
+                        videoUri = null,
+                        detectedFps = 0,
+                        setup = ProtocolSetup(distanceCm = 245.0),
+                        events = emptyList(),
+                        metrics = result.allMetrics,
+                        calibration = null,
+                        spatialMarks = emptyList(),
+                    ),
+                ),
+            ),
+        )
+
+        assertEquals(MeasurementMethod.DIRECT_MANUAL_DISTANCE, live.method)
+        assertEquals(MeasurementMethod.DIRECT_MANUAL_DISTANCE, stored.method)
+        assertNull(live.horizontal)
+        assertNull(stored.horizontal)
+        assertEquals(2.45, stored.primaryMetric.value, 1e-9)
     }
 
     @Test
@@ -395,6 +439,24 @@ class ResultPresenterTest {
                 ),
             )
         }
+    }
+
+    @Test
+    fun `proportional timeline is displayed only for multi-phase jumps`() {
+        val singlePhase = TimelineUiModel(
+            segments = listOf(TimelineSegmentUiModel(TimelineSegmentKind.FLIGHT, 540_000L)),
+            totalDurationUs = 540_000L,
+        )
+        val multiPhase = TimelineUiModel(
+            segments = listOf(
+                TimelineSegmentUiModel(TimelineSegmentKind.CONTACT, 190_000L),
+                TimelineSegmentUiModel(TimelineSegmentKind.FLIGHT, 540_000L),
+            ),
+            totalDurationUs = 730_000L,
+        )
+
+        assertFalse(shouldDisplayResultTimeline(singlePhase))
+        assertTrue(shouldDisplayResultTimeline(multiPhase))
     }
 
     private fun cmjResult(protocol: ProtocolId = ProtocolId.CMJ) = ProtocolResult(

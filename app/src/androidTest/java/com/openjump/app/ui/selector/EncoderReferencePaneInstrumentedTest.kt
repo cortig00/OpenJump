@@ -97,8 +97,7 @@ class EncoderReferencePaneInstrumentedTest {
         assertEquals(0, otherCount)
         compose.onNodeWithText(label(R.string.encoder_reference_manual)).assertIsEnabled().performClick()
         assertEquals(1, manualCount)
-        compose.onNodeWithText(label(R.string.encoder_reference_auto)).assertIsEnabled().performClick()
-        assertEquals(1, autoCount)
+        assertEquals(0, autoCount)
         assertEquals(0, confirmCount)
         // Diameter appears only after the plate method is chosen.
         compose.onNodeWithText(label(R.string.selector_plate_diameter_summary)).assertIsDisplayed()
@@ -131,6 +130,7 @@ class EncoderReferencePaneInstrumentedTest {
         show()
         val before = proposal.value
         compose.onNodeWithText(label(R.string.selector_plate_diameter_change)).performClick()
+        compose.onNodeWithTag("weight-ruler-toggle-mode").performClick()
         compose.onNode(hasSetTextAction()).performTextReplacement("50")
         compose.onNodeWithText(label(R.string.common_apply)).performClick()
         assertEquals(50.0, diameter, 0.0)
@@ -168,6 +168,7 @@ class EncoderReferencePaneInstrumentedTest {
             node.config.getOrNull(SemanticsProperties.Text)?.any { it.text.endsWith(" in") } == true
         }).assertIsDisplayed()
         compose.onNodeWithText(label(R.string.selector_plate_diameter_change)).performClick()
+        compose.onNodeWithTag("weight-ruler-toggle-mode").performClick()
         compose.onNode(hasSetTextAction()).performTextReplacement("20")
         compose.onNodeWithText(label(R.string.common_apply)).performClick()
         assertEquals(50.8, diameter, 0.001)

@@ -149,10 +149,17 @@ class AngleEditorState private constructor(
                 require(nextAngleId < Long.MAX_VALUE) {
                     "Espacio de ids locales agotado: no se puede crear otro ángulo."
                 }
+                val resolvedColor = if (defaults.colorPalette.isNotEmpty()) {
+                    val paletteIndex = ((nextAngleOrdinal - 1) % defaults.colorPalette.size)
+                        .let { if (it < 0) it + defaults.colorPalette.size else it }
+                    defaults.colorPalette[paletteIndex]
+                } else {
+                    defaults.colorArgb
+                }
                 val angle = Angle(
                     id = AngleId(nextAngleId),
                     name = "${defaults.namePrefix} $nextAngleOrdinal",
-                    colorArgb = defaults.colorArgb,
+                    colorArgb = resolvedColor,
                     visible = true,
                     markers = markers,
                 )
@@ -579,6 +586,7 @@ data class AngleFrameConfirmation(
 data class AngleEditorDefaults(
     val namePrefix: String,
     val colorArgb: Int,
+    val colorPalette: List<Int> = emptyList(),
 ) {
     init {
         require(namePrefix.isNotBlank()) { "namePrefix no puede estar vacío." }

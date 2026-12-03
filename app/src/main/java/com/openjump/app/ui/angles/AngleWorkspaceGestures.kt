@@ -62,11 +62,13 @@ internal fun AngleWorkspaceFramingArena(
     onFramingGesture: (centroid: ImagePoint, zoomChange: Double, panDx: Double, panDy: Double) -> Unit,
     onBusyChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    allowSingleFingerPan: Boolean = false,
     content: @Composable BoxScope.() -> Unit = {},
 ) {
     val latestMapperProvider by rememberUpdatedState(mapperProvider)
     val latestOnFramingGesture by rememberUpdatedState(onFramingGesture)
     val latestOnBusyChanged by rememberUpdatedState(onBusyChanged)
+    val latestAllowSingleFingerPan by rememberUpdatedState(allowSingleFingerPan)
     DisposableEffect(interactionKey) {
         onDispose { latestOnBusyChanged(false) }
     }
@@ -76,6 +78,7 @@ internal fun AngleWorkspaceFramingArena(
             .testTag(ANGLE_WORKSPACE_FRAMING_ARENA_TAG)
             .pointerInput(interactionKey, enabled) {
                 if (!enabled) return@pointerInput
+                val touchSlop = viewConfiguration.touchSlop
                 awaitEachGesture {
                     // Pase Initial: el padre ve el DOWN antes que la capa de edición (que escucha en
                     // Main, de hijo a padre). Así el latch multitáctil puede consumir el stream
@@ -84,18 +87,20 @@ internal fun AngleWorkspaceFramingArena(
                         requireUnconsumed = false,
                         pass = PointerEventPass.Initial,
                     )
+                    val downPosition = down.position
                     var previousCentroid = down.position
                     var previousSpan = 0.0
                     var previousCount = 1
                     var latched = false
+                    var singleFingerPanning = false
                     try {
                         while (true) {
                             val event = awaitPointerEvent(PointerEventPass.Initial)
                             val pressed = event.changes.filter { it.pressed }
                             if (pressed.isEmpty()) {
-                                // Solo el final de un gesto multitáctil se consume; el UP de un toque
-                                // simple sigue siendo del overlay (selección/confirmación/tap).
-                                if (latched) event.changes.forEach { it.consume() }
+                                // Solo el final de un gesto multitáctil o paneo activo se consume;
+                                // el UP de un toque simple sigue siendo del overlay.
+                                if (latched || singleFingerPanning) event.changes.forEach { it.consume() }
                                 return@awaitEachGesture
                             }
                             val centroid = Offset(
@@ -104,6 +109,7 @@ internal fun AngleWorkspaceFramingArena(
                             )
                             if (pressed.size >= 2) {
                                 latched = true
+                                singleFingerPanning = false
                                 latestOnBusyChanged(true)
                                 var sumDistanceSquared = 0.0
                                 for (change in pressed) {
@@ -133,12 +139,32 @@ internal fun AngleWorkspaceFramingArena(
                                 // Queda un dedo del gesto multitáctil: se sigue consumiendo sin
                                 // colocar ni arrastrar nada; el latch dura hasta que TODOS suben.
                                 previousSpan = 0.0
+                            } else if (latestAllowSingleFingerPan) {
+                                // Vídeo en directo con zoom activo: permitir desplazar con un dedo
+                                // una vez superado el touchSlop para reencuadrar cómodamente.
+                                val totalDx = centroid.x - downPosition.x
+                                val totalDy = centroid.y - downPosition.y
+                                if (!singleFingerPanning && (totalDx * totalDx + totalDy * totalDy) > touchSlop * touchSlop) {
+                                    singleFingerPanning = true
+                                    latestOnBusyChanged(true)
+                                }
+                                if (singleFingerPanning && latestMapperProvider() != null) {
+                                    val panDx = centroid.x - previousCentroid.x
+                                    val panDy = centroid.y - previousCentroid.y
+                                    latestOnFramingGesture(
+                                        ImagePoint(
+                                            previousCentroid.x.toDouble(),
+                                            previousCentroid.y.toDouble(),
+                                        ),
+                                        1.0,
+                                        panDx.toDouble(),
+                                        panDy.toDouble(),
+                                    )
+                                }
                             }
                             previousCentroid = centroid
                             previousCount = pressed.size
-                            // Un solo puntero NUNCA se consume aquí: el gesto pertenece a la capa
-                            // de edición o al vídeo. Solo el latch multitáctil consume el stream.
-                            if (latched) event.changes.forEach { it.consume() }
+                            if (latched || singleFingerPanning) event.changes.forEach { it.consume() }
                         }
                     } finally {
                         latestOnBusyChanged(false)

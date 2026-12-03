@@ -129,6 +129,44 @@ object AppSession {
         notifyVideoOwnershipChanged()
     }
 
+    /** Starts a direct manual standing-long-jump entry (tape measure / mat) without video. */
+    fun beginManualHorizontal(
+        distanceMeters: Double,
+        athleteId: Long,
+        athleteAnthropometrics: AthleteAnthropometrics = AthleteAnthropometrics(),
+        testingSessionId: Long? = null,
+        testingParticipantIds: Set<Long> = emptySet(),
+    ) {
+        require(athleteId > 0L) { "Selecciona un atleta antes de comenzar." }
+        require(
+            distanceMeters.isFinite() &&
+                distanceMeters in HorizontalJumpDraft.MIN_MANUAL_DISTANCE_M..HorizontalJumpDraft.MAX_MANUAL_DISTANCE_M,
+        ) { "Introduce una distancia válida." }
+        pendingBilateralFeedback = null
+        pendingSeriesFeedback = null
+        _bilateral.value = null
+        _draft.value = MeasurementDraft(
+            sessionKey = UUID.randomUUID().toString(),
+            athleteId = athleteId,
+            testingSessionId = testingSessionId,
+            athleteAnthropometrics = athleteAnthropometrics,
+            protocolId = ProtocolId.HORIZONTAL,
+            setup = ProtocolSetup(distanceCm = distanceMeters * 100.0),
+            source = null,
+            videoUri = null,
+            horizontalJump = null,
+        )
+        _encoderDraft.value = null
+        _encoderAnalysis.value = null
+        _videoUri.value = null
+        _frameIndex.value = null
+        _currentFrameIndex.value = 0
+        _testingParticipantIds.value = testingParticipantIds
+        _seriesTargetAttempts.value = 1
+        _seriesAttempt.value = 1
+        notifyVideoOwnershipChanged()
+    }
+
     fun beginEncoder(
         setup: EncoderSetup,
         defaultPlateDiameterCm: Double = EncoderSettings.DEFAULT_PLATE_DIAMETER_CM,
@@ -341,6 +379,24 @@ object AppSession {
         _encoderDraft.update { it?.copy(notes = note?.take(NoteNormalizer.MAX_LENGTH)) }
     }
 
+    /**
+     * Load-only correction of the active Encoder session. The draft setup and the already-computed
+     * analysis setup are updated in place for the matching [sessionKey]; tracking, calibration,
+     * samples, repetitions, notes and video are preserved and no analysis is invalidated.
+     */
+    fun updateEncoderLoad(sessionKey: String, loadKg: Double) {
+        require(loadKg.isFinite() && loadKg >= 0.0) { "La carga debe ser un número mayor o igual que cero." }
+        val current = _encoderDraft.value ?: return
+        if (current.sessionKey != sessionKey) return
+        if (current.testingSessionId != null) return
+        if (current.setup.loadKg == loadKg) return
+        _encoderDraft.value = current.copy(setup = current.setup.copy(loadKg = loadKg))
+        _encoderAnalysis.value = _encoderAnalysis.value?.let { analysis ->
+            if (analysis.setup.loadKg == loadKg) analysis
+            else analysis.copy(setup = analysis.setup.copy(loadKg = loadKg))
+        }
+    }
+
     /** Updates the note owned by a completed bilateral root. */
     fun updateBilateralNote(note: String?) {
         _bilateral.update { it?.copy(notes = note?.take(NoteNormalizer.MAX_LENGTH)) }
@@ -497,6 +553,31 @@ object AppSession {
         _encoderAnalysis.value = null
     }
 
+    fun moveCalibrationPoint(isPointA: Boolean, point: ImagePoint, visibleFrameIndex: Int) {
+        val index = _frameIndex.value ?: return
+        if (visibleFrameIndex !in 0 until index.frameCount) return
+        _encoderDraft.update { current ->
+            current ?: return@update null
+            if (current.calibration != null) return@update current
+            if (isPointA) {
+                current.copy(
+                    calibrationPointA = point,
+                    calibrationFrameIndex = visibleFrameIndex,
+                    automaticPlateCalibration = false,
+                    tracking = emptyList(),
+                )
+            } else {
+                current.copy(
+                    calibrationPointB = point,
+                    calibrationFrameIndex = visibleFrameIndex,
+                    automaticPlateCalibration = false,
+                    tracking = emptyList(),
+                )
+            }
+        }
+        _encoderAnalysis.value = null
+    }
+
     fun confirmCalibration(referenceLengthM: Double) {
         val current = checkNotNull(_encoderDraft.value)
         val pointA = checkNotNull(current.calibrationPointA) { "Marca el punto A." }
@@ -534,10 +615,9 @@ object AppSession {
                 frameIndex = visibleFrameIndex,
                 diameterCm = current.sessionPlateDiameterCm,
             )
-            val endpoints = detection.calibrationEndpoints()
             current.copy(
-                calibrationPointA = endpoints.first.takeIf { calibration != null },
-                calibrationPointB = endpoints.second.takeIf { calibration != null },
+                calibrationPointA = calibration?.pointA,
+                calibrationPointB = calibration?.pointB,
                 calibrationFrameIndex = visibleFrameIndex.takeIf { calibration != null },
                 calibration = calibration,
                 automaticPlateCalibration = calibration != null,
@@ -548,44 +628,48 @@ object AppSession {
         _encoderAnalysis.value = null
     }
 
-    /** Commits a human-adjusted circle without inventing detector provenance or confidence. */
+    /** Commits a human-adjusted plate circle/ellipse without inventing detector provenance or confidence. */
     fun applyManualPlateCircle(
         center: ImagePoint,
         diameterPx: Double,
         angleRadians: Double,
         visibleFrameIndex: Int,
+        minorAxisPx: Double = diameterPx,
     ) {
         require(center.x.isFinite() && center.y.isFinite())
         require(diameterPx.isFinite() && diameterPx > 0.0)
+        require(minorAxisPx.isFinite() && minorAxisPx > 0.0 && minorAxisPx <= diameterPx + 1e-6)
         require(angleRadians.isFinite())
         val index = checkNotNull(_frameIndex.value)
         require(visibleFrameIndex in 0 until index.frameCount)
         val presentation = VideoPresentationGeometry.fromEncoded(index.width, index.height, index.rotationDegrees)
         require(
-            isPlateCircleWithinFrame(
+            isPlateEllipseWithinFrame(
                 center = center,
-                diameterPx = diameterPx,
+                majorAxisPx = diameterPx,
+                minorAxisPx = minorAxisPx,
                 angleRadians = angleRadians,
                 frameWidth = presentation.width,
                 frameHeight = presentation.height,
             ),
         ) { "El círculo de calibración debe estar dentro del frame." }
-        val half = diameterPx / 2.0
-        val dx = kotlin.math.cos(angleRadians) * half
-        val dy = kotlin.math.sin(angleRadians) * half
-        val pointA = ImagePoint(center.x - dx, center.y - dy)
-        val pointB = ImagePoint(center.x + dx, center.y + dy)
         val draft = checkNotNull(_encoderDraft.value)
-        val calibration = MetricCalibrator.create(
-            visibleFrameIndex,
-            pointA,
-            pointB,
-            draft.sessionPlateDiameterCm / 100.0,
+        val perspective = com.openjump.app.measurement.PlanePerspectiveModel(
+            majorAxisPx = diameterPx,
+            minorAxisPx = minorAxisPx,
+            angleRadians = angleRadians,
+        )
+        val calibration = MetricCalibrator.createFromEllipse(
+            frameIndex = visibleFrameIndex,
+            center = center,
+            perspective = perspective,
+            referenceLengthM = draft.sessionPlateDiameterCm / 100.0,
+            endpointAngleRadians = angleRadians,
         )
         _encoderDraft.update {
             it?.copy(
-                calibrationPointA = pointA,
-                calibrationPointB = pointB,
+                calibrationPointA = calibration.pointA,
+                calibrationPointB = calibration.pointB,
                 calibrationFrameIndex = visibleFrameIndex,
                 calibration = calibration,
                 automaticPlateCalibration = false,
@@ -603,10 +687,20 @@ object AppSession {
             val pointA = current.calibrationPointA
             val pointB = current.calibrationPointB
             val calibrationFrame = current.calibrationFrameIndex
-            val recalibrated = if (pointA != null && pointB != null && calibrationFrame != null) {
-                MetricCalibrator.create(calibrationFrame, pointA, pointB, value / 100.0)
-            } else {
-                null
+            val existingCalibration = current.calibration
+            val existingPerspective = existingCalibration?.perspective
+            val recalibrated = when {
+                existingCalibration != null && existingPerspective != null -> {
+                    val lengthM = value / 100.0
+                    existingCalibration.copy(
+                        referenceLengthM = lengthM,
+                        metersPerPixel = lengthM / existingPerspective.effectiveVerticalDiameterPx,
+                    )
+                }
+                pointA != null && pointB != null && calibrationFrame != null -> {
+                    MetricCalibrator.create(calibrationFrame, pointA, pointB, value / 100.0)
+                }
+                else -> null
             }
             current.copy(
                 sessionPlateDiameterCm = value,
@@ -669,8 +763,19 @@ object AppSession {
         frameIndex: Int,
         diameterCm: Double,
     ) = if (detection.autoCalibrationAccepted) {
-        val (pointA, pointB) = detection.calibrationEndpoints()
-        MetricCalibrator.create(frameIndex, pointA, pointB, diameterCm / 100.0)
+        val perspective = detection.perspectiveModel()
+        if (perspective != null) {
+            MetricCalibrator.createFromEllipse(
+                frameIndex = frameIndex,
+                center = detection.center,
+                perspective = perspective,
+                referenceLengthM = diameterCm / 100.0,
+                endpointAngleRadians = detection.ellipseAngleRadians,
+            )
+        } else {
+            val (pointA, pointB) = detection.calibrationEndpoints()
+            MetricCalibrator.create(frameIndex, pointA, pointB, diameterCm / 100.0)
+        }
     } else {
         null
     }
@@ -746,6 +851,30 @@ object AppSession {
         }
     }
 
+    fun moveHorizontalCalibrationPoint(isPointA: Boolean, point: ImagePoint) {
+        _draft.update { current ->
+            if (current?.protocolId != ProtocolId.HORIZONTAL) return@update current
+            val horizontal = current.horizontalJump ?: return@update current
+            current.copy(horizontalJump = horizontal.moveCalibrationPoint(isPointA, point))
+        }
+    }
+
+    fun moveHorizontalStartPoint(point: ImagePoint) {
+        _draft.update { current ->
+            if (current?.protocolId != ProtocolId.HORIZONTAL) return@update current
+            val horizontal = current.horizontalJump ?: return@update current
+            current.copy(horizontalJump = horizontal.moveStartPoint(point))
+        }
+    }
+
+    fun moveHorizontalLandingHeel(point: ImagePoint) {
+        _draft.update { current ->
+            if (current?.protocolId != ProtocolId.HORIZONTAL) return@update current
+            val horizontal = current.horizontalJump ?: return@update current
+            current.copy(horizontalJump = horizontal.moveLandingHeel(point))
+        }
+    }
+
     fun setEncoderTracking(results: List<TrackingFrameResult>) {
         check(results.isNotEmpty())
         _encoderDraft.update { it?.copy(tracking = results) }
@@ -755,6 +884,40 @@ object AppSession {
     fun setEncoderAnalysis(analysis: EncoderAnalysis) {
         checkNotNull(_encoderDraft.value)
         _encoderAnalysis.value = analysis
+    }
+
+    /**
+     * Attaches a completed real-time camera tracking set (without a saved MP4 file) so it flows
+     * seamlessly into [com.openjump.app.ui.encoder.EncoderResultScreen] for full review and saving.
+     */
+    fun attachLiveEncoderResult(
+        setup: EncoderSetup,
+        plateDiameterCm: Double,
+        calibration: com.openjump.app.measurement.MetricCalibration,
+        tracking: List<TrackingFrameResult>,
+        analysis: EncoderAnalysis,
+    ) {
+        val current = checkNotNull(_encoderDraft.value) { "No hay una sesión de encoder activa." }
+        _videoUri.value = null
+        _frameIndex.value = null
+        _currentFrameIndex.value = 0
+        _encoderDraft.value = current.copy(
+            sessionKey = UUID.randomUUID().toString(),
+            setup = setup,
+            sessionPlateDiameterCm = plateDiameterCm,
+            source = VideoSource.RECORDED,
+            videoUri = null,
+            timingDecision = analysis.timingDecision,
+            calibrationPointA = calibration.pointA,
+            calibrationPointB = calibration.pointB,
+            calibrationFrameIndex = calibration.frameIndex,
+            calibration = calibration,
+            automaticPlateCalibration = true,
+            plateDetection = null,
+            tracking = tracking,
+        )
+        _encoderAnalysis.value = analysis
+        notifyVideoOwnershipChanged()
     }
 
     fun setFrameIndex(index: Int) {

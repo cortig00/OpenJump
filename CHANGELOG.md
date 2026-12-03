@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.0 (versionCode 14)
+
+- **Live VBT Encoder & Olympic Lifts:**
+  - Real-time camera **Live VBT Encoder** with live velocity bar chart, live bar-path overlay, and guided 1RM feedback.
+  - Added **Clean** and **Snatch** exercises to the video VBT Encoder alongside Squat, Bench Press, Deadlift, and Pull-Up.
+  - **4-point oblique ellipse calibration**, **free-point & HDR tracking** (including 10-bit/HDR sources), sub-pixel radial rim lock improvements, and clear per-repetition quality explanations (`Uncertain` reason badge + summary guidance).
+- **Export Studio & iPhone `.MOV` / B-frame overhaul:**
+  - Added Best-rep and Jump clip trimming, exact frame-accurate clip end boundaries, and full Media3 `TIME_END_OF_SOURCE` + 720p/software-encoder/local-cache fallbacks for reliable iPhone `.MOV`, VFR, and B-frame MP4 exports.
+- **Horizontal Jump, Angles V2 & Teams UX:**
+  - Added **Horizontal Jump** measurement flow, modernized **Angles V2** workspace & detail views, and overhauled **Jumps marking/results**, **Athletes**, **Groups**, and **Testing** UX.
+- **Universal Colorblind-Friendly Mode (Okabe-Ito) & Hardening:**
+  - Added **Colorblind mode** in *Settings → Appearance* applying the colorblind-safe Okabe-Ito palette across Light/Dark themes (even over Material You), tracking overlays, Live Encoder, charts, Camera HUD, Horizontal Jump, and Export Studio PNG/MP4 outputs.
+  - Comprehensive stability and audit hardening (ARM64 `O_DIRECTORY` fix, coroutine cancellation propagation, Room chunked queries, backup input validation, thread-safe Live Encoder lifecycle, safe Compose bitmap lifecycle).
+- **Localization & compliance:**
+  - 14 store locales / 15 resource catalogs (`2298` synchronized strings), `FVP_ENABLED=false` in release, `ANGLE_MULTI_FRAME_SAVE_UI_ENABLED=true`, 100% offline with zero `INTERNET` / `ACCESS_NETWORK_STATE` permissions.
+
 ## 1.4.0 (versionCode 13) — Production release candidate
 
 - **Unified Export Studio (Image PNG & Video MP4):**

@@ -199,10 +199,10 @@ class AngleWorkspaceFrameBindingTest {
 
     @Test
     fun `la etiqueta de instante usa el PTS de la fuente`() {
-        assertEquals("0:00", angleFrameTimestampLabel(0L))
-        assertEquals("0:07", angleFrameTimestampLabel(7_500_000L))
-        assertEquals("1:05", angleFrameTimestampLabel(65_000_000L))
-        assertEquals("0:00", angleFrameTimestampLabel(-5L))
+        assertEquals("0:00.0", angleFrameTimestampLabel(0L))
+        assertEquals("0:07.5", angleFrameTimestampLabel(7_500_000L))
+        assertEquals("1:05.0", angleFrameTimestampLabel(65_000_000L))
+        assertEquals("0:00.0", angleFrameTimestampLabel(-5L))
     }
 }
 

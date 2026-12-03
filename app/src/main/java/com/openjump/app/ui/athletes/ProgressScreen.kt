@@ -94,6 +94,7 @@ fun ProgressScreen(
     onBack: () -> Unit,
     onMeasurementSelected: (Long, Int?) -> Unit,
     onEncoderSelected: (Long) -> Unit,
+    onLoadVelocityProfile: ((EncoderExercise) -> Unit)? = null,
 ) {
     val model: ProgressViewModel = viewModel(key = "progress-$athleteId", factory = ProgressViewModel.factory(athleteId))
     val athlete by model.athlete.collectAsStateWithLifecycle()
@@ -155,8 +156,13 @@ fun ProgressScreen(
                         when (val page = pages[pageIndex]) {
                             is ProgressPage.Jump -> JumpProgressPage(page.protocol,
                                 jumpSeries.orEmpty().filter { it.condition.protocolId == page.protocol }, onMeasurementSelected)
-                            is ProgressPage.Encoder -> EncoderProgressPage(page.exercise,
-                                encoderRecords.orEmpty().filter { it.exercise == page.exercise }, model, onEncoderSelected)
+                            is ProgressPage.Encoder -> EncoderProgressPage(
+                                exercise = page.exercise,
+                                records = encoderRecords.orEmpty().filter { it.exercise == page.exercise },
+                                model = model,
+                                open = onEncoderSelected,
+                                onLoadVelocityProfile = onLoadVelocityProfile,
+                            )
                         }
                     }
                 }
@@ -227,9 +233,15 @@ private fun formatBox(height: Double): String = MeasurementFormatting.format(
     height, MeasurementQuantity.SHORT_LENGTH_CM, LocalUnitSystem.current, currentAppLocale(), decimals = 2)
 
 @Composable
-private fun EncoderProgressPage(exercise: String, records: List<AthleteEncoderRecord>,
-    model: ProgressViewModel, open: (Long) -> Unit) {
+private fun EncoderProgressPage(
+    exercise: String,
+    records: List<AthleteEncoderRecord>,
+    model: ProgressViewModel,
+    open: (Long) -> Unit,
+    onLoadVelocityProfile: ((EncoderExercise) -> Unit)? = null,
+) {
     val loads = encoderSeriesRepresentatives(records)
+    val parsedExercise = remember(exercise) { runCatching { EncoderExercise.valueOf(exercise) }.getOrNull() }
     var selectedLoad by rememberSaveable(exercise) { mutableStateOf<Double?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
     val selected = loads.firstOrNull { it.loadKg == selectedLoad } ?: loads.firstOrNull() ?: return
@@ -238,16 +250,27 @@ private fun EncoderProgressPage(exercise: String, records: List<AthleteEncoderRe
         points = model.encoderPoints(exercise, selected.loadKg).map { ProgressPoint(it.id, 0, it.dateTime, it.value, false) }
     }
     Column {
-        Box(Modifier.padding(horizontal = Spacing.screenHorizontal)) {
-            TextButton(onClick = { menuOpen = true }) {
-                Text(MeasurementFormatting.format(selected.loadKg, MeasurementQuantity.MASS_KG,
-                    LocalUnitSystem.current, currentAppLocale()) + "  ▾")
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.screenHorizontal),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box {
+                TextButton(onClick = { menuOpen = true }) {
+                    Text(MeasurementFormatting.format(selected.loadKg, MeasurementQuantity.MASS_KG,
+                        LocalUnitSystem.current, currentAppLocale()) + "  ▾")
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    loads.forEach { load -> DropdownMenuItem(text = {
+                        Text(MeasurementFormatting.format(load.loadKg, MeasurementQuantity.MASS_KG,
+                            LocalUnitSystem.current, currentAppLocale()))
+                    }, onClick = { selectedLoad = load.loadKg; menuOpen = false }) }
+                }
             }
-            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                loads.forEach { load -> DropdownMenuItem(text = {
-                    Text(MeasurementFormatting.format(load.loadKg, MeasurementQuantity.MASS_KG,
-                        LocalUnitSystem.current, currentAppLocale()))
-                }, onClick = { selectedLoad = load.loadKg; menuOpen = false }) }
+            if (onLoadVelocityProfile != null && parsedExercise != null) {
+                TextButton(onClick = { onLoadVelocityProfile(parsedExercise) }) {
+                    Text(stringResource(R.string.lvp_open_from_progress))
+                }
             }
         }
         val visible = points

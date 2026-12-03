@@ -1,25 +1,36 @@
 package com.openjump.app.ui.testing
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,8 +43,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -61,7 +77,12 @@ import com.openjump.app.ui.LocalUnitSystem
 import com.openjump.app.ui.MeasurementFormatting
 import com.openjump.app.ui.MeasurementQuantity
 import com.openjump.app.ui.UnitAwareNumericInputState
+import com.openjump.app.ui.components.DropHeightRulerSheet
 import com.openjump.app.ui.components.EmptyState
+import com.openjump.app.ui.components.PlateDiameterRulerSheet
+import com.openjump.app.ui.components.WeightPickerField
+import com.openjump.app.ui.components.WeightRulerPreset
+import com.openjump.app.ui.components.WeightRulerSheet
 import com.openjump.app.ui.currentAppLocale
 import com.openjump.app.ui.components.OpenJumpTopAppBar
 import com.openjump.app.ui.components.DiscardConfirmDialog
@@ -127,6 +148,9 @@ fun TestingScreen(
         mutableStateOf(UnitAwareNumericInputState.initial("", unitSystem))
     }
     var exerciseName by remember { mutableStateOf(EncoderExercise.BENCH_PRESS.name) }
+    var showDropRuler by rememberSaveable { mutableStateOf(false) }
+    var showLoadRuler by rememberSaveable { mutableStateOf(false) }
+    var showPlateRuler by rememberSaveable { mutableStateOf(false) }
     var loadInput by rememberSaveable(stateSaver = UnitAwareNumericInputState.Saver) {
         mutableStateOf(UnitAwareNumericInputState.initial("", unitSystem))
     }
@@ -162,6 +186,67 @@ fun TestingScreen(
         TestingFamily.ENCODER -> load != null && load.isFinite() && load >= 0.0 &&
             plate != null && EncoderSettings.isValidPlateDiameterCm(plate)
     }
+    if (showDropRuler) {
+        DropHeightRulerSheet(
+            title = stringResource(R.string.protocol_drop_height),
+            initialCanonicalCm = drop,
+            unitProfile = unitSystem,
+            onDismiss = { showDropRuler = false },
+            onConfirmCanonicalCm = { canonicalCm ->
+                val formatted = MeasurementFormatting.formatInputValue(
+                    canonicalCm,
+                    MeasurementQuantity.SHORT_LENGTH_CM,
+                    unitSystem,
+                    locale,
+                    maximumDecimals = 2,
+                )
+                dropInput = UnitAwareNumericInputState.initial(formatted, unitSystem, canonicalCm)
+                showDropRuler = false
+            },
+        )
+    }
+
+    if (showLoadRuler) {
+        WeightRulerSheet(
+            title = stringResource(R.string.encoder_total_load),
+            initialCanonicalKg = load,
+            unitProfile = unitSystem,
+            preset = WeightRulerPreset.BARBELL_LOAD,
+            onDismiss = { showLoadRuler = false },
+            onConfirmCanonicalKg = { canonicalKg ->
+                val formatted = MeasurementFormatting.formatInputValue(
+                    canonicalKg,
+                    MeasurementQuantity.MASS_KG,
+                    unitSystem,
+                    locale,
+                    maximumDecimals = 2,
+                )
+                loadInput = UnitAwareNumericInputState.initial(formatted, unitSystem, canonicalKg)
+                showLoadRuler = false
+            },
+        )
+    }
+
+    if (showPlateRuler) {
+        PlateDiameterRulerSheet(
+            title = stringResource(R.string.settings_plate_label),
+            initialCanonicalCm = plate,
+            unitProfile = unitSystem,
+            onDismiss = { showPlateRuler = false },
+            onConfirmCanonicalCm = { canonicalCm ->
+                val formatted = MeasurementFormatting.formatInputValue(
+                    canonicalCm,
+                    MeasurementQuantity.SHORT_LENGTH_CM,
+                    unitSystem,
+                    locale,
+                    maximumDecimals = 2,
+                )
+                plateInput = UnitAwareNumericInputState.initial(formatted, unitSystem, canonicalCm)
+                showPlateRuler = false
+            },
+        )
+    }
+
     Scaffold(topBar = {
         OpenJumpTopAppBar(
             title = stringResource(R.string.testing_title),
@@ -189,7 +274,7 @@ fun TestingScreen(
                     selected = family == TestingFamily.ENCODER,
                     onClick = { family = TestingFamily.ENCODER },
                     label = {
-                        Text("${stringResource(R.string.testing_encoder)} · ${stringResource(R.string.labs_experimental)}")
+                        Text(stringResource(R.string.testing_encoder))
                     },
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 )
@@ -208,18 +293,20 @@ fun TestingScreen(
                     }
                 }
                 if (protocol?.requiredSetup?.contains(SetupField.DROP_HEIGHT_CM) == true) {
-                    OutlinedTextField(
-                        dropText,
-                        { value -> dropInput = UnitAwareNumericInputState.edited(value, unitSystem, MeasurementQuantity.SHORT_LENGTH_CM, locale) },
-                        Modifier.fillMaxWidth(),
-                        label = { Text("${stringResource(R.string.protocol_drop_height)} (${shortLengthUnit.symbol})") },
-                        singleLine = true,
-                        isError = dropInput.requiresReview || dropInvalid || dropText.isNotBlank() && (drop == null || drop <= 0.0),
+                    WeightPickerField(
+                        label = stringResource(R.string.protocol_drop_height),
+                        valueText = dropText,
+                        unitSymbol = shortLengthUnit.symbol,
+                        onClick = { showDropRuler = true },
                         supportingText = when {
-                            dropInput.requiresReview -> { { Text(stringResource(R.string.unit_input_review_required)) } }
-                            dropInvalid -> { { Text(stringResource(R.string.unit_input_invalid)) } }
+                            dropInput.requiresReview -> stringResource(R.string.unit_input_review_required)
+                            dropInvalid -> stringResource(R.string.unit_input_invalid)
+                            dropText.isBlank() -> stringResource(R.string.protocol_drop_height_required)
+                            drop == null || !drop.isFinite() || drop <= 0.0 -> stringResource(R.string.protocol_drop_height_error)
                             else -> null
                         },
+                        isError = dropInput.requiresReview || dropInvalid || dropText.isNotBlank() && (drop == null || drop <= 0.0),
+                        modifier = Modifier.testTag("testing-drop-height-picker"),
                     )
                 }
             } else {
@@ -229,31 +316,31 @@ fun TestingScreen(
                         FilterChip(exerciseName == exercise.name, { exerciseName = exercise.name }, label = { Text(stringResource(exercise.titleResource())) })
                     }
                 }
-                OutlinedTextField(
-                    loadText,
-                    { value -> loadInput = UnitAwareNumericInputState.edited(value, unitSystem, MeasurementQuantity.MASS_KG, locale) },
-                    Modifier.fillMaxWidth(),
-                    label = { Text("${stringResource(R.string.encoder_total_load)} (${massUnit.symbol})") },
-                    singleLine = true,
-                    isError = loadInput.requiresReview || loadInvalid || loadText.isNotBlank() && (load == null || load < 0.0),
+                WeightPickerField(
+                    label = stringResource(R.string.encoder_total_load),
+                    valueText = loadText,
+                    unitSymbol = massUnit.symbol,
+                    onClick = { showLoadRuler = true },
                     supportingText = when {
-                        loadInput.requiresReview -> { { Text(stringResource(R.string.unit_input_review_required)) } }
-                        loadInvalid -> { { Text(stringResource(R.string.unit_input_invalid)) } }
+                        loadInput.requiresReview -> stringResource(R.string.unit_input_review_required)
+                        loadInvalid -> stringResource(R.string.unit_input_invalid)
                         else -> null
                     },
+                    isError = loadInput.requiresReview || loadInvalid || (loadText.isNotBlank() && (load == null || load < 0.0)),
+                    modifier = Modifier.testTag("testing-load-picker"),
                 )
-                OutlinedTextField(
-                    plateText,
-                    { value -> plateInput = UnitAwareNumericInputState.edited(value, unitSystem, MeasurementQuantity.SHORT_LENGTH_CM, locale) },
-                    Modifier.fillMaxWidth(),
-                    label = { Text("${stringResource(R.string.settings_plate_label)} (${shortLengthUnit.symbol})") },
-                    singleLine = true,
-                    isError = plateInput.requiresReview || plateInvalid || plateText.isNotBlank() && (plate == null || !EncoderSettings.isValidPlateDiameterCm(plate)),
+                WeightPickerField(
+                    label = stringResource(R.string.settings_plate_label),
+                    valueText = plateText,
+                    unitSymbol = shortLengthUnit.symbol,
+                    onClick = { showPlateRuler = true },
                     supportingText = when {
-                        plateInput.requiresReview -> { { Text(stringResource(R.string.unit_input_review_required)) } }
-                        plateInvalid -> { { Text(stringResource(R.string.unit_input_invalid)) } }
+                        plateInput.requiresReview -> stringResource(R.string.unit_input_review_required)
+                        plateInvalid -> stringResource(R.string.unit_input_invalid)
                         else -> null
                     },
+                    isError = plateInput.requiresReview || plateInvalid || (plateText.isNotBlank() && (plate == null || !EncoderSettings.isValidPlateDiameterCm(plate))),
+                    modifier = Modifier.testTag("testing-plate-picker"),
                 )
             }
             OutlinedTextField(targetText, { targetText = it.filter(Char::isDigit) }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.testing_target_attempts)) }, singleLine = true)
@@ -286,9 +373,8 @@ fun TestingScreen(
                         headlineContent = { Text(session.groupNameSnapshot ?: stringResource(R.string.testing_group)) },
                         supportingContent = {
                             Text(
-                                listOfNotNull(
+                                listOf(
                                     if (encoderSession) stringResource(R.string.testing_encoder) else stringResource(R.string.testing_jump),
-                                    stringResource(R.string.labs_experimental).takeIf { encoderSession },
                                     testingStatusLabel(session.status),
                                 ).joinToString(" · "),
                             )
@@ -316,8 +402,10 @@ fun TestingRunnerScreen(
     onMeasure: (TestingSessionEntity, TestingParticipantProgress, Set<Long>) -> Unit,
 ) {
     var detail by remember(sessionId) { mutableStateOf<com.openjump.app.data.TestingSessionWithParticipants?>(null) }
+    var loaded by remember(sessionId) { mutableStateOf(false) }
     var progress by remember(sessionId) { mutableStateOf<List<TestingParticipantProgress>>(emptyList()) }
     var refresh by remember(sessionId) { mutableIntStateOf(0) }
+    var showOverflowMenu by remember(sessionId) { mutableStateOf(false) }
     var confirmCancel by remember(sessionId) { mutableStateOf(false) }
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, sessionId) {
@@ -330,9 +418,27 @@ fun TestingRunnerScreen(
     LaunchedEffect(sessionId, refresh) {
         detail = viewModel.detail(sessionId)
         progress = viewModel.progress(sessionId)
+        loaded = true
+    }
+    if (!loaded) {
+        Scaffold(topBar = { OpenJumpTopAppBar(stringResource(R.string.testing_title), onBack, stringResource(R.string.common_back)) }) { padding ->
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        }
+        return
     }
     val session = detail?.session
-    if (session == null) { Text(stringResource(R.string.error_invalid_measurement), Modifier.padding(Spacing.screenHorizontal)); return }
+    if (session == null) {
+        Scaffold(topBar = { OpenJumpTopAppBar(stringResource(R.string.testing_title), onBack, stringResource(R.string.common_back)) }) { padding ->
+            EmptyState(
+                stringResource(R.string.testing_title),
+                stringResource(R.string.error_invalid_measurement),
+                Modifier.fillMaxSize().padding(padding),
+            )
+        }
+        return
+    }
     val current = progress.firstOrNull { it.participant.ordinal == session.currentOrdinal } ?: progress.firstOrNull()
     val isActive = session.status == TestingStatus.ACTIVE.name
     val nextEnabled = isActive && current != null && progress.any {
@@ -341,7 +447,110 @@ fun TestingRunnerScreen(
     val backEnabled = isActive && current != null && progress.any {
         it.participant.ordinal < current.participant.ordinal
     }
-    Scaffold(topBar = { OpenJumpTopAppBar(session.groupNameSnapshot ?: stringResource(R.string.testing_title), onBack, stringResource(R.string.common_back)) }) { padding ->
+    Scaffold(
+        topBar = {
+            OpenJumpTopAppBar(
+                title = session.groupNameSnapshot ?: stringResource(R.string.testing_title),
+                onNavigationClick = onBack,
+                navigationContentDescription = stringResource(R.string.common_back),
+                actions = {
+                    if (isActive) {
+                        Box {
+                            val moreDescription = stringResource(R.string.encoder_reference_more_options)
+                            IconButton(
+                                onClick = { showOverflowMenu = true },
+                                modifier = Modifier.semantics { contentDescription = moreDescription },
+                            ) {
+                                val color = LocalContentColor.current
+                                Canvas(modifier = Modifier.size(20.dp)) {
+                                    val radius = 2.dp.toPx()
+                                    val cx = size.width / 2f
+                                    val cy = size.height / 2f
+                                    val step = 6.dp.toPx()
+                                    drawCircle(color = color, radius = radius, center = Offset(cx, cy - step))
+                                    drawCircle(color = color, radius = radius, center = Offset(cx, cy))
+                                    drawCircle(color = color, radius = radius, center = Offset(cx, cy + step))
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.testing_completed)) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        viewModel.complete(sessionId) { onBack() }
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            stringResource(R.string.testing_cancel),
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        confirmCancel = true
+                                    },
+                                )
+                            }
+                        }
+                    }
+                },
+            )
+        },
+        bottomBar = {
+            if (isActive) {
+                Surface(modifier = Modifier.fillMaxWidth(), tonalElevation = 3.dp) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
+                            verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                        ) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                                OutlinedButton(
+                                    onClick = { viewModel.back(sessionId) { refresh++ } },
+                                    enabled = backEnabled,
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                ) { Text(stringResource(R.string.testing_previous)) }
+                                OutlinedButton(
+                                    onClick = { current?.let { viewModel.skip(sessionId, it.participant.athleteId) { refresh++ } } },
+                                    enabled = isActive && current != null && !current.isOmitted,
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                ) { Text(stringResource(R.string.testing_skip)) }
+                                OutlinedButton(
+                                    onClick = { viewModel.next(sessionId) { refresh++ } },
+                                    enabled = nextEnabled,
+                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                                ) { Text(stringResource(R.string.testing_next)) }
+                            }
+                            Button(
+                                onClick = {
+                                    current?.let {
+                                        onMeasure(
+                                            session,
+                                            it,
+                                            progress.filter { row -> !row.isOmitted && !row.isComplete }
+                                                .map { row -> row.participant.athleteId }
+                                                .toSet(),
+                                        )
+                                    }
+                                },
+                                enabled = isActive && current != null && !current.isComplete && !current.isOmitted,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                            ) { Text(stringResource(R.string.testing_measure)) }
+                        }
+                    }
+                }
+            }
+        },
+    ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = Spacing.screenHorizontal), verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
             Text(current?.let { stringResource(R.string.testing_current, it.athleteName) } ?: stringResource(R.string.testing_no_current), style = OpenJumpTypes.ScreenTitle)
             Text(stringResource(R.string.testing_runner_progress, current?.completedAttempts ?: 0, session.targetAttempts))
@@ -352,20 +561,6 @@ fun TestingRunnerScreen(
                     ListItem(modifier = Modifier.fillMaxWidth().clickable(enabled = isActive) { viewModel.setCurrent(sessionId, item.participant.ordinal) { refresh++ } }, headlineContent = { Text(item.athleteName) }, supportingContent = { Text("${item.completedAttempts}/${item.targetAttempts} · $label") })
                 }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                OutlinedButton(onClick = { viewModel.back(sessionId) { refresh++ } }, enabled = backEnabled) { Text(stringResource(R.string.testing_previous)) }
-                OutlinedButton(onClick = { current?.let { viewModel.skip(sessionId, it.participant.athleteId) { refresh++ } } }, enabled = isActive && current != null && !current.isOmitted) { Text(stringResource(R.string.testing_skip)) }
-                OutlinedButton(onClick = { viewModel.next(sessionId) { refresh++ } }, enabled = nextEnabled) { Text(stringResource(R.string.testing_next)) }
-            }
-            Button(onClick = { current?.let { onMeasure(
-                    session,
-                    it,
-                    progress.filter { row -> !row.isOmitted && !row.isComplete }
-                        .map { row -> row.participant.athleteId }
-                        .toSet(),
-                ) } }, enabled = isActive && current != null && !current.isComplete && !current.isOmitted, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(stringResource(R.string.testing_measure)) }
-            Button(onClick = { viewModel.complete(sessionId) { onBack() } }, enabled = isActive, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(stringResource(R.string.testing_completed)) }
-            TextButton(onClick = { confirmCancel = true }, enabled = isActive, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(stringResource(R.string.testing_cancel)) }
             if (confirmCancel) {
                 // Cancelar una sesion en curso ya no es un tap accidental: dialogo
                 // con el efecto explicado. Ver F-008.

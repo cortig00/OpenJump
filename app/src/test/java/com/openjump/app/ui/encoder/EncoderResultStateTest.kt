@@ -34,6 +34,37 @@ class EncoderResultStateTest {
     }
 
     @Test
+    fun `load edit is allowed only while the active result is unsaved`() {
+        val active = EncoderResultState.Content(analysis = baseAnalysis())
+
+        assertTrue(active.canEditLoad())
+        assertFalse(active.copy(saving = true).canEditLoad())
+        assertFalse(active.copy(savedId = 9L).canEditLoad())
+        // Testing-linked sessions keep the protocol-fixed load: the editor must not look enabled.
+        assertFalse(active.copy(testingSessionId = 3L).canEditLoad())
+    }
+
+    @Test
+    fun `saved load edit is blocked by protocol link, delete, note write and in-flight edit`() {
+        assertTrue(canEditEncoderLoad(testingSessionId = null, deleting = false, notesSaving = false, loadBusy = false))
+        // Testing-linked sessions have a protocol-fixed load, also enforced by the guarded DAO query.
+        assertFalse(canEditEncoderLoad(testingSessionId = 4L, deleting = false, notesSaving = false, loadBusy = false))
+        assertFalse(canEditEncoderLoad(testingSessionId = null, deleting = true, notesSaving = false, loadBusy = false))
+        assertFalse(canEditEncoderLoad(testingSessionId = null, deleting = false, notesSaving = true, loadBusy = false))
+        assertFalse(canEditEncoderLoad(testingSessionId = null, deleting = false, notesSaving = false, loadBusy = true))
+        // A repetition write cannot interleave with a load correction either.
+        assertFalse(
+            canEditEncoderLoad(
+                testingSessionId = null,
+                deleting = false,
+                notesSaving = false,
+                loadBusy = false,
+                repetitionsBusy = true,
+            ),
+        )
+    }
+
+    @Test
     fun `selection after removal prefers successor then previous and clears when empty`() {
         val repetitions = repetitions(3)
 

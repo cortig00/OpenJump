@@ -109,6 +109,7 @@ data class OpenJumpColors(
     val progressCompletedContent: Color,
     val onboardingIllustrationSurface: Color,
     val isDark: Boolean,
+    val colorblindSafe: Boolean = false,
 )
 
 private val LightOpenJumpColors = OpenJumpColors(
@@ -160,27 +161,84 @@ object OpenJumpTheme {
 fun OpenJumpTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     dynamicColor: Boolean = false,
+    colorblindMode: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
     val useDynamicColor = dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-    val colors = when {
+    val baseMaterialColors = when {
         useDynamicColor && darkTheme -> dynamicDarkColorScheme(context)
         useDynamicColor -> dynamicLightColorScheme(context)
         darkTheme -> DarkColors
         else -> LightColors
     }
+    val colors = if (colorblindMode) {
+        if (darkTheme) {
+            baseMaterialColors.copy(
+                primary = ColorblindDarkPrimary,
+                onPrimary = ColorblindDarkOnPrimary,
+                primaryContainer = ColorblindDarkPrimaryContainer,
+                onPrimaryContainer = ColorblindDarkOnPrimaryContainer,
+                tertiary = ColorblindDarkWarning,
+                tertiaryContainer = ColorblindDarkWarningContainer,
+                error = ColorblindDarkError,
+                onError = ColorblindDarkOnError,
+                errorContainer = ColorblindDarkErrorContainer,
+                onErrorContainer = ColorblindDarkOnErrorContainer,
+            )
+        } else {
+            baseMaterialColors.copy(
+                primary = ColorblindLightPrimary,
+                primaryContainer = ColorblindLightPrimaryContainer,
+                onPrimaryContainer = ColorblindLightOnPrimaryContainer,
+                tertiary = ColorblindLightWarning,
+                tertiaryContainer = ColorblindLightWarningContainer,
+                error = ColorblindLightError,
+                errorContainer = ColorblindLightErrorContainer,
+                onErrorContainer = ColorblindLightOnErrorContainer,
+            )
+        }
+    } else {
+        baseMaterialColors
+    }
     val baseOpenJumpColors = if (darkTheme) DarkOpenJumpColors else LightOpenJumpColors
-    val openJumpColors = if (useDynamicColor) {
-        baseOpenJumpColors.copy(
+    val openJumpColors = when {
+        colorblindMode && darkTheme -> baseOpenJumpColors.copy(
+            positive = ColorblindDarkPositive,
+            positiveContainer = ColorblindDarkPositiveContainer,
+            warning = ColorblindDarkWarning,
+            warningContainer = ColorblindDarkWarningContainer,
+            dataBlue = ColorblindDarkDataAccent,
+            dataBlueContainer = ColorblindDarkDataAccentContainer,
+            navigationSelectedContainer = ColorblindDarkPrimaryContainer,
+            navigationSelectedContent = ColorblindDarkOnPrimaryContainer,
+            progressCompletedContainer = ColorblindDarkPrimaryContainer,
+            progressCompletedContent = ColorblindDarkOnPrimaryContainer,
+            colorblindSafe = true,
+        )
+        colorblindMode -> baseOpenJumpColors.copy(
+            positive = ColorblindLightPositive,
+            positiveContainer = ColorblindLightPositiveContainer,
+            warning = ColorblindLightWarning,
+            warningContainer = ColorblindLightWarningContainer,
+            dataBlue = ColorblindLightDataAccent,
+            dataBlueContainer = ColorblindLightDataAccentContainer,
+            navigationSelectedContainer = ColorblindLightPrimaryContainer,
+            navigationSelectedContent = ColorblindLightOnPrimaryContainer,
+            progressCompletedContainer = ColorblindLightPrimaryContainer,
+            progressCompletedContent = ColorblindLightOnPrimaryContainer,
+            colorblindSafe = true,
+        )
+        useDynamicColor -> baseOpenJumpColors.copy(
             navigationSelectedContainer = colors.primaryContainer,
             navigationSelectedContent = colors.onPrimaryContainer,
             progressCompletedContainer = colors.primaryContainer,
             progressCompletedContent = colors.onPrimaryContainer,
         )
-    } else {
-        baseOpenJumpColors
+        else -> baseOpenJumpColors
     }
+    // Keep non-Compose Canvas renderers (MP4 overlays, HUD, share card) in sync with theme mode.
+    com.openjump.app.tracking.TrackingVisualStyle.colorblindSafe = colorblindMode
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {

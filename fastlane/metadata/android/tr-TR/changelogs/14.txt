@@ -1,0 +1,5 @@
+OpenJump 1.5.0:
+• Canlı VBT Encoder, Silkme/Koparma, 4 noktalı kalibrasyon, serbest nokta/HDR takibi ve daha net tekrar kalitesi.
+• Export Studio: MP4 HUD canlı grafik, tekrar/set bazlı bar yolu, en iyi tekrar/sıçrama klibi, Sayers gücü ve güvenilir .MOV/HDR dışa aktarma.
+• Yatay sıçrama, Açılar V2 ve yenilenen Sıçramalar, Sporcular ve Takımlar UX.
+• Uygulama, takip ve dışa aktarmada Renk körlüğü modu + kararlılık iyileştirmeleri. %100 çevrimdışı.

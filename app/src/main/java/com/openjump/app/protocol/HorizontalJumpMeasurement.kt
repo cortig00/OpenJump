@@ -95,11 +95,68 @@ data class HorizontalJumpDraft(
         }
     }
 
+    fun moveCalibrationPoint(isPointA: Boolean, point: ImagePoint): HorizontalJumpDraft {
+        val frameIndex = calibrationFrameIndex ?: return this
+        return if (isPointA) {
+            if (calibrationPointA == null) return this
+            copy(calibrationPointA = point, calibrationFrameIndex = frameIndex, calibration = null)
+        } else {
+            if (calibrationPointB == null) return this
+            copy(calibrationPointB = point, calibrationFrameIndex = frameIndex, calibration = null)
+        }
+    }
+
+    fun moveStartPoint(point: ImagePoint): HorizontalJumpDraft {
+        val current = startPoint ?: return this
+        return copy(startPoint = current.copy(point = point))
+    }
+
+    fun moveLandingHeel(point: ImagePoint): HorizontalJumpDraft {
+        val current = landingHeel ?: return this
+        return copy(landingHeel = current.copy(point = point))
+    }
+
     fun clearCalibration(): HorizontalJumpDraft = HorizontalJumpDraft()
 
     fun clearStartPoint(): HorizontalJumpDraft = copy(startPoint = null, landingHeel = null)
 
     fun clearLandingHeel(): HorizontalJumpDraft = copy(landingHeel = null)
+
+    /**
+     * Flight duration in ms between takeoff and first heel contact when both marks sit
+     * inside a biomechanically plausible standing-long-jump window (100 ms – 1200 ms).
+     * Returns null when the start mark was placed long before actual takeoff or timestamps
+     * are degenerate, so implausible speeds are never fabricated.
+     */
+    fun flightTimeMsOrNull(): Double? {
+        val start = startPoint ?: return null
+        val landing = landingHeel ?: return null
+        val deltaUs = landing.ptsUs - start.ptsUs
+        if (deltaUs <= 0L) return null
+        val flightMs = deltaUs / 1_000.0
+        return flightMs.takeIf { it in MIN_PLAUSIBLE_FLIGHT_TIME_MS..MAX_PLAUSIBLE_FLIGHT_TIME_MS }
+    }
+
+    /** Mean horizontal velocity across flight (D / t_flight) when both distance and flight time are plausible. */
+    fun meanHorizontalVelocityMpsOrNull(): Double? {
+        val flightMs = flightTimeMsOrNull() ?: return null
+        val distanceM = runCatching(::distanceMeters).getOrNull() ?: return null
+        val velocity = distanceM / (flightMs / 1_000.0)
+        return velocity.takeIf {
+            it.isFinite() && it in MIN_PLAUSIBLE_HORIZONTAL_VELOCITY_MPS..MAX_PLAUSIBLE_HORIZONTAL_VELOCITY_MPS
+        }
+    }
+
+    /** Ratio of calibrated reference length to measured jump distance (higher = less extrapolation error). */
+    fun referenceToJumpRatio(): Double? {
+        val cal = calibration ?: return null
+        val distanceM = runCatching(::distanceMeters).getOrNull()?.takeIf { it > 0.0 } ?: return null
+        return (cal.referenceLengthM / distanceM).takeIf { it.isFinite() && it > 0.0 }
+    }
+
+    /** True when the calibrated floor reference is shorter than 35% of the measured jump. */
+    fun isReferenceShortWarning(): Boolean =
+        (referenceToJumpRatio() ?: Double.POSITIVE_INFINITY) < SHORT_REFERENCE_RATIO_THRESHOLD
 
     fun validationIssue(): MeasurementValidationIssue? {
         val calibration = calibration ?: return MeasurementValidationIssue.HORIZONTAL_CALIBRATION
@@ -133,5 +190,15 @@ data class HorizontalJumpDraft(
             checkNotNull(landingHeel).point,
             checkNotNull(calibration),
         )
+    }
+
+    companion object {
+        const val MIN_PLAUSIBLE_FLIGHT_TIME_MS = 100.0
+        const val MAX_PLAUSIBLE_FLIGHT_TIME_MS = 1_200.0
+        const val MIN_PLAUSIBLE_HORIZONTAL_VELOCITY_MPS = 0.5
+        const val MAX_PLAUSIBLE_HORIZONTAL_VELOCITY_MPS = 12.0
+        const val SHORT_REFERENCE_RATIO_THRESHOLD = 0.35
+        const val MIN_MANUAL_DISTANCE_M = 0.10
+        const val MAX_MANUAL_DISTANCE_M = 6.00
     }
 }

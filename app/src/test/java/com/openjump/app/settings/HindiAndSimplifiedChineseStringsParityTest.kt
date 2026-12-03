@@ -386,7 +386,7 @@ class HindiAndSimplifiedChineseStringsParityTest {
     @Test
     fun `the sayers limitation keeps the literal percent of the source`() {
         val base = parse(BASE_LOCALE, basePath())
-        assertEquals(setOf(SAYERS_LIMITATION), base.unformatted)
+        assertEquals(setOf(SAYERS_LIMITATION, "encoder_reason_explain_rom_outlier"), base.unformatted)
         for ((tag, path) in NEW_CATALOGS) {
             val catalog = parse(tag, path)
             val baseValue = base.strings.getValue(SAYERS_LIMITATION)
@@ -537,7 +537,7 @@ class HindiAndSimplifiedChineseStringsParityTest {
         const val SAYERS_LIMITATION = "result_estimates_sayers_limitation"
         const val HINDI_AUTONYM = "हिंदी"
         const val CHINESE_AUTONYM = "简体中文"
-        const val EXPECTED_STRINGS = 2004
+        const val EXPECTED_STRINGS = 2298
         const val EXPECTED_PLURALS = 12
         const val EXPECTED_PLURAL_ITEMS = 24
         const val MIN_EXPECTED_KEYS = 1900

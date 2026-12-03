@@ -13,6 +13,18 @@ class DataExportWritersTest {
     private val athlete = ExportAthlete("9007199254740993", "=Unsafe, \"Name\"\n", "2000-01-02", "F")
 
     @Test
+    fun csvCellFormatsFiniteFloatAndRejectsNonFinite() {
+        assertEquals("1.5", CsvDataExportWriter.cell(1.5f))
+        assertEquals("-0.25", CsvDataExportWriter.cell(-0.25f))
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            CsvDataExportWriter.cell(Float.NaN)
+        }
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            CsvDataExportWriter.cell(Float.POSITIVE_INFINITY)
+        }
+    }
+
+    @Test
     fun jsonIsVersionedHierarchicalAndKeepsTextExact() {
         val document = DataExportDocument(
             exportedAt = Instant.parse("2026-08-30T21:53:00Z").toString(),

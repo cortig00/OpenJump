@@ -8,10 +8,14 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -54,14 +58,21 @@ internal fun AngleWorkspaceResponsiveLayout(
                 // no le roban altura al vídeo.
                 filmstrip()
             }
-            Column(
+            Surface(
                 modifier = Modifier
                     .widthIn(max = plan.lateralPanelMaxWidthDp.dp)
-                    .fillMaxHeight()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = Spacing.sm, vertical = Spacing.xs),
+                    .fillMaxHeight(),
+                tonalElevation = 2.dp,
             ) {
-                controls(Modifier.fillMaxWidth())
+                Column(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .navigationBarsPadding()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = Spacing.sm, vertical = Spacing.xs),
+                ) {
+                    controls(Modifier.fillMaxWidth())
+                }
             }
         }
 
@@ -71,13 +82,22 @@ internal fun AngleWorkspaceResponsiveLayout(
             // Los controles NUNCA pueden consumir la etapa: su altura está acotada por el plan
             // (`controlsMaxHeightDp` deja fuera una etapa positiva) y el contenido que no cabe se
             // desplaza dentro. Con fontScale 2 o un motivo de error largo todo sigue alcanzable.
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = plan.controlsMaxHeightDp.dp)
-                    .verticalScroll(rememberScrollState()),
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                tonalElevation = 2.dp,
             ) {
-                controls(Modifier.fillMaxWidth())
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .heightIn(max = plan.controlsMaxHeightDp.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        controls(Modifier.fillMaxWidth())
+                    }
+                }
             }
         }
     }

@@ -77,16 +77,31 @@ fun VideoCoordinateMapper.isPlateCircleVisible(
     center: ImagePoint,
     diameterPx: Double,
     angleRadians: Double,
+): Boolean = isPlateEllipseVisible(
+    center = center,
+    majorAxisPx = diameterPx,
+    minorAxisPx = diameterPx,
+    angleRadians = angleRadians,
+)
+
+/** Exact viewport visibility check for a rotated plate ellipse. */
+fun VideoCoordinateMapper.isPlateEllipseVisible(
+    center: ImagePoint,
+    majorAxisPx: Double,
+    minorAxisPx: Double,
+    angleRadians: Double,
 ): Boolean {
     if (!center.x.isFinite() || !center.y.isFinite() ||
-        !diameterPx.isFinite() || diameterPx <= 0.0 || !angleRadians.isFinite()
+        !majorAxisPx.isFinite() || majorAxisPx <= 0.0 ||
+        !minorAxisPx.isFinite() || minorAxisPx <= 0.0 ||
+        minorAxisPx > majorAxisPx + 1e-6 || !angleRadians.isFinite()
     ) return false
-    val radius = diameterPx / 2.0
-    // The effective proposal is a circle. Its viewport extents are independent
-    // of the stored handle angle; using cos/sin here would make a 90° circle
-    // appear to have zero horizontal extent.
-    val xExtent = radius
-    val yExtent = radius
+    val a = majorAxisPx / 2.0
+    val b = minorAxisPx / 2.0
+    val cosA = kotlin.math.cos(angleRadians)
+    val sinA = kotlin.math.sin(angleRadians)
+    val xExtent = kotlin.math.hypot(a * cosA, b * sinA)
+    val yExtent = kotlin.math.hypot(a * sinA, b * cosA)
     val points = listOf(
         ImagePoint(center.x - xExtent, center.y - yExtent),
         ImagePoint(center.x - xExtent, center.y + yExtent),

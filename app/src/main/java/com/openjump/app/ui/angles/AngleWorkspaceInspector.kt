@@ -12,6 +12,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
@@ -173,7 +174,97 @@ internal fun AngleWorkspaceInspector(
                     Text(stringResource(R.string.angle_workspace_inspector_close))
                 }
             }
+            Text(
+                text = stringResource(R.string.angle_workspace_inspector_angles),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            if (angles.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.angle_list_empty),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            angles.forEach { angle ->
+                // Envoltorio estable para tests: la etiqueta declarada angleInspectorRowTag(id)
+                // nunca se adjuntó en producción y los tests no encontraban la fila. El Box no
+                // intercepta el clic (sin clickable): el selectable del AngleRow sigue dueño.
+                Box(
+                    modifier = Modifier.testTag(angleInspectorRowTag(angle.id)),
+                ) {
+                    AngleRow(
+                        angle = angle,
+                        selected = angle.id == editor?.selectedAngleId,
+                        degreesText = formatDegrees((angle.measurement as AngleMeasurement.Measured).degrees),
+                        hiddenLabel = stringResource(R.string.angle_hidden),
+                        onSelect = {
+                            // Inspeccionar un ángulo conserva el borrador A/B pendiente; solo cambia
+                            // qué marcas se ajustan.
+                            marker = AngleMarker.A
+                            adjustDraft = false
+                            onSelectAngle(angle.id)
+                        },
+                        onSetVisible = { visible -> onSetVisible(angle.id, visible) },
+                        onRename = { renameTarget = angle },
+                        onColor = { colorTarget = angle },
+                        onDelete = { deleteTarget = angle },
+                    )
+                }
+            }
+            if (draftAdjustable) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                ) {
+                    TextButton(
+                        onClick = {
+                            // Ajustar A/B debe elegir un marcador YA colocado y válido (A por
+                            // defecto) y limpiar el cursor. Si el usuario venía de C (p. ej. una C
+                            // rechazada), el target deja de apuntar a C y reaparecen los chips.
+                            adjustDraft = true
+                            marker = AngleMarker.A
+                            cursor = null
+                        },
+                        enabled = enabled,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = Spacing.xxxl)
+                            .testTag(ANGLE_INSPECTOR_ADJUST_DRAFT_TAG),
+                    ) {
+                        Text(stringResource(R.string.angle_workspace_inspector_adjust_draft))
+                    }
+                    TextButton(
+                        onClick = {
+                            if (onCancelDraft()) {
+                                adjustDraft = false
+                                cursor = null
+                            }
+                        },
+                        enabled = enabled,
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = Spacing.xxxl)
+                            .testTag(ANGLE_INSPECTOR_DISCARD_DRAFT_TAG),
+                    ) {
+                        Text(
+                            stringResource(R.string.angle_workspace_inspector_discard_draft),
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+            } else if (angles.isNotEmpty()) {
+                TextButton(
+                    onClick = onStartAnotherAngle,
+                    enabled = enabled,
+                    modifier = Modifier
+                        .heightIn(min = Spacing.xxxl)
+                        .testTag(ANGLE_INSPECTOR_ADD_ANGLE_TAG),
+                ) {
+                    Text(stringResource(R.string.angle_workspace_add_angle))
+                }
+            }
             if (geometry != null) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 AngleAccessiblePointControls(
                     target = target ?: AngleAccessibleTarget.Draft(AngleMarker.A),
                     geometry = geometry,
@@ -241,92 +332,6 @@ internal fun AngleWorkspaceInspector(
                     ) {
                         Text(stringResource(R.string.angle_workspace_zoom_reset))
                     }
-                }
-            }
-            if (draftAdjustable) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                ) {
-                    TextButton(
-                        onClick = {
-                            // Ajustar A/B debe elegir un marcador YA colocado y válido (A por
-                            // defecto) y limpiar el cursor. Si el usuario venía de C (p. ej. una C
-                            // rechazada), el target deja de apuntar a C y reaparecen los chips.
-                            adjustDraft = true
-                            marker = AngleMarker.A
-                            cursor = null
-                        },
-                        enabled = enabled,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = Spacing.xxxl)
-                            .testTag(ANGLE_INSPECTOR_ADJUST_DRAFT_TAG),
-                    ) {
-                        Text(stringResource(R.string.angle_workspace_inspector_adjust_draft))
-                    }
-                    TextButton(
-                        onClick = {
-                            if (onCancelDraft()) {
-                                adjustDraft = false
-                                cursor = null
-                            }
-                        },
-                        enabled = enabled,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = Spacing.xxxl)
-                            .testTag(ANGLE_INSPECTOR_DISCARD_DRAFT_TAG),
-                    ) {
-                        Text(stringResource(R.string.angle_workspace_inspector_discard_draft))
-                    }
-                }
-            } else if (angles.isNotEmpty()) {
-                TextButton(
-                    onClick = onStartAnotherAngle,
-                    enabled = enabled,
-                    modifier = Modifier
-                        .heightIn(min = Spacing.xxxl)
-                        .testTag(ANGLE_INSPECTOR_ADD_ANGLE_TAG),
-                ) {
-                    Text(stringResource(R.string.angle_workspace_add_angle))
-                }
-            }
-            Text(
-                text = stringResource(R.string.angle_workspace_inspector_angles),
-                style = MaterialTheme.typography.titleMedium,
-            )
-            if (angles.isEmpty()) {
-                Text(
-                    text = stringResource(R.string.angle_list_empty),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            angles.forEach { angle ->
-                // Envoltorio estable para tests: la etiqueta declarada angleInspectorRowTag(id)
-                // nunca se adjuntó en producción y los tests no encontraban la fila. El Box no
-                // intercepta el clic (sin clickable): el selectable del AngleRow sigue dueño.
-                Box(
-                    modifier = Modifier.testTag(angleInspectorRowTag(angle.id)),
-                ) {
-                    AngleRow(
-                        angle = angle,
-                        selected = angle.id == editor?.selectedAngleId,
-                        degreesText = formatDegrees((angle.measurement as AngleMeasurement.Measured).degrees),
-                        hiddenLabel = stringResource(R.string.angle_hidden),
-                        onSelect = {
-                            // Inspeccionar un ángulo conserva el borrador A/B pendiente; solo cambia
-                            // qué marcas se ajustan.
-                            marker = AngleMarker.A
-                            adjustDraft = false
-                            onSelectAngle(angle.id)
-                        },
-                        onSetVisible = { visible -> onSetVisible(angle.id, visible) },
-                        onRename = { renameTarget = angle },
-                        onColor = { colorTarget = angle },
-                        onDelete = { deleteTarget = angle },
-                    )
                 }
             }
         }

@@ -91,21 +91,21 @@ fun OpenJumpIconBadge(
 fun OpenJumpBrandBadge(
     modifier: Modifier = Modifier,
     size: Dp = 32.dp,
-    iconSize: Dp = 20.dp,
+    iconSize: Dp = 23.dp,
 ) {
     val isDark = OpenJumpTheme.isDark
     Surface(
         modifier = modifier.size(size),
         shape = ShapeTokens.small,
         color = if (isDark) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
         } else {
             MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
         },
         border = BorderStroke(
             width = 1.dp,
             color = if (isDark) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.42f)
             } else {
                 MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
             },
@@ -119,7 +119,13 @@ fun OpenJumpBrandBadge(
                 painter = painterResource(R.drawable.ic_openjump_logo),
                 contentDescription = null,
                 modifier = Modifier.size(iconSize),
-                colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.primary),
+                colorFilter = ColorFilter.tint(
+                    if (isDark) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                ),
             )
         }
     }
@@ -129,7 +135,7 @@ fun OpenJumpBrandBadge(
 fun OpenJumpLogoMark(
     modifier: Modifier = Modifier,
 ) {
-    OpenJumpBrandBadge(modifier = modifier, size = 32.dp, iconSize = 20.dp)
+    OpenJumpBrandBadge(modifier = modifier, size = 32.dp, iconSize = 23.dp)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -205,9 +211,9 @@ private fun OpenJumpTopAppBarImpl(
         showBrandLogo -> {
             {
                 if (isHome) {
-                    OpenJumpBrandBadge(size = 36.dp, iconSize = 23.dp)
+                    OpenJumpBrandBadge(size = 36.dp, iconSize = 26.dp)
                 } else {
-                    OpenJumpBrandBadge(size = 32.dp, iconSize = 20.dp)
+                    OpenJumpBrandBadge(size = 32.dp, iconSize = 23.dp)
                 }
             }
         }

@@ -43,8 +43,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.annotation.StringRes
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
@@ -208,6 +210,7 @@ fun EncoderMethodologyScreen(onBack: () -> Unit) {
                 title = stringResource(R.string.encoder_method_technical_title),
                 body = stringResource(R.string.encoder_method_technical_body),
             )
+            TechnicalMethodGroup(specs = encoderTechnicalDeepDives)
             FormulaReferenceGroup(
                 formulas = formulasFor(EncoderFormulaGroup.TECHNICAL),
                 initiallyExpanded = null,
@@ -395,5 +398,114 @@ private fun LatexFormulaImage(formula: EncoderFormulaSpec) {
             colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.onSurface),
             alignment = Alignment.Center,
         )
+    }
+}
+
+private data class TechnicalMethodSpec(
+    val id: String,
+    @param:StringRes val titleResource: Int,
+    @param:StringRes val summaryResource: Int,
+    val equation: String,
+    @param:StringRes val bodyResource: Int,
+)
+
+private val encoderTechnicalDeepDives: List<TechnicalMethodSpec> = listOf(
+    TechnicalMethodSpec(
+        id = "arc_ellipse",
+        titleResource = R.string.encoder_tech_arc_title,
+        summaryResource = R.string.encoder_tech_arc_summary,
+        equation = "Canny → Δθ(k) & straight-run strip → LM fit → 48-ray ∇I·n̂",
+        bodyResource = R.string.encoder_tech_arc_body,
+    ),
+    TechnicalMethodSpec(
+        id = "cholesky_rectification",
+        titleResource = R.string.encoder_tech_cholesky_title,
+        summaryResource = R.string.encoder_tech_cholesky_summary,
+        equation = "Σ = R(φ)·diag(a², b²)·R(φ)ᵀ = L·Lᵀ\nΔX = R·dx / L₁₁   ·   ΔY = R·((L₂₁/L₁₁)·dx − dy) / L₂₂",
+        bodyResource = R.string.encoder_tech_cholesky_body,
+    ),
+    TechnicalMethodSpec(
+        id = "klt_3dof_map",
+        titleResource = R.string.encoder_tech_tracking_title,
+        summaryResource = R.string.encoder_tech_tracking_summary,
+        equation = "(dx, dy, ω) Schur 3×3 IRLS   ·   (p_KLT·I + H_rim)·Δ = b_rim",
+        bodyResource = R.string.encoder_tech_tracking_body,
+    ),
+)
+
+@Composable
+private fun TechnicalMethodGroup(specs: List<TechnicalMethodSpec>) {
+    var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = ShapeTokens.large,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column {
+            specs.forEachIndexed { index, spec ->
+                if (index > 0) HorizontalDivider(Modifier.padding(horizontal = Spacing.lg))
+                val expanded = expandedId == spec.id
+                val title = stringResource(spec.titleResource)
+                val toggleDescription = stringResource(
+                    if (expanded) R.string.encoder_formula_hide_description else R.string.encoder_formula_show_description,
+                    title,
+                )
+                Column(Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = Spacing.lg, top = Spacing.md, end = Spacing.sm, bottom = Spacing.md),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                            Text(title, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                stringResource(spec.summaryResource),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(
+                            onClick = { expandedId = if (expanded) null else spec.id },
+                            modifier = Modifier.semantics { contentDescription = toggleDescription },
+                        ) {
+                            Text(
+                                stringResource(
+                                    if (expanded) R.string.encoder_formula_hide else R.string.encoder_formula_show,
+                                ),
+                            )
+                        }
+                    }
+                    AnimatedVisibility(visible = expanded) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.lg),
+                            verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+                        ) {
+                            HorizontalDivider()
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = ShapeTokens.small,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            ) {
+                                Text(
+                                    text = spec.equation,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(Spacing.md),
+                                )
+                            }
+                            Text(
+                                text = stringResource(spec.bodyResource),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }

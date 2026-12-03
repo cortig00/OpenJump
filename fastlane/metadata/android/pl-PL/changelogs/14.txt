@@ -1,0 +1,5 @@
+OpenJump 1.5.0:
+• Enkoder VBT na żywo, Zarzut/Rwanie, kalibracja 4-punktowa, śledzenie wolnego punktu/HDR i czytelniejsza jakość powt.
+• Export Studio: wykres na żywo w HUD MP4, tor sztangi na powt./serię, klip najl. powt./skoku, moc Sayers i niezawodny eksport .MOV/HDR.
+• Skok w dal, Kąty V2 i odświeżony UX Skoków, Zawodników i Zespołów.
+• Tryb dla daltonistów w aplikacji, śledzeniu i eksporcie + poprawki stabilności. 100% offline.

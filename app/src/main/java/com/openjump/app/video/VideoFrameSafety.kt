@@ -72,12 +72,18 @@ internal object VideoFrameSafety {
         require(total <= MAX_WORKING_BYTES) { "Decoded frame batch exceeds the processing budget." }
     }
 
-    /** Exact nearest-coordinate sampling with bounded row scratch, including post-rotation geometry. */
+    /**
+     * Exact coordinate sampling with bounded row scratch, including post-rotation geometry.
+     *
+     * When [antiAlias] is true and downscaling is active, averages each source pixel block using a
+     * box filter so high-contrast plate rims do not alias and fragment edge/arc detection.
+     */
     fun toGray(
         sourceWidth: Int,
         sourceHeight: Int,
         rotationDegrees: Int,
         maximumDimension: Int,
+        antiAlias: Boolean = false,
         readRow: (y: Int, destination: IntArray) -> Unit,
     ): GrayFrame {
         checkedArea(sourceWidth, sourceHeight)
@@ -88,27 +94,104 @@ internal object VideoFrameSafety {
         val (outputWidth, outputHeight) = checkedGraySize(orientedWidth, orientedHeight, maximumDimension)
         val output = ByteArray(Math.multiplyExact(outputWidth, outputHeight))
         val row = IntArray(sourceWidth)
+        val useBoxFilter = antiAlias && (orientedWidth > outputWidth || orientedHeight > outputHeight)
 
-        if (!swaps) {
-            for (y in 0 until outputHeight) {
-                val orientedY = sampleCoordinate(y, orientedHeight, outputHeight)
-                val sourceY = if (rotationDegrees == 180) sourceHeight - 1 - orientedY else orientedY
-                readRow(sourceY, row)
+        if (!useBoxFilter) {
+            if (!swaps) {
+                for (y in 0 until outputHeight) {
+                    val orientedY = sampleCoordinate(y, orientedHeight, outputHeight)
+                    val sourceY = if (rotationDegrees == 180) sourceHeight - 1 - orientedY else orientedY
+                    readRow(sourceY, row)
+                    for (x in 0 until outputWidth) {
+                        val orientedX = sampleCoordinate(x, orientedWidth, outputWidth)
+                        val sourceX = if (rotationDegrees == 180) sourceWidth - 1 - orientedX else orientedX
+                        output[y * outputWidth + x] = luminance(row[sourceX])
+                    }
+                }
+            } else {
                 for (x in 0 until outputWidth) {
                     val orientedX = sampleCoordinate(x, orientedWidth, outputWidth)
-                    val sourceX = if (rotationDegrees == 180) sourceWidth - 1 - orientedX else orientedX
-                    output[y * outputWidth + x] = luminance(row[sourceX])
+                    val sourceY = if (rotationDegrees == 90) sourceHeight - 1 - orientedX else orientedX
+                    readRow(sourceY, row)
+                    for (y in 0 until outputHeight) {
+                        val orientedY = sampleCoordinate(y, orientedHeight, outputHeight)
+                        val sourceX = if (rotationDegrees == 90) orientedY else sourceWidth - 1 - orientedY
+                        output[y * outputWidth + x] = luminance(row[sourceX])
+                    }
+                }
+            }
+            return GrayFrame(outputWidth, outputHeight, output)
+        }
+
+        if (!swaps) {
+            val xStart = IntArray(outputWidth) { sampleCoordinate(it, orientedWidth, outputWidth) }
+            val xEnd = IntArray(outputWidth) { x ->
+                max(xStart[x] + 1, sampleCoordinate(x + 1, orientedWidth, outputWidth))
+            }
+            val rowSums = IntArray(outputWidth)
+            for (y in 0 until outputHeight) {
+                val oy0 = sampleCoordinate(y, orientedHeight, outputHeight)
+                val oy1 = max(oy0 + 1, sampleCoordinate(y + 1, orientedHeight, outputHeight))
+                val yCount = oy1 - oy0
+                rowSums.fill(0)
+                for (oy in oy0 until oy1) {
+                    val sourceY = if (rotationDegrees == 180) sourceHeight - 1 - oy else oy
+                    readRow(sourceY, row)
+                    for (x in 0 until outputWidth) {
+                        var sum = rowSums[x]
+                        val ox0 = xStart[x]
+                        val ox1 = xEnd[x]
+                        if (rotationDegrees == 180) {
+                            for (ox in ox0 until ox1) {
+                                sum += luminanceUnsigned(row[sourceWidth - 1 - ox])
+                            }
+                        } else {
+                            for (ox in ox0 until ox1) {
+                                sum += luminanceUnsigned(row[ox])
+                            }
+                        }
+                        rowSums[x] = sum
+                    }
+                }
+                val outRow = y * outputWidth
+                for (x in 0 until outputWidth) {
+                    val count = yCount * (xEnd[x] - xStart[x])
+                    output[outRow + x] = ((rowSums[x] + count / 2) / count).coerceIn(0, 255).toByte()
                 }
             }
         } else {
+            val yStart = IntArray(outputHeight) { sampleCoordinate(it, orientedHeight, outputHeight) }
+            val yEnd = IntArray(outputHeight) { y ->
+                max(yStart[y] + 1, sampleCoordinate(y + 1, orientedHeight, outputHeight))
+            }
+            val colSums = IntArray(outputHeight)
             for (x in 0 until outputWidth) {
-                val orientedX = sampleCoordinate(x, orientedWidth, outputWidth)
-                val sourceY = if (rotationDegrees == 90) sourceHeight - 1 - orientedX else orientedX
-                readRow(sourceY, row)
+                val ox0 = sampleCoordinate(x, orientedWidth, outputWidth)
+                val ox1 = max(ox0 + 1, sampleCoordinate(x + 1, orientedWidth, outputWidth))
+                val xCount = ox1 - ox0
+                colSums.fill(0)
+                for (ox in ox0 until ox1) {
+                    val sourceY = if (rotationDegrees == 90) sourceHeight - 1 - ox else ox
+                    readRow(sourceY, row)
+                    for (y in 0 until outputHeight) {
+                        var sum = colSums[y]
+                        val oy0 = yStart[y]
+                        val oy1 = yEnd[y]
+                        if (rotationDegrees == 90) {
+                            for (oy in oy0 until oy1) {
+                                sum += luminanceUnsigned(row[oy])
+                            }
+                        } else {
+                            for (oy in oy0 until oy1) {
+                                sum += luminanceUnsigned(row[sourceWidth - 1 - oy])
+                            }
+                        }
+                        colSums[y] = sum
+                    }
+                }
                 for (y in 0 until outputHeight) {
-                    val orientedY = sampleCoordinate(y, orientedHeight, outputHeight)
-                    val sourceX = if (rotationDegrees == 90) orientedY else sourceWidth - 1 - orientedY
-                    output[y * outputWidth + x] = luminance(row[sourceX])
+                    val count = xCount * (yEnd[y] - yStart[y])
+                    output[y * outputWidth + x] = ((colSums[y] + count / 2) / count).coerceIn(0, 255).toByte()
                 }
             }
         }
@@ -118,10 +201,12 @@ internal object VideoFrameSafety {
     private fun sampleCoordinate(index: Int, sourceExtent: Int, outputExtent: Int): Int =
         (index.toLong() * sourceExtent / outputExtent).toInt()
 
-    private fun luminance(color: Int): Byte {
+    private fun luminanceUnsigned(color: Int): Int {
         val red = color shr 16 and 0xFF
         val green = color shr 8 and 0xFF
         val blue = color and 0xFF
-        return ((77 * red + 150 * green + 29 * blue) shr 8).toByte()
+        return (77 * red + 150 * green + 29 * blue) shr 8
     }
+
+    private fun luminance(color: Int): Byte = luminanceUnsigned(color).toByte()
 }

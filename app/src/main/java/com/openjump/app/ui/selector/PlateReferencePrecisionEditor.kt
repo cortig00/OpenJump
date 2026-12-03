@@ -129,6 +129,8 @@ internal fun PlateReferencePrecisionEditor(
     proposal: PlateCalibrationProposal,
     onDismiss: () -> Unit,
     onApply: (ImagePoint, Double) -> Unit,
+    onApplyEllipse: ((ImagePoint, Double, Double) -> Unit)? = null,
+    onApplyEllipseRotated: ((ImagePoint, Double, Double, Double) -> Unit)? = null,
 ) {
     var local by remember(proposal.generation, bitmap) { mutableStateOf(proposal) }
     var zoom by remember { mutableStateOf(2.0) }
@@ -141,9 +143,32 @@ internal fun PlateReferencePrecisionEditor(
     }
     val image = remember(bitmap) { bitmap.asImageBitmap() }
     val edit: (ImagePoint, Double) -> Unit = { center, diameter ->
-        boundedPlateProposalGeometry(center, diameter, video.width, video.height)?.let { (c, d) ->
-            local = local.copy(center = c, diameterPx = d)
-        }
+        val ratio = (local.minorAxisPx / local.diameterPx.coerceAtLeast(1e-6)).coerceIn(0.45, 1.0)
+        boundedPlateEllipseGeometry(center, diameter, diameter * ratio, local.angleRadians, video.width, video.height)
+            ?.let { (c, maj, minAx) ->
+                local = local.copy(
+                    center = c,
+                    diameterPx = maj,
+                    minorAxisPx = minAx,
+                    perspectiveRatio = (minAx / maj).coerceIn(0.0, 1.0),
+                )
+            }
+    }
+    val editEllipseRotated: (ImagePoint, Double, Double, Double) -> Unit = { center, major, minor, angle ->
+        val (normMaj, normMin, normAngle) = normalizePlateEllipseAxes(major, minor, angle)
+        boundedPlateEllipseGeometry(center, normMaj, normMin, normAngle, video.width, video.height)
+            ?.let { (c, maj, minAx) ->
+                local = local.copy(
+                    center = c,
+                    diameterPx = maj,
+                    minorAxisPx = minAx,
+                    angleRadians = normAngle,
+                    perspectiveRatio = (minAx / maj).coerceIn(0.0, 1.0),
+                )
+            }
+    }
+    val editEllipse: (ImagePoint, Double, Double) -> Unit = { center, major, minor ->
+        editEllipseRotated(center, major, minor, local.angleRadians)
     }
     // Keep native measurement enabled: Compose 1.7's non-default-width dialog
     // measures from screenHeightDp, including bars on API 35, and clips the CTA.
@@ -181,11 +206,36 @@ internal fun PlateReferencePrecisionEditor(
                             // repeated paragraph consuming the compact tool viewport at large fonts.
                             if (!compactTools) Text(stringResource(R.string.encoder_reference_review_hint), style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            PlateReferenceFineControls(local, true, edit, compact = compactTools)
+                            PlateReferenceFineControls(
+                                proposal = local,
+                                enabled = true,
+                                onGeometry = edit,
+                                compact = compactTools,
+                                onEllipseChanged = if (onApplyEllipseRotated != null || onApplyEllipse != null) editEllipseRotated else null,
+                            )
                         }
                         Spacer(Modifier.height(Spacing.md))
                         Button(onClick = {
-                            if (local.center != proposal.center || local.diameterPx != proposal.diameterPx) onApply(local.center, local.diameterPx)
+                            val changed = local.center != proposal.center ||
+                                local.diameterPx != proposal.diameterPx ||
+                                local.minorAxisPx != proposal.minorAxisPx ||
+                                local.angleRadians != proposal.angleRadians
+                            if (changed) {
+                                when {
+                                    onApplyEllipseRotated != null -> onApplyEllipseRotated(
+                                        local.center,
+                                        local.diameterPx,
+                                        local.minorAxisPx,
+                                        local.angleRadians,
+                                    )
+                                    onApplyEllipse != null -> onApplyEllipse(
+                                        local.center,
+                                        local.diameterPx,
+                                        local.minorAxisPx,
+                                    )
+                                    else -> onApply(local.center, local.diameterPx)
+                                }
+                            }
                             onDismiss()
                         }, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("reference-precision-return")) {
                             Text(stringResource(R.string.encoder_reference_precision_return))
@@ -217,7 +267,14 @@ internal fun PlateReferencePrecisionEditor(
                                         dstSize = IntSize(m.contentRect.width.roundToInt(), m.contentRect.height.roundToInt()),
                                     )
                                 }
-                                PlateCalibrationOverlay(m, local, edit, modifier = Modifier.fillMaxSize())
+                                PlateCalibrationOverlay(
+                                    mapper = m,
+                                    proposal = local,
+                                    onGeometryChanged = edit,
+                                    modifier = Modifier.fillMaxSize(),
+                                    onEllipseChanged = editEllipse,
+                                    onEllipseRotatedChanged = if (onApplyEllipseRotated != null) editEllipseRotated else null,
+                                )
                             }
                         }
                     }

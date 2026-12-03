@@ -32,6 +32,7 @@ import com.openjump.app.protocol.EventType
 import com.openjump.app.tracking.DecodedTrackingFrame
 import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.tracking.OfflineVideoTracker
+import com.openjump.app.tracking.PlateEllipseTarget
 import com.openjump.app.tracking.PyramidalKltMotionTracker
 import com.openjump.app.tracking.TrackingFrameResult
 import com.openjump.app.tracking.TrackingPerformanceProfiler
@@ -43,10 +44,11 @@ import com.openjump.app.video.TrackingDeviceProfile
 import com.openjump.app.video.VideoFrameIndex
 import com.openjump.app.video.VideoFrameIndexer
 import com.openjump.app.video.VideoFrameSafety
-import com.openjump.app.video.isPlateCircleWithinFrame
+import com.openjump.app.video.isPlateEllipseWithinFrame
 import com.openjump.app.video.VideoTrackingFrameSource
 import com.openjump.app.video.toPresentation
 import com.openjump.app.video.export.TrajectoryVideoExporter
+import com.openjump.app.video.export.formatExportFailureForUi
 import com.openjump.app.video.export.VideoExportValidator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -121,15 +123,27 @@ data class PlateCalibrationProposal(
     val adjusted: Boolean,
     val requiresAdjustment: Boolean,
     val requestIdentity: PlateDetectionRequestIdentity? = null,
+    val minorAxisPx: Double = diameterPx,
+    val perspectiveRatio: Double = if (diameterPx.isFinite() && diameterPx > 0.0 && minorAxisPx.isFinite()) {
+        (minorAxisPx / diameterPx).coerceIn(0.0, 1.0)
+    } else {
+        1.0
+    },
 ) {
+    val isElliptical: Boolean
+        get() = isFinite && minorAxisPx < diameterPx - 0.5 && perspectiveRatio in 0.01..0.985
+
     val isFinite: Boolean
         get() = center.x.isFinite() && center.y.isFinite() && diameterPx.isFinite() &&
-            diameterPx > 0.0 && angleRadians.isFinite() && presentationWidth > 0 && presentationHeight > 0
+            diameterPx > 0.0 && minorAxisPx.isFinite() && minorAxisPx > 0.0 &&
+            minorAxisPx <= diameterPx + 1e-6 && angleRadians.isFinite() &&
+            presentationWidth > 0 && presentationHeight > 0
 
     val isWithinPresentationBounds: Boolean
-        get() = isFinite && isPlateCircleWithinFrame(
+        get() = isFinite && isPlateEllipseWithinFrame(
             center = center,
-            diameterPx = diameterPx,
+            majorAxisPx = diameterPx,
+            minorAxisPx = minorAxisPx,
             angleRadians = angleRadians,
             frameWidth = presentationWidth,
             frameHeight = presentationHeight,
@@ -161,6 +175,7 @@ data class PlateDetectionUiState(
     val debug: PlateDetectionDebug? = null,
     val manualCalibrationRequested: Boolean = false,
     val confirming: Boolean = false,
+    val confirmError: String? = null,
 ) {
     val isBusy: Boolean get() = phase == PlateDetectionPhase.DETECTING_AUTO || phase == PlateDetectionPhase.DETECTING_ASSISTED || confirming
     val acceptsAssistedTap: Boolean get() = phase == PlateDetectionPhase.ASSISTED_REQUIRED || phase == PlateDetectionPhase.ASSISTED_FAILED
@@ -182,7 +197,9 @@ internal fun isObliquePlateOverrideEligible(proposal: PlateCalibrationProposal):
     if (proposal.adjusted) return false
     if (!proposal.requiresAdjustment) return false
     val detection = proposal.originalDetection ?: return false
-    if (detection.source != PlateDetectionSource.CONTOUR_ELLIPSE) return false
+    if (detection.source != PlateDetectionSource.CONTOUR_ELLIPSE &&
+        detection.source != PlateDetectionSource.ARC_ELLIPSE
+    ) return false
     if (detection.mode == PlateDetectionMode.MANUAL) return false
     if (detection.autoCalibrationAccepted) return false
     if (!detection.perspectiveRatio.isFinite() || !detection.confidence.isFinite()) return false
@@ -191,8 +208,19 @@ internal fun isObliquePlateOverrideEligible(proposal: PlateCalibrationProposal):
         !detection.ellipseAngleRadians.isFinite()
     ) return false
     val provenance = proposal.provenance
-    if (provenance != null && provenance != PlateDetectionSource.CONTOUR_ELLIPSE.name) return false
+    if (provenance != null && provenance != detection.source.name) return false
     return true
+}
+
+/**
+ * Effective viewing obliquity angle (degrees) estimated from the projected ellipse axis ratio
+ * `b / a = cos(θ)` when the plate is meaningfully oblique (`>= ~16°`, `ratio <= 0.96`), or `null`
+ * for near-perpendicular views where isotropic scaling already applies.
+ */
+internal fun obliquePerspectiveDegrees(perspectiveRatio: Double): Int? {
+    if (!perspectiveRatio.isFinite() || perspectiveRatio <= 0.45 || perspectiveRatio > 0.96) return null
+    val degrees = kotlin.math.round(kotlin.math.acos(perspectiveRatio.coerceIn(0.0, 1.0)) * 180.0 / kotlin.math.PI).toInt()
+    return degrees.takeIf { it >= 16 }
 }
 
 /**
@@ -213,9 +241,12 @@ data class TrackingUiState(
     val message: String? = null,
     val processingPreview: TrackingProcessingPreview? = null,
     val endFrameIndex: Int? = null,
+    val targetsPlate: Boolean = false,
+    val awaitingManualStartTap: Boolean = false,
+    val reanchoringStart: Boolean = false,
 ) {
     val isBusy: Boolean get() = phase == TrackingPhase.INITIALIZING || phase == TrackingPhase.PROCESSING
-    val canStart: Boolean get() = phase == TrackingPhase.READY
+    val canStart: Boolean get() = phase == TrackingPhase.READY && !reanchoringStart
     val seedFrameIndex: Int? get() = results.firstOrNull()?.frameIndex
     val lostFrameIndex: Int?
         get() = results.lastOrNull()?.takeIf { it.result.sample.status == TrackingStatus.LOST }?.frameIndex
@@ -236,6 +267,74 @@ internal fun trackingRemainingMs(progress: Float, elapsedSinceFirstFrameMs: Long
     val remaining = elapsedSinceFirstFrameMs * (1f - progress) / progress
     if (!remaining.isFinite()) return null
     return remaining.toLong().coerceAtLeast(0L)
+}
+
+/**
+ * Smooth, anchor-correct ETA estimator for offline tracking.
+ *
+ * Measures throughput strictly from frames processed after the first published frame (so decoder
+ * startup does not bias the rate and the anchor frame count is properly subtracted), combining an
+ * EWMA over recent batch ms/frame with cumulative post-anchor throughput. Pure and deterministic
+ * (no clock access): tested on JVM.
+ */
+internal class TrackingEtaEstimator(
+    private val alpha: Double = 0.28,
+    private val minFramesAfterAnchor: Int = 10,
+    private val minElapsedAfterAnchorMs: Long = 700L,
+) {
+    private var anchorProcessed: Int = -1
+    private var anchorElapsedMs: Long = 0L
+    private var lastProcessed: Int = -1
+    private var lastElapsedMs: Long = 0L
+    private var ewmaMsPerFrame: Double? = null
+    private var lastReportedMs: Long? = null
+
+    fun update(processed: Int, total: Int, elapsedMs: Long): Long? {
+        if (total <= 0 || processed <= 0 || processed >= total) return null
+        if (anchorProcessed < 0) {
+            anchorProcessed = processed
+            anchorElapsedMs = elapsedMs
+            lastProcessed = processed
+            lastElapsedMs = elapsedMs
+            return null
+        }
+        val deltaFrames = processed - lastProcessed
+        val deltaMs = elapsedMs - lastElapsedMs
+        if (deltaFrames > 0 && deltaMs > 0L) {
+            val instantMsPerFrame = deltaMs.toDouble() / deltaFrames.toDouble()
+            val prev = ewmaMsPerFrame
+            val clamped = if (prev != null) {
+                instantMsPerFrame.coerceIn(prev * 0.25, prev * 4.0)
+            } else {
+                instantMsPerFrame
+            }
+            ewmaMsPerFrame = if (prev == null) clamped else alpha * clamped + (1.0 - alpha) * prev
+            lastProcessed = processed
+            lastElapsedMs = elapsedMs
+        }
+        val framesSinceAnchor = processed - anchorProcessed
+        val elapsedSinceAnchor = elapsedMs - anchorElapsedMs
+        if (framesSinceAnchor < minFramesAfterAnchor || elapsedSinceAnchor < minElapsedAfterAnchorMs) {
+            return null
+        }
+        val overallMsPerFrame = elapsedSinceAnchor.toDouble() / framesSinceAnchor.toDouble()
+        val rateMsPerFrame = ewmaMsPerFrame?.let { 0.75 * it + 0.25 * overallMsPerFrame } ?: overallMsPerFrame
+        if (!rateMsPerFrame.isFinite() || rateMsPerFrame <= 0.0) return null
+        val remainingFrames = (total - processed).coerceAtLeast(0)
+        val rawRemainingMs = (remainingFrames * rateMsPerFrame).toLong().coerceAtLeast(0L)
+        val prevReported = lastReportedMs
+        val smoothed = if (
+            prevReported != null &&
+            rawRemainingMs > prevReported &&
+            rawRemainingMs <= (prevReported * 1.15).toLong()
+        ) {
+            prevReported
+        } else {
+            rawRemainingMs
+        }
+        lastReportedMs = smoothed
+        return smoothed
+    }
 }
 
 /**
@@ -282,6 +381,9 @@ class FrameSelectorViewModel(
 
     private val _trackingState = MutableStateFlow(TrackingUiState())
     val trackingState: StateFlow<TrackingUiState> = _trackingState.asStateFlow()
+
+    private val _trimDraft = MutableStateFlow(EncoderTrimDraft())
+    val trimDraft: StateFlow<EncoderTrimDraft> = _trimDraft.asStateFlow()
 
     private val _plateDetectionState = MutableStateFlow(PlateDetectionUiState())
     val plateDetectionState: StateFlow<PlateDetectionUiState> = _plateDetectionState.asStateFlow()
@@ -346,6 +448,7 @@ class FrameSelectorViewModel(
                 if (contextChanged) {
                     plateSessionGeneration++
                     invalidatePlateWork(resetPendingState = true)
+                    _trimDraft.value = EncoderTrimDraft()
                 }
                 observedSessionKey = draft?.sessionKey
                 observedVideoUri = draft?.videoUri
@@ -362,6 +465,9 @@ class FrameSelectorViewModel(
 
     /** Seeks to an indexed PTS while Media3 coalesces intermediate scrub requests. */
     fun scrubToFrame(frameIndex: Int) = transport.scrubToFrame(frameIndex)
+
+    /** Jumps directly to a settled frame index (paused exact seek). */
+    fun jumpToFrame(frameIndex: Int) = transport.requestFrame(frameIndex, ViewerTransportMode.SEEKING)
 
     /** Performs an exact frame step; a burst shares one short scrubbing session. */
     fun stepFrames(delta: Int) = transport.stepFrames(delta)
@@ -440,6 +546,18 @@ class FrameSelectorViewModel(
 
     /** Updates only the ephemeral review proposal; no session calibration is changed here. */
     fun updatePlateProposal(center: ImagePoint, diameterPx: Double) {
+        val proposal = _plateDetectionState.value.proposal ?: return
+        val ratio = (proposal.minorAxisPx / proposal.diameterPx.coerceAtLeast(1e-6)).coerceIn(0.45, 1.0)
+        updatePlateEllipse(center, diameterPx, diameterPx * ratio)
+    }
+
+    /** Updates center, elliptical axes, and orientation of the ephemeral review proposal without committing scale. */
+    fun updatePlateEllipse(
+        center: ImagePoint,
+        majorAxisPx: Double,
+        minorAxisPx: Double,
+        angleRadians: Double = _plateDetectionState.value.proposal?.angleRadians ?: 0.0,
+    ) {
         val state = _plateDetectionState.value
         val proposal = state.proposal ?: return
         if (state.confirming) return
@@ -448,11 +566,20 @@ class FrameSelectorViewModel(
                 PlateDetectionPhase.ASSISTED_FAILED,
                 PlateDetectionPhase.ASSISTED_REQUIRED,
             ) || !center.x.isFinite() || !center.y.isFinite() ||
-            !diameterPx.isFinite() || diameterPx <= 0.0
+            !majorAxisPx.isFinite() || majorAxisPx <= 0.0 ||
+            !minorAxisPx.isFinite() || minorAxisPx <= 0.0 ||
+            !angleRadians.isFinite()
         ) return
-        val (clampedCenter, clampedDiameter) = boundedPlateProposalGeometry(
-            center, diameterPx, proposal.presentationWidth, proposal.presentationHeight,
+        val (normMajor, normMinor, normAngle) = normalizePlateEllipseAxes(majorAxisPx, minorAxisPx, angleRadians)
+        val clamped = boundedPlateEllipseGeometry(
+            center = center,
+            requestedMajorAxisPx = normMajor,
+            requestedMinorAxisPx = normMinor,
+            angleRadians = normAngle,
+            width = proposal.presentationWidth,
+            height = proposal.presentationHeight,
         ) ?: return
+        val (clampedCenter, clampedMajor, clampedMinor) = clamped
         if (!proposal.adjusted) {
             resetTracking()
             AppSession.clearDetectedPlateCalibration()
@@ -460,10 +587,119 @@ class FrameSelectorViewModel(
         _plateDetectionState.update {
             it.copy(
                 phase = PlateDetectionPhase.REVIEW,
-                proposal = proposal.copy(center = clampedCenter, diameterPx = clampedDiameter, adjusted = true),
+                confirmError = null,
+                proposal = proposal.copy(
+                    center = clampedCenter,
+                    diameterPx = clampedMajor,
+                    minorAxisPx = clampedMinor,
+                    angleRadians = normAngle,
+                    perspectiveRatio = (clampedMinor / clampedMajor).coerceIn(0.0, 1.0),
+                    adjusted = true,
+                ),
                 message = context.getString(R.string.selector_plate_adjusted),
             )
         }
+    }
+
+    /**
+     * Fits a rotated plate ellipse directly from 4+ user-tapped points on the plate rim and opens
+     * it in REVIEW for immediate confirmation or fine-tuning. Returns false if the tapped points
+     * are degenerate (e.g. collinear) or the frame is not markable.
+     */
+    fun applyPlateBoundaryPoints(points: List<ImagePoint>): Boolean {
+        val state = _plateDetectionState.value
+        if (state.isBusy || _trackingState.value.isBusy) return false
+        val display = displayState.value
+        val frame = display.renderedIndex ?: return false
+        if (!display.canMark) return false
+        val index = AppSession.frameIndex.value ?: return false
+        val identity = currentPlateRequestIdentity(frame) ?: return false
+        val geometry = com.openjump.app.tracking.VideoPresentationGeometry.fromEncoded(
+            index.width, index.height, index.rotationDegrees,
+        )
+        val fitted = fitPlateEllipseFromBoundaryPoints(points, geometry.width, geometry.height) ?: return false
+        val existing = state.proposal?.takeIf {
+            it.frameIndex == frame && it.ptsUs == display.renderedPtsUs && it.requestIdentity == identity
+        }
+        resetTracking()
+        AppSession.clearDetectedPlateCalibration()
+        val draft = AppSession.encoderDraft.value
+        val proposal = (existing ?: PlateCalibrationProposal(
+            sessionKey = draft?.sessionKey.orEmpty(),
+            videoUri = AppSession.videoUri.value.toString(),
+            generation = plateDetectionGeneration,
+            frameIndex = frame,
+            ptsUs = index.timeOf(frame),
+            presentationWidth = geometry.width,
+            presentationHeight = geometry.height,
+            originalDetection = null,
+            center = fitted.center,
+            diameterPx = fitted.majorAxisPx,
+            angleRadians = fitted.angleRadians,
+            provenance = "USER_BOUNDARY_POINTS",
+            adjusted = true,
+            requiresAdjustment = true,
+            requestIdentity = identity,
+            minorAxisPx = fitted.minorAxisPx,
+            perspectiveRatio = (fitted.minorAxisPx / fitted.majorAxisPx).coerceIn(0.0, 1.0),
+        )).copy(
+            generation = plateDetectionGeneration,
+            originalDetection = null,
+            center = fitted.center,
+            diameterPx = fitted.majorAxisPx,
+            minorAxisPx = fitted.minorAxisPx,
+            angleRadians = fitted.angleRadians,
+            perspectiveRatio = (fitted.minorAxisPx / fitted.majorAxisPx).coerceIn(0.0, 1.0),
+            provenance = "USER_BOUNDARY_POINTS",
+            adjusted = true,
+            requiresAdjustment = true,
+            requestIdentity = identity,
+        )
+        _plateDetectionState.value = PlateDetectionUiState(
+            phase = PlateDetectionPhase.REVIEW,
+            proposal = proposal,
+            message = context.getString(R.string.selector_plate_adjusted),
+        )
+        return true
+    }
+
+    /**
+     * Reopens an already confirmed plate ellipse in REVIEW preserving its exact center, axes, and
+     * angle so the user can tweak it without starting over from scratch.
+     */
+    fun reopenPlateProposalForEdit() {
+        val state = _plateDetectionState.value
+        if (state.isBusy || _trackingState.value.isBusy) return
+        val display = displayState.value
+        val frame = display.renderedIndex ?: return
+        if (!display.canMark) return
+        val index = AppSession.frameIndex.value ?: return
+        val identity = currentPlateRequestIdentity(frame) ?: return
+        val draft = AppSession.encoderDraft.value ?: return
+        val existing = state.proposal ?: return
+        val geometry = com.openjump.app.tracking.VideoPresentationGeometry.fromEncoded(
+            index.width, index.height, index.rotationDegrees,
+        )
+        invalidatePlateWork(resetPendingState = false)
+        resetTracking()
+        AppSession.clearDetectedPlateCalibration()
+        val reopened = existing.copy(
+            sessionKey = draft.sessionKey,
+            videoUri = AppSession.videoUri.value.toString(),
+            generation = plateDetectionGeneration,
+            frameIndex = frame,
+            ptsUs = index.timeOf(frame),
+            presentationWidth = geometry.width,
+            presentationHeight = geometry.height,
+            adjusted = true,
+            requiresAdjustment = true,
+            requestIdentity = identity,
+        )
+        _plateDetectionState.value = PlateDetectionUiState(
+            phase = PlateDetectionPhase.REVIEW,
+            proposal = reopened,
+            message = context.getString(R.string.selector_plate_adjusted),
+        )
     }
 
     fun adjustPlateDiameter(deltaPx: Double) {
@@ -471,8 +707,39 @@ class FrameSelectorViewModel(
         updatePlateProposal(proposal.center, proposal.diameterPx + deltaPx)
     }
 
-    /** Commits only after the exact anchored frame is rendered again and the proposal is valid. */
-    fun confirmPlateProposal() {
+    /**
+     * Explicit human confirmation of an unadjusted proposal that requested adjustment
+     * (e.g. a gradient-circle fallback or manual circle that already sits on the plate rim).
+     * Commits through the manual provenance branch without inventing automatic confidence.
+     */
+    fun acceptUnadjustedPlateProposal(
+        autoStartTracking: Boolean = true,
+        trackPlate: Boolean = true,
+    ) {
+        val state = _plateDetectionState.value
+        val proposal = state.proposal ?: return
+        if (state.phase != PlateDetectionPhase.REVIEW || state.confirming ||
+            !proposal.isWithinPresentationBounds || !proposal.requiresAdjustment || proposal.adjusted ||
+            _trackingState.value.isBusy || _exportState.value.blocksViewer
+        ) return
+        _plateDetectionState.update {
+            it.copy(proposal = proposal.copy(adjusted = true))
+        }
+        confirmPlateProposal(autoStartTracking = autoStartTracking, trackPlate = trackPlate)
+    }
+
+    /**
+     * Commits only after the exact anchored frame is rendered again and the proposal is valid.
+     *
+     * When [trackPlate] is true (default), initializes tracking on the confirmed plate center;
+     * when [autoStartTracking] is also true, launches tracking immediately.
+     * When [trackPlate] is false, commits only the metric scale so the user can tap any free
+     * point in the video (e.g. an empty barbell sleeve, pull-up hip/belt, or dumbbell).
+     */
+    fun confirmPlateProposal(
+        autoStartTracking: Boolean = false,
+        trackPlate: Boolean = true,
+    ) {
         val state = _plateDetectionState.value
         val proposal = state.proposal ?: return
         if (!state.canConfirm || _trackingState.value.isBusy || _exportState.value.blocksViewer) return
@@ -488,14 +755,38 @@ class FrameSelectorViewModel(
             invalidatePlateProposal()
             return
         }
-        _plateDetectionState.update { it.copy(confirming = true) }
+        if (!trackPlate) {
+            val requestIdentity = proposal.requestIdentity
+            if (requestIdentity != null && !isCurrentRequest(requestIdentity)) {
+                invalidatePlateProposal()
+                return
+            }
+            if (proposal.adjusted || proposal.requiresAdjustment) {
+                AppSession.applyManualPlateCircle(
+                    center = proposal.center,
+                    diameterPx = proposal.diameterPx,
+                    angleRadians = proposal.angleRadians,
+                    visibleFrameIndex = proposal.frameIndex,
+                    minorAxisPx = proposal.minorAxisPx,
+                )
+            } else {
+                val detection = proposal.originalDetection ?: return
+                AppSession.applyPlateDetection(detection, proposal.frameIndex)
+            }
+            val committedDetection = committedPlateDetectionForConfirm(proposal)
+            _plateDetectionState.value = stateAfterCommit(proposal, committedDetection)
+            resetTracking()
+            return
+        }
+        _plateDetectionState.update { it.copy(confirming = true, confirmError = null) }
         val generation = proposal.generation
         val requestIdentity = proposal.requestIdentity
         plateDetectionJob?.cancel()
         plateDetectionJob = viewModelScope.launch {
-            var source: VideoTrackingFrameSource? = null
+            var source: TrackingFrameSource? = null
+            var committed = false
             try {
-                val activeSource = VideoTrackingFrameSource(
+                val activeSource = MediaCodecTrackingFrameSource(
                     context = context,
                     uri = uri,
                     index = index,
@@ -510,6 +801,7 @@ class FrameSelectorViewModel(
                         diameterPx = proposal.diameterPx,
                         angleRadians = proposal.angleRadians,
                         visibleFrameIndex = proposal.frameIndex,
+                        minorAxisPx = proposal.minorAxisPx,
                     )
                 } else {
                     val detection = proposal.originalDetection ?: return@launch
@@ -517,21 +809,39 @@ class FrameSelectorViewModel(
                 }
                 val committedDetection = committedPlateDetectionForConfirm(proposal)
                 _plateDetectionState.value = stateAfterCommit(proposal, committedDetection)
-                initializeTrackingTarget(proposal.center, decoded)
+                committed = true
+                initializeTrackingTarget(
+                    point = proposal.center,
+                    decodedSeedFrame = decoded,
+                    autoStartTracking = autoStartTracking,
+                    usePlateEllipse = true,
+                )
             } catch (_: CancellationException) {
                 // A newer proposal owns the state.
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                if (debugLoggingEnabled) Log.w(PLATE_DETECTION_TAG, "Plate confirmation failed", error)
                 if (isCurrentProposal(proposal, generation, proposal.frameIndex, requestIdentity)) {
+                    val baseMessage = context.getString(R.string.selector_plate_confirm_error)
+                    val displayError = if (debugLoggingEnabled) {
+                        val detail = "${error.javaClass.simpleName}: ${error.message ?: "(sin mensaje)"}"
+                        "$baseMessage\n[DEBUG] ${detail.take(160)}"
+                    } else {
+                        baseMessage
+                    }
                     _plateDetectionState.update {
                         it.copy(
                             phase = PlateDetectionPhase.REVIEW,
                             confirming = false,
-                            message = context.getString(R.string.selector_plate_confirm_error),
+                            message = baseMessage,
+                            confirmError = displayError,
                         )
                     }
                 }
             } finally {
                 source?.close()
+                if (!committed && generation == plateDetectionGeneration && _plateDetectionState.value.confirming) {
+                    _plateDetectionState.update { it.copy(confirming = false) }
+                }
                 if (generation == plateDetectionGeneration) plateDetectionJob = null
             }
         }
@@ -707,7 +1017,10 @@ class FrameSelectorViewModel(
         _plateDetectionState.value = PlateDetectionUiState()
     }
 
-    private fun runPlateDetection(mode: PlateDetectionMode, approximateTap: ImagePoint?) {
+    private fun runPlateDetection(
+        mode: PlateDetectionMode,
+        approximateTap: ImagePoint?,
+    ) {
         val display = displayState.value
         val renderedIndex = display.renderedIndex ?: return
         if (!display.canMark || _trackingState.value.isBusy || _exportState.value.blocksViewer) return
@@ -740,7 +1053,12 @@ class FrameSelectorViewModel(
             ),
         )
         plateDetectionJob = viewModelScope.launch {
-            val source = VideoTrackingFrameSource(context, uri, index)
+            val source = MediaCodecTrackingFrameSource(
+                context = context,
+                uri = uri,
+                index = index,
+                maximumTrackingDimension = 720,
+            )
             val startedNs = System.nanoTime()
             try {
                 val decoded = source.frameAt(renderedIndex)
@@ -754,7 +1072,11 @@ class FrameSelectorViewModel(
                         PlateDetectionMode.MANUAL -> error("Manual mode does not invoke detection.")
                     }
                 }
-                if (generation != plateDetectionGeneration || !isCurrentRequest(requestIdentity)) return@launch
+                if (generation != plateDetectionGeneration) return@launch
+                if (!isCurrentRequest(requestIdentity)) {
+                    _plateDetectionState.value = PlateDetectionUiState()
+                    return@launch
+                }
                 handlePlateDetectionOutcome(
                     outcome = outcome,
                     mode = mode,
@@ -810,10 +1132,66 @@ class FrameSelectorViewModel(
         }
         when (outcome) {
             is PlateDetectionOutcome.Found -> {
-                val detection = outcome.detection.toPresentation(
+                val rawDetection = outcome.detection.toPresentation(
                     decoded,
                     plateDetectorConfig.minimumPerspectiveRatioForCalibration,
                 )
+                val rawMinorAxis = if (rawDetection.source == PlateDetectionSource.GRADIENT_CIRCLE) {
+                    rawDetection.diameterPx
+                } else {
+                    rawDetection.ellipseMinorAxisPx.coerceAtMost(rawDetection.diameterPx)
+                }
+                val outOfBounds = !isPlateEllipseWithinFrame(
+                    center = rawDetection.center,
+                    majorAxisPx = rawDetection.diameterPx,
+                    minorAxisPx = rawMinorAxis,
+                    angleRadians = rawDetection.ellipseAngleRadians,
+                    frameWidth = decoded.presentationWidth,
+                    frameHeight = decoded.presentationHeight,
+                )
+                val clamped = if (outOfBounds) {
+                    boundedPlateEllipseGeometry(
+                        center = rawDetection.center,
+                        requestedMajorAxisPx = rawDetection.diameterPx,
+                        requestedMinorAxisPx = rawMinorAxis,
+                        angleRadians = rawDetection.ellipseAngleRadians,
+                        width = decoded.presentationWidth,
+                        height = decoded.presentationHeight,
+                    )
+                } else {
+                    null
+                }
+                val center = clamped?.first ?: rawDetection.center
+                val diameterPx = clamped?.second ?: rawDetection.diameterPx
+                val minorAxisPx = clamped?.third ?: rawMinorAxis
+                val perspectiveRatio = if (rawDetection.source == PlateDetectionSource.GRADIENT_CIRCLE) {
+                    1.0
+                } else if (clamped != null) {
+                    (minorAxisPx / diameterPx).coerceIn(0.0, 1.0)
+                } else {
+                    rawDetection.perspectiveRatio
+                }
+                val clampShiftRatio = if (clamped != null && rawDetection.diameterPx > 0.0) {
+                    maxOf(
+                        hypot(center.x - rawDetection.center.x, center.y - rawDetection.center.y),
+                        kotlin.math.abs(diameterPx - rawDetection.diameterPx),
+                    ) / rawDetection.diameterPx
+                } else {
+                    0.0
+                }
+                val significantBorderClamp = clamped != null && clampShiftRatio >= 0.08
+                val detection = if (clamped != null) {
+                    rawDetection.copy(
+                        center = center,
+                        diameterPx = diameterPx,
+                        ellipseMajorAxisPx = diameterPx,
+                        ellipseMinorAxisPx = minorAxisPx,
+                        perspectiveRatio = perspectiveRatio,
+                        autoCalibrationAccepted = rawDetection.autoCalibrationAccepted && !significantBorderClamp,
+                    )
+                } else {
+                    rawDetection
+                }
                 val draft = checkNotNull(AppSession.encoderDraft.value)
                 val proposal = PlateCalibrationProposal(
                     sessionKey = draft.sessionKey,
@@ -831,6 +1209,8 @@ class FrameSelectorViewModel(
                     adjusted = false,
                     requiresAdjustment = !detection.autoCalibrationAccepted,
                     requestIdentity = requestIdentity,
+                    minorAxisPx = minorAxisPx,
+                    perspectiveRatio = perspectiveRatio,
                 )
                 val debug = PlateDetectionDebug(
                     detectionMode = mode,
@@ -979,26 +1359,44 @@ class FrameSelectorViewModel(
     /**
      * Initializes from the exact frame confirmed on the SurfaceView. [point] is expressed in
      * full-resolution presentation coordinates, never in Compose or reduced tracking pixels.
+     * Normally treated as a universal free tracking target, except when completing a plate-mode
+     * start re-anchor fallback ([TrackingUiState.awaitingManualStartTap] with `targetsPlate = true`),
+     * which preserves the calibrated plate ellipse tracker.
      */
     fun selectTrackingTarget(point: ImagePoint) {
-        initializeTrackingTarget(point, null)
+        val state = _trackingState.value
+        val preservePlate = state.phase == TrackingPhase.READY && state.targetsPlate && state.awaitingManualStartTap
+        initializeTrackingTarget(point = point, decodedSeedFrame = null, usePlateEllipse = preservePlate)
     }
 
-    private fun calibratedPlateDiameterInTrackingPx(
-        index: VideoFrameIndex,
+    private fun calibratedPlateEllipseInTrackingPx(
         trackingWidth: Int,
+        trackingHeight: Int,
         presentationWidth: Int,
-    ): Double? {
+        presentationHeight: Int,
+        usePlateEllipse: Boolean,
+    ): PlateEllipseTarget? {
+        if (!usePlateEllipse) return null
         val draft = AppSession.encoderDraft.value ?: return null
-        val presentationDiameter = draft.plateDetection?.diameterPx ?: draft.calibration?.let { cal ->
-            // Only treat manual A-B calibration as a plate diameter if it matches the session plate diameter.
-            val matchesPlate = kotlin.math.abs(cal.referenceLengthM * 100.0 - draft.sessionPlateDiameterCm) <= 0.5
-            if (matchesPlate) hypot(cal.pointB.x - cal.pointA.x, cal.pointB.y - cal.pointA.y) else null
-        } ?: return null
-        if (!presentationDiameter.isFinite() || presentationDiameter <= 0.0 || presentationWidth <= 1 || trackingWidth <= 1) {
+        if (presentationWidth <= 1 || presentationHeight <= 1 || trackingWidth <= 1 || trackingHeight <= 1) {
             return null
         }
-        return presentationDiameter * (trackingWidth - 1.0) / (presentationWidth - 1.0)
+        val scaleX = (trackingWidth - 1.0) / (presentationWidth - 1.0)
+        val scaleY = (trackingHeight - 1.0) / (presentationHeight - 1.0)
+
+        val perspective = draft.calibration?.perspective ?: draft.plateDetection?.perspectiveModel()
+        if (perspective != null) {
+            val scaled = perspective.scaled(scaleX, scaleY)
+            return PlateEllipseTarget(
+                semiMajorPx = scaled.semiMajorPx,
+                semiMinorPx = scaled.semiMinorPx,
+                angleRadians = scaled.angleRadians,
+            )
+        }
+
+        val presentationDiameter = draft.plateDetection?.diameterPx ?: return null
+        if (!presentationDiameter.isFinite() || presentationDiameter <= 0.0) return null
+        return PlateEllipseTarget.circular(presentationDiameter * 0.5 * (scaleX + scaleY))
     }
 
     private fun createTrackingSource(
@@ -1024,18 +1422,217 @@ class FrameSelectorViewModel(
         )
     }
 
+    /** Sets the optional pre-calibration start bound (by handle drag or at the current frame). */
+    fun setPreCalibrationStartFrame(frameIndex: Int? = null) {
+        val index = AppSession.frameIndex.value ?: return
+        val last = index.frameCount - 1
+        if (last <= 0) return
+        val target = frameIndex ?: run {
+            if (!displayState.value.canMark) return
+            displayState.value.renderedIndex ?: return
+        }
+        val currentEnd = _trimDraft.value.endFrameIndex?.coerceIn(1, last) ?: last
+        val clampedStart = target.coerceIn(0, (currentEnd - 1).coerceAtLeast(0))
+        _trimDraft.update { it.copy(startFrameIndex = clampedStart) }
+        if (frameIndex != null) {
+            scrubToFrame(clampedStart)
+        }
+    }
+
+    /** Sets the optional pre-calibration end bound (by handle drag or at the current frame). */
+    fun setPreCalibrationEndFrame(frameIndex: Int? = null) {
+        val index = AppSession.frameIndex.value ?: return
+        val last = index.frameCount - 1
+        if (last <= 0) return
+        val target = frameIndex ?: run {
+            if (!displayState.value.canMark) return
+            displayState.value.renderedIndex ?: return
+        }
+        val currentStart = _trimDraft.value.startFrameIndex.coerceIn(0, (last - 1).coerceAtLeast(0))
+        val clampedEnd = target.coerceIn((currentStart + 1).coerceAtMost(last), last)
+        _trimDraft.update { it.copy(endFrameIndex = if (clampedEnd >= last) null else clampedEnd) }
+        if (frameIndex != null) {
+            scrubToFrame(clampedEnd)
+        }
+    }
+
+    /** Resets optional pre-calibration trim bounds back to the full video. */
+    fun clearPreCalibrationTrim() {
+        _trimDraft.value = EncoderTrimDraft()
+    }
+
+    /**
+     * When moving from Step 1 (trim) to Step 2 (calibration), jump to the configured start frame
+     * (including frame 0 if the user scrubbed/played ahead to preview or mark the end frame) so
+     * calibration always anchors at the opening frame of the selected window.
+     */
+    fun jumpToPreCalibrationStartIfNeeded() {
+        val start = _trimDraft.value.startFrameIndex
+        val index = AppSession.frameIndex.value ?: return
+        if (start in 0 until index.frameCount && displayState.value.requestedIndex != start) {
+            jumpToFrame(start)
+        }
+    }
+
+    /**
+     * Stops the READY range at the frame the user is actually seeing.
+     *
+     * Only a paused, settled, canonical frame strictly after the seed is accepted: a seeking or
+     * stale render, a mismatched PTS or an empty window cannot be committed. Replacing an existing
+     * end is the same call; the default end (last indexed frame) is represented by null.
+     */
     fun setTrackingEndFrame() {
         val state = _trackingState.value
-        if (state.phase != TrackingPhase.READY) return
-        val rendered = displayState.value.renderedIndex ?: return
-        val seed = state.seedFrameIndex ?: return
-        if (rendered <= seed) return
+        if (state.phase != TrackingPhase.READY || state.reanchoringStart) return
+        val display = displayState.value
+        val rendered = display.renderedIndex ?: return
+        val index = AppSession.frameIndex.value ?: return
+        val canonicalPtsUs = try { index.timeOf(rendered) } catch (_: Exception) { null }
+        if (!canCommitEncoderTrackingEnd(
+                readyPhase = true,
+                seedFrameIndex = state.seedFrameIndex,
+                renderedFrameIndex = rendered,
+                requestedFrameIndex = display.requestedIndex,
+                canMark = display.canMark,
+                renderedPtsUs = display.renderedPtsUs,
+                canonicalPtsUs = canonicalPtsUs,
+                lastFrameIndex = index.frameCount - 1,
+            )
+        ) return
         _trackingState.update { it.copy(endFrameIndex = rendered) }
+    }
+
+    /** Live handle drag for the READY end bound: clamps strictly after seed and scrubs preview. */
+    fun setTrackingEndFrameAt(frameIndex: Int) {
+        val state = _trackingState.value
+        if (state.phase != TrackingPhase.READY || state.reanchoringStart) return
+        val seed = state.seedFrameIndex ?: return
+        val last = (AppSession.frameIndex.value?.frameCount ?: return) - 1
+        if (last <= seed) return
+        val clamped = frameIndex.coerceIn(seed + 1, last)
+        _trackingState.update { it.copy(endFrameIndex = if (clamped >= last) null else clamped) }
+        scrubToFrame(clamped)
     }
 
     fun clearTrackingEndFrame() {
         if (_trackingState.value.phase != TrackingPhase.READY) return
+        _trimDraft.update { it.copy(endFrameIndex = null) }
         _trackingState.update { it.copy(endFrameIndex = null) }
+    }
+
+    fun cancelManualStartReanchor() {
+        _trackingState.update {
+            if (it.phase == TrackingPhase.READY && it.awaitingManualStartTap) {
+                it.copy(awaitingManualStartTap = false)
+            } else it
+        }
+    }
+
+    /**
+     * Moves the READY start frame to the currently settled frame.
+     *
+     * For plate-tracked sessions, tries to automatically re-lock the calibrated plate in this
+     * frame (assisted near the previous position, then full-frame fallback) while preserving
+     * `usePlateEllipse = true`. If automatic re-lock is not confident, or in free-point mode,
+     * enters [TrackingUiState.awaitingManualStartTap] so the user can finish with a single tap
+     * on the video without losing their end bound or plate mode.
+     */
+    fun reanchorTrackingStartAtCurrentFrame() {
+        val state = _trackingState.value
+        if (state.phase != TrackingPhase.READY || state.reanchoringStart || _exportState.value.blocksViewer) return
+        val display = displayState.value
+        val rendered = display.renderedIndex ?: return
+        val index = AppSession.frameIndex.value ?: return
+        val uri = AppSession.videoUri.value ?: return
+        val canonicalPtsUs = try { index.timeOf(rendered) } catch (_: Exception) { null }
+        if (!canCommitEncoderTrackingStart(
+                readyPhase = true,
+                busy = state.reanchoringStart,
+                seedFrameIndex = state.seedFrameIndex,
+                renderedFrameIndex = rendered,
+                requestedFrameIndex = display.requestedIndex,
+                canMark = display.canMark,
+                renderedPtsUs = display.renderedPtsUs,
+                canonicalPtsUs = canonicalPtsUs,
+                lastFrameIndex = index.frameCount - 1,
+            )
+        ) return
+
+        if (!state.targetsPlate) {
+            _trackingState.update { it.copy(awaitingManualStartTap = true) }
+            return
+        }
+
+        val previousSeedPoint = state.results.firstOrNull()?.result?.sample?.point
+        val referenceDiameterPx = AppSession.encoderDraft.value?.plateDetection?.diameterPx
+            ?: _plateDetectionState.value.proposal?.diameterPx
+        val startGeneration = trackingGeneration
+        _trackingState.update { it.copy(reanchoringStart = true, awaitingManualStartTap = false) }
+        viewModelScope.launch {
+            var source: TrackingFrameSource? = null
+            try {
+                val activeSource = MediaCodecTrackingFrameSource(
+                    context = context,
+                    uri = uri,
+                    index = index,
+                    maximumTrackingDimension = TrackingDeviceProfile.recommendedTrackingDimension(context),
+                )
+                source = activeSource
+                val decoded = withContext(Dispatchers.IO) { activeSource.frameAt(rendered) }
+                val matchedPoint = withContext(Dispatchers.Default) {
+                    fun acceptOutcome(outcome: PlateDetectionOutcome): ImagePoint? {
+                        val found = (outcome as? PlateDetectionOutcome.Found)?.detection ?: return null
+                        val presentation = found.toPresentation(
+                            decoded,
+                            plateDetectorConfig.minimumPerspectiveRatioForCalibration,
+                        )
+                        return if (isAutoRelockPlateConsistent(
+                                detectedDiameterPx = presentation.diameterPx,
+                                referenceDiameterPx = referenceDiameterPx,
+                                confidence = presentation.confidence,
+                            )
+                        ) {
+                            presentation.center
+                        } else {
+                            null
+                        }
+                    }
+                    val assisted = previousSeedPoint?.let { prev ->
+                        acceptOutcome(plateDetector.detectAssisted(decoded.image, decoded.toTracking(prev)))
+                    }
+                    assisted ?: acceptOutcome(plateDetector.detectAutomatic(decoded.image))
+                }
+                val liveState = _trackingState.value
+                val liveDisplay = displayState.value
+                if (startGeneration != trackingGeneration ||
+                    liveState.phase != TrackingPhase.READY ||
+                    liveDisplay.renderedIndex != rendered ||
+                    !liveDisplay.canMark
+                ) {
+                    _trackingState.update { it.copy(reanchoringStart = false) }
+                    return@launch
+                }
+                if (matchedPoint != null) {
+                    _trackingState.update { it.copy(reanchoringStart = false, awaitingManualStartTap = false) }
+                    initializeTrackingTarget(
+                        point = matchedPoint,
+                        decodedSeedFrame = decoded,
+                        autoStartTracking = false,
+                        usePlateEllipse = true,
+                    )
+                } else {
+                    _trackingState.update { it.copy(reanchoringStart = false, awaitingManualStartTap = true) }
+                }
+            } catch (_: CancellationException) {
+                _trackingState.update { it.copy(reanchoringStart = false) }
+            } catch (_: Exception) {
+                if (startGeneration == trackingGeneration && _trackingState.value.phase == TrackingPhase.READY) {
+                    _trackingState.update { it.copy(reanchoringStart = false, awaitingManualStartTap = true) }
+                }
+            } finally {
+                source?.close()
+            }
+        }
     }
 
     fun resumeTrackingAfterLoss(point: ImagePoint) {
@@ -1093,20 +1690,26 @@ class FrameSelectorViewModel(
                     index.height,
                     index.rotationDegrees,
                 )
-                val (expectedWidth, _) = VideoFrameSafety.checkedGraySize(
+                val (expectedWidth, expectedHeight) = VideoFrameSafety.checkedGraySize(
                     presentation.width,
                     presentation.height,
                     trackingDimension,
                 )
-                val plateDiameterTrackingPx = calibratedPlateDiameterInTrackingPx(
-                    index = index,
+                val plateEllipseTracking = calibratedPlateEllipseInTrackingPx(
                     trackingWidth = expectedWidth,
+                    trackingHeight = expectedHeight,
                     presentationWidth = presentation.width,
+                    presentationHeight = presentation.height,
+                    usePlateEllipse = currentState.targetsPlate,
                 )
                 val runner = OfflineVideoTracker(
                     source = trackingSource,
                     tracker = PyramidalKltMotionTracker(
-                        config = PyramidalKltMotionTracker.Config(targetDiameterPx = plateDiameterTrackingPx),
+                        config = PyramidalKltMotionTracker.Config(
+                            targetDiameterPx = plateEllipseTracking?.majorDiameterPx,
+                            targetEllipse = plateEllipseTracking,
+                            enableCircularReanchor = plateEllipseTracking != null,
+                        ),
                         performanceProfiler = performanceProfiler,
                     ),
                     performanceProfiler = performanceProfiler,
@@ -1129,6 +1732,7 @@ class FrameSelectorViewModel(
                         results = runner.results,
                         message = context.getString(R.string.selector_tracking_initialized),
                         endFrameIndex = currentState.endFrameIndex?.takeIf { it > renderedIndex },
+                        targetsPlate = plateEllipseTracking != null,
                     )
                 }
             } catch (_: CancellationException) {
@@ -1146,7 +1750,12 @@ class FrameSelectorViewModel(
         }
     }
 
-    private fun initializeTrackingTarget(point: ImagePoint, decodedSeedFrame: DecodedTrackingFrame?) {
+    private fun initializeTrackingTarget(
+        point: ImagePoint,
+        decodedSeedFrame: DecodedTrackingFrame?,
+        autoStartTracking: Boolean = false,
+        usePlateEllipse: Boolean = false,
+    ) {
         val display = displayState.value
         val renderedIndex = display.renderedIndex ?: return
         if (!display.canMark || _trackingState.value.isBusy || _exportState.value.blocksViewer) return
@@ -1155,9 +1764,15 @@ class FrameSelectorViewModel(
 
         disposeOfflineTracker()
         val generation = ++trackingGeneration
+        // Capture the current end BEFORE the transition to INITIALIZING: that transition replaces
+        // the state (and its endFrameIndex), so reading it inside the coroutine always saw null.
+        // The captured end is reused only for the same session/video, never across a reseed target.
+        val previousTrackingState = _trackingState.value
+        val previousSessionKey = trackingSessionKey
+        val previousVideoUri = trackingVideoUri
         trackingSessionKey = AppSession.encoderDraft.value?.sessionKey
         trackingVideoUri = AppSession.videoUri.value?.toString()
-        _trackingState.value = TrackingUiState(phase = TrackingPhase.INITIALIZING)
+        _trackingState.value = TrackingUiState(phase = TrackingPhase.INITIALIZING, targetsPlate = usePlateEllipse)
         trackingJob = viewModelScope.launch {
             try {
                 val performanceProfiler = TrackingPerformanceProfiler()
@@ -1197,15 +1812,21 @@ class FrameSelectorViewModel(
                     presentation.height,
                     trackingDimension,
                 )
-                val plateDiameterTrackingPx = calibratedPlateDiameterInTrackingPx(
-                    index = index,
+                val plateEllipseTracking = calibratedPlateEllipseInTrackingPx(
                     trackingWidth = expectedWidth,
+                    trackingHeight = expectedHeight,
                     presentationWidth = presentation.width,
+                    presentationHeight = presentation.height,
+                    usePlateEllipse = usePlateEllipse,
                 )
                 val runner = OfflineVideoTracker(
                     source = trackingSource,
                     tracker = PyramidalKltMotionTracker(
-                        config = PyramidalKltMotionTracker.Config(targetDiameterPx = plateDiameterTrackingPx),
+                        config = PyramidalKltMotionTracker.Config(
+                            targetDiameterPx = plateEllipseTracking?.majorDiameterPx,
+                            targetEllipse = plateEllipseTracking,
+                            enableCircularReanchor = plateEllipseTracking != null,
+                        ),
                         performanceProfiler = performanceProfiler,
                     ),
                     performanceProfiler = performanceProfiler,
@@ -1236,13 +1857,30 @@ class FrameSelectorViewModel(
                         phase = TrackingPhase.ERROR,
                         results = results,
                         message = context.getString(R.string.selector_tracking_no_valid_point),
+                        targetsPlate = plateEllipseTracking != null,
                     )
                 } else {
+                    // Keep a custom end from either the previous READY state or the optional
+                    // pre-calibration trim when the new start still leaves a valid, non-empty
+                    // window in this same video; otherwise the default (last frame) applies.
+                    val sameSession = previousSessionKey == trackingSessionKey && previousVideoUri == trackingVideoUri
+                    val previousEnd = if (sameSession && previousTrackingState.phase == TrackingPhase.READY) {
+                        previousTrackingState.endFrameIndex
+                    } else {
+                        previousTrackingState.endFrameIndex?.takeIf { sameSession } ?: _trimDraft.value.endFrameIndex
+                    }
                     _trackingState.value = TrackingUiState(
                         phase = TrackingPhase.READY,
                         results = runner.results,
                         message = context.getString(R.string.selector_tracking_initialized),
+                        endFrameIndex = previousEnd?.takeIf {
+                            it > renderedIndex && it < index.frameCount
+                        },
+                        targetsPlate = plateEllipseTracking != null,
                     )
+                    if (autoStartTracking) {
+                        startTracking()
+                    }
                 }
             } catch (_: CancellationException) {
                 // A new selection/reset owns the next state.
@@ -1265,16 +1903,24 @@ class FrameSelectorViewModel(
         val runner = offlineTracker ?: return
         if (!canUseConfirmedPlateCalibration(_plateDetectionState.value.phase, AppSession.encoderDraft.value)) return
         if (!_trackingState.value.canStart) return
+        val index = AppSession.frameIndex.value ?: return
+        // Resolve the inclusive READY range from the canonical PTS: the end defaults to the last
+        // frame and must be strictly after the seed, so a single-frame video can never publish an
+        // empty tracking run that only contains the seed.
+        val range = resolveEncoderTrackingRange(
+            seedFrameIndex = _trackingState.value.seedFrameIndex,
+            endFrameIndex = _trackingState.value.endFrameIndex,
+            frameTimesUs = index.frameTimesUs,
+        ) ?: return
         val generation = trackingGeneration
-        val endFrameIndex = _trackingState.value.endFrameIndex
+        val endFrameIndex = range.endFrameIndex
         trackingJob = viewModelScope.launch {
             pendingTrackingPreview = null
             pausePlayback()
             val trackingStartNs = System.nanoTime()
-            // ETA anchor: first published frame. Creation/reset of the anchor lives in
-            // this coroutine only, so a cancelled generation can never leak into the next.
-            var etaAnchorProcessed = -1
-            var etaAnchorElapsedMs = 0L
+            // ETA estimator lives in this coroutine only and is updated outside _trackingState.update
+            // so CAS retries can never double-advance state and cancelled runs never leak into the next.
+            val etaEstimator = TrackingEtaEstimator()
             _trackingState.update { it.copy(phase = TrackingPhase.PROCESSING, progress = 0f, estimatedRemainingMs = null, message = null, processingPreview = null) }
             try {
                 val finalResults = withContext(Dispatchers.Default) {
@@ -1286,25 +1932,13 @@ class FrameSelectorViewModel(
                             val pending = pendingTrackingPreview?.takeIf {
                                 it.generation == generation && it.frameIndex == result.frameIndex && it.ptsUs == result.result.sample.timestampUs
                             }
+                            val elapsedMs = (System.nanoTime() - trackingStartNs) / 1_000_000L
+                            val etaMs = etaEstimator.update(processed = processed, total = total, elapsedMs = elapsedMs)
                             _trackingState.update { state ->
                                 if (generation != trackingGeneration || state.phase != TrackingPhase.PROCESSING) state else state.copy(
                                     results = results,
                                     progress = if (total == 0) 1f else processed.toFloat() / total,
-                                    estimatedRemainingMs = if (total == 0 || processed <= 0) {
-                                        null
-                                    } else {
-                                        val elapsedMs = (System.nanoTime() - trackingStartNs) / 1_000_000L
-                                        if (etaAnchorProcessed < 0) {
-                                            etaAnchorProcessed = processed
-                                            etaAnchorElapsedMs = elapsedMs
-                                            null
-                                        } else {
-                                            trackingRemainingMs(
-                                                progress = processed.toFloat() / total,
-                                                elapsedSinceFirstFrameMs = elapsedMs - etaAnchorElapsedMs,
-                                            )
-                                        }
-                                    },
+                                    estimatedRemainingMs = etaMs,
                                     processingPreview = if (!trackingPreviewVisible) null else pending?.let {
                                         TrackingProcessingPreview(it.bitmap, result)
                                     } ?: state.processingPreview,
@@ -1346,11 +1980,13 @@ class FrameSelectorViewModel(
                     ) && currentSessionKey == trackingSessionKey && currentVideoUri == trackingVideoUri,
                     commit = AppSession::setEncoderTracking,
                     publish = { phase ->
+                        val wasPlateTarget = _trackingState.value.targetsPlate
                         _trackingState.value = TrackingUiState(
                             phase = phase,
                             results = finalResults,
                             progress = 1f,
                             message = message,
+                            targetsPlate = wasPlateTarget,
                         )
                     },
                     currentSessionKey = currentSessionKey.orEmpty(),
@@ -1393,6 +2029,13 @@ class FrameSelectorViewModel(
         return true
     }
 
+    fun moveCalibrationPoint(isPointA: Boolean, point: ImagePoint) {
+        val display = displayState.value
+        val renderedIndex = display.renderedIndex ?: return
+        if (!display.canMark || _trackingState.value.isBusy || _exportState.value.blocksViewer) return
+        AppSession.moveCalibrationPoint(isPointA, point, renderedIndex)
+    }
+
     fun markHorizontalCalibrationPoint(point: ImagePoint): Boolean {
         val display = displayState.value
         val renderedIndex = display.renderedIndex ?: return false
@@ -1407,6 +2050,30 @@ class FrameSelectorViewModel(
         if (!display.canMark || _trackingState.value.isBusy || _exportState.value.blocksViewer) return false
         AppSession.markHorizontalPoint(point, renderedIndex)
         return true
+    }
+
+    fun moveHorizontalCalibrationPoint(isPointA: Boolean, point: ImagePoint) {
+        val display = displayState.value
+        if (!display.canMark || _trackingState.value.isBusy || _exportState.value.blocksViewer) return
+        AppSession.moveHorizontalCalibrationPoint(isPointA, point)
+    }
+
+    fun moveHorizontalStartPoint(point: ImagePoint) {
+        val display = displayState.value
+        if (!display.canMark || _trackingState.value.isBusy || _exportState.value.blocksViewer) return
+        AppSession.moveHorizontalStartPoint(point)
+    }
+
+    fun moveHorizontalLandingHeel(point: ImagePoint) {
+        val display = displayState.value
+        if (!display.canMark || _trackingState.value.isBusy || _exportState.value.blocksViewer) return
+        AppSession.moveHorizontalLandingHeel(point)
+    }
+
+    fun jumpToHorizontalStart() {
+        val frame = AppSession.draft.value?.horizontalJump?.startPoint?.frameIndex ?: return
+        AppSession.setFrameIndex(frame)
+        transport.requestFrame(AppSession.currentFrameIndex.value, ViewerTransportMode.SEEKING)
     }
 
     fun jumpToLanding() {
@@ -1458,16 +2125,25 @@ class FrameSelectorViewModel(
                     override fun onError(message: String, cause: Throwable?) {
                         _exportState.value = TrajectoryExportUiState(
                             phase = TrajectoryExportPhase.ERROR,
-                            message = context.getString(R.string.selector_export_start_error),
+                            message = formatExportFailureForUi(
+                                context,
+                                context.getString(R.string.selector_export_start_error),
+                                cause,
+                            ),
                         )
                         resumeViewerAfterExport()
                     }
                 },
             )
         } catch (error: Exception) {
+            android.util.Log.e("OpenJumpExport", "Trajectory export failed to start", error)
             _exportState.value = TrajectoryExportUiState(
                 phase = TrajectoryExportPhase.ERROR,
-                message = context.getString(R.string.selector_export_start_error),
+                message = formatExportFailureForUi(
+                    context,
+                    context.getString(R.string.selector_export_start_error),
+                    error,
+                ),
             )
             resumeViewerAfterExport()
         }
@@ -1486,7 +2162,13 @@ class FrameSelectorViewModel(
                     val outputIndex = VideoFrameIndexer.indexFromPath(file.absolutePath) {
                         indexingContext.ensureActive()
                     }
-                    VideoExportValidator.validate(sourceIndex, outputIndex)
+                    VideoExportValidator.validate(
+                        source = sourceIndex,
+                        output = outputIndex,
+                        ptsToleranceUs = VideoExportValidator.studioPtsToleranceUs(sourceIndex),
+                        allowEncoderResolutionFallback = trajectoryExporter.lastExportUsedResolutionFallback,
+                        allowHdrFallback = trajectoryExporter.lastExportUsedHdrFallback,
+                    )
                 }
                 val sizeMb = file.length().toDouble() / (1024.0 * 1024.0)
                 _exportState.value = TrajectoryExportUiState(
@@ -1503,6 +2185,7 @@ class FrameSelectorViewModel(
             } catch (_: CancellationException) {
                 file.delete()
             } catch (error: Exception) {
+                Log.w("OpenJumpExport", "Selector export validation failed: ${error.message}")
                 file.delete()
                 _exportState.value = TrajectoryExportUiState(
                     phase = TrajectoryExportPhase.ERROR,

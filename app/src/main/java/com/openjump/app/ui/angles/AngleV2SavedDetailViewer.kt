@@ -47,6 +47,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -1348,7 +1349,8 @@ private fun AngleDetailImageDialog(
             viewportCap
                 .fillMaxSize()
                 .testTag(ANGLE_V2_SAVED_DIALOG_ROOT_TAG),
-            color = MaterialTheme.colorScheme.surface,
+            color = Color(0xFF0E1110),
+            contentColor = Color.White,
         ) {
             // Los dos estados se guardan como OBJETOS y se leen con `.value` en cada evento. El gesto
             // es una corrutina de larga vida: `rememberUpdatedState` sólo refresca su copia al
@@ -1417,7 +1419,7 @@ private fun AngleDetailImageDialog(
                             }
                         }
                         .clipToBounds()
-                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .background(Color.Black)
                         // El handler se recrea con la PETICIÓN COMPLETA (no con el id de fotograma):
                         // cambia de raíz, de clave o de integridad declarada y no arrastra estado.
                         .pointerInput(request) {
@@ -1588,12 +1590,14 @@ private fun ViewportControls(
             ViewerIconButton(
                 iconRes = R.drawable.ic_angle_zoom_out,
                 label = stringResource(R.string.angle_polish_control_zoom_out),
+                enabled = zoom > ANGLE_DETAIL_MIN_ZOOM + 1e-3f,
                 onClick = onZoomOut,
             )
             AngleDetailZoomLabel(zoom, Modifier.weight(1f))
             ViewerIconButton(
                 iconRes = R.drawable.ic_angle_zoom_in,
                 label = stringResource(R.string.angle_polish_control_zoom_in),
+                enabled = zoom < ANGLE_DETAIL_MAX_ZOOM - 1e-3f,
                 onClick = onZoomIn,
             )
             ViewerIconButton(
@@ -1667,13 +1671,13 @@ private fun AngleDetailZoomLabel(zoom: Float, modifier: Modifier = Modifier) {
         stringResource(R.string.angle_zoom_value, formatted),
         modifier = modifier.semantics { contentDescription = appliedDescription },
         style = OpenJumpTypes.Label,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        color = Color.White.copy(alpha = 0.88f),
         textAlign = TextAlign.Center,
     )
 }
 
 /**
- * Botón de icono del visor: etiqueta localizada, tinte del tema y área táctil de al menos 48×48 dp.
+ * Botón de icono del visor: etiqueta localizada, tinte de alto contraste sobre fondo oscuro y área táctil de al menos 48×48 dp.
  *
  * La etiqueta va como `contentDescription` (el icono no aporta texto propio), de modo que las
  * pruebas y el lector de pantalla apuntan al control REAL por su nombre localizado y nunca a un
@@ -1686,15 +1690,17 @@ private fun ViewerIconButton(
     onClick: () -> Unit,
     stateDescription: String? = null,
     selected: Boolean = false,
+    enabled: Boolean = true,
     rotation: Float = 0f,
 ) {
-    val tint = if (selected) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
+    val tint = when {
+        !enabled -> Color.White.copy(alpha = 0.35f)
+        selected -> com.openjump.app.ui.theme.DarkPrimary
+        else -> Color.White.copy(alpha = 0.9f)
     }
     IconButton(
         onClick = onClick,
+        enabled = enabled,
         modifier = Modifier
             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
             .semantics {

@@ -638,30 +638,14 @@ class JumpFitZoomInstrumentedTest {
     }
 
     @Test
-    fun horizontalBranchKeepsLegacyFitCropControlWithoutJumpZoomArena() {
+    fun horizontalBranchEnablesFitZoomArenaAndControls() {
         prepareSandboxAndFixture()
         try {
             mount(ProtocolId.HORIZONTAL)
-            compose.onNodeWithTag(JUMP_FIT_ZOOM_ARENA_TAG).assertDoesNotExist()
-            // La rama heredada empieza en FIT y ofrece pasar a CROP/Encuadrar.
+            compose.onNodeWithTag(JUMP_FIT_ZOOM_ARENA_TAG).assertExists()
+            compose.onNodeWithTag(JUMP_FIT_ZOOM_OVERLAY_TAG).assertIsDisplayed()
             compose.onNodeWithContentDescription(label(R.string.selector_fit_to_crop_description))
-                .assertIsDisplayed()
-                .assertIsEnabled()
-                .performClick()
-            compose.onNodeWithContentDescription(label(R.string.selector_crop_to_fit_description))
-                .assertIsDisplayed()
-            compose.onNodeWithContentDescription(label(R.string.selector_adjust_crop_description))
-                .assertIsDisplayed()
-                .performClick()
-            compose.onNodeWithContentDescription(label(R.string.selector_done_crop_description))
-                .assertIsDisplayed()
-            compose.onNodeWithContentDescription(label(R.string.selector_done_crop_description)).performClick()
-            compose.onNodeWithContentDescription(label(R.string.selector_crop_to_fit_description)).performClick()
-            // Vuelve al FIT heredado y nunca aparece la arena/controles del zoom de Saltos.
-            compose.onNodeWithContentDescription(label(R.string.selector_fit_to_crop_description))
-                .assertIsDisplayed()
-            compose.onNodeWithTag(JUMP_FIT_ZOOM_ARENA_TAG).assertDoesNotExist()
-            compose.onNodeWithTag(JUMP_FIT_ZOOM_OVERLAY_TAG).assertDoesNotExist()
+                .assertDoesNotExist()
         } finally {
             unmount()
         }

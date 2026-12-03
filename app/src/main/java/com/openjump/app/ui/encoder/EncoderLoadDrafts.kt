@@ -16,6 +16,17 @@ internal data class EncoderLoadDrafts(val inputs: Map<EncoderExercise, UnitAware
     fun edited(exercise: EncoderExercise, text: String, profile: UnitProfile, locale: Locale) =
         copy(inputs = inputs + (exercise to UnitAwareNumericInputState.edited(text, profile, MeasurementQuantity.MASS_KG, locale)))
 
+    fun setCanonical(exercise: EncoderExercise, canonicalKg: Double, profile: UnitProfile, locale: Locale): EncoderLoadDrafts {
+        val formatted = MeasurementFormatting.formatInputValue(
+            canonicalKg,
+            MeasurementQuantity.MASS_KG,
+            profile,
+            locale,
+            maximumDecimals = 2,
+        )
+        return copy(inputs = inputs + (exercise to UnitAwareNumericInputState.initial(formatted, profile, canonicalKg)))
+    }
+
     fun rebase(profile: UnitProfile, locale: Locale) = copy(inputs = inputs.mapValues { (_, input) ->
         UnitAwareNumericInputState.rebase(input, profile, MeasurementQuantity.MASS_KG, locale)
     })

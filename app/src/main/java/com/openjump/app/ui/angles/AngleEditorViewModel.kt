@@ -861,6 +861,12 @@ internal class AngleEditorViewModel(
      */
     val timelineMapper: StateFlow<PtsTimelineMapper?> = _timelineMapper.asStateFlow()
 
+    private val _videoFrameIndex = MutableStateFlow<VideoFrameIndex?>(null)
+    val videoFrameIndex: StateFlow<VideoFrameIndex?> = _videoFrameIndex.asStateFlow()
+
+    private val _videoUri = MutableStateFlow<String?>(null)
+    val videoUri: StateFlow<String?> = _videoUri.asStateFlow()
+
     val displayState: StateFlow<FrameDisplayState> get() = viewer.displayState
     val loading: StateFlow<Boolean> get() = viewer.loading
     val error: StateFlow<String?> get() = viewer.error
@@ -1063,6 +1069,8 @@ internal class AngleEditorViewModel(
         _editor.value = null
         _videoGeometry.value = null
         _timelineMapper.value = null
+        _videoFrameIndex.value = null
+        _videoUri.value = null
         _saveState.value = AngleSaveState.Idle
         _saveRecovery.value = AngleSaveRecovery.None
         _reopenState.value = AngleReopenState.Idle
@@ -1135,6 +1143,8 @@ internal class AngleEditorViewModel(
             )
             if (!closed && generation == openGeneration) {
                 _timelineMapper.value = timeline
+                _videoFrameIndex.value = index
+                _videoUri.value = request.uri
             }
             viewer.start()
             viewer.startSessionCollection()
@@ -1162,6 +1172,8 @@ internal class AngleEditorViewModel(
         _editor.value = null
         _videoGeometry.value = null
         _timelineMapper.value = null
+        _videoFrameIndex.value = null
+        _videoUri.value = null
         releaseLease()
         return AngleVideoState.Closed
     }
@@ -1171,6 +1183,8 @@ internal class AngleEditorViewModel(
         _editor.value = null
         _videoGeometry.value = null
         _timelineMapper.value = null
+        _videoFrameIndex.value = null
+        _videoUri.value = null
         releaseLease()
         // Un fallo posterior al cierre no republica Unavailable: el editor ya está cerrado.
         if (closed) return AngleVideoState.Closed

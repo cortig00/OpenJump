@@ -381,6 +381,16 @@ internal object CameraChrome {
     val surface = Color(0xFF141916).copy(alpha = 0.82f)
     val content = Color.White
     val outline = Color.White.copy(alpha = 0.22f)
-    val accent = com.openjump.app.ui.theme.DarkPrimary
-    val recording = Color(0xFFE53935)
+    val accent: Color
+        get() = if (com.openjump.app.tracking.TrackingVisualStyle.colorblindSafe) {
+            Color(com.openjump.app.tracking.TrackingVisualStyle.COLORBLIND_TRACKING_ARGB)
+        } else {
+            com.openjump.app.ui.theme.DarkPrimary
+        }
+    val recording: Color
+        get() = if (com.openjump.app.tracking.TrackingVisualStyle.colorblindSafe) {
+            Color(com.openjump.app.tracking.TrackingVisualStyle.COLORBLIND_LOST_ARGB)
+        } else {
+            Color(0xFFE53935)
+        }
 }

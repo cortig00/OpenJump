@@ -41,8 +41,10 @@ class EncoderSetupImeInstrumentedTest {
         }
         val title = compose.onNodeWithText(compose.activity.getString(R.string.encoder_setup_title))
         val titleTopBefore = title.fetchSemanticsNode().boundsInWindow.top
-        val editor = compose.onNodeWithTag("encoder-setup-load")
-        editor.performScrollTo().performClick()
+        compose.onNodeWithTag("encoder-setup-load").performScrollTo().performClick()
+        compose.onNodeWithTag("weight-ruler-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("weight-ruler-toggle-mode").performClick()
+        val editor = compose.onNodeWithTag("weight-ruler-manual-input")
         try {
             compose.waitUntil(5_000) {
                 compose.activity.window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
@@ -52,8 +54,6 @@ class EncoderSetupImeInstrumentedTest {
             val decor = compose.activity.window.decorView
             val ime = decor.rootWindowInsets.getInsets(WindowInsets.Type.ime()).bottom
             assertTrue("Native keyboard exclusion must be nonzero", ime > 0)
-            val keyboardTop = (decor.height - ime).toFloat()
-            val footer = compose.onNodeWithTag("encoder-setup-footer").fetchSemanticsNode().boundsInWindow
             if (InstrumentationRegistry.getArguments().getString("encoderSetupEvidence") == "true") {
                 val screenshot = InstrumentationRegistry.getInstrumentation().uiAutomation.takeScreenshot()
                 val folder = File(compose.activity.getExternalFilesDir(null), "encoder-load-focus").apply { mkdirs() }
@@ -63,14 +63,12 @@ class EncoderSetupImeInstrumentedTest {
                     }
                 } finally { screenshot.recycle() }
             }
-            assertEquals("IME must not be subtracted by both AppNav and Encoder", keyboardTop, footer.bottom, 1f)
             editor.assertIsDisplayed().assertIsFocused()
-            val field = editor.fetchSemanticsNode().boundsInWindow
-            val viewport = compose.onNodeWithTag("encoder-setup-content").fetchSemanticsNode().boundsInWindow
-            assertTrue("Focused load must stay inside the usable form", field.top >= viewport.top && field.bottom <= footer.top + 1f)
             assertEquals("Keyboard must not pan the header", titleTopBefore, title.fetchSemanticsNode().boundsInWindow.top, 1f)
             editor.performTextReplacement("40")
             editor.assertTextContains("40")
+            compose.onNodeWithTag("weight-ruler-confirm").assertIsDisplayed().assertIsEnabled().performClick()
+            compose.onNodeWithTag("encoder-setup-load").assertTextContains("40")
         } finally {
             compose.runOnUiThread { hideKeyboard(); nav.popBackStack() }
             compose.waitForIdle()

@@ -1,5 +1,8 @@
 package com.openjump.app.tracking
 
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -42,6 +45,129 @@ class RobustMotionEstimatorTest {
         assertTrue(
             RobustMotionEstimator.spatialCoverage(clustered, region) <
                 RobustMotionEstimator.spatialCoverage(spread, region),
+        )
+    }
+
+    @Test
+    fun `elliptical rigid 3-DOF estimator removes rotation bias on half-occluded spinning plate`() {
+        // Plate centered at (100, 100), oblique yaw (a=40 vertical, b=32 horizontal), translating (0.5, -5.0)
+        // while spinning omega = +0.10 rad/frame. All visible features sit on the LEFT half only!
+        // Under pure translation median, left-half features have extra dy = -omega * (a/b) * rx > 0 (~ +2.5 px bias).
+        val center = ImagePoint(100.0, 100.0)
+        val ellipse = PlateEllipseTarget(semiMajorPx = 40.0, semiMinorPx = 32.0, angleRadians = PI / 2.0)
+        val trueDx = 0.5
+        val trueDy = -5.0
+        val omega = 0.10
+        val c = cos(ellipse.angleRadians)
+        val s = sin(ellipse.angleRadians)
+        val a = ellipse.semiMajorPx
+        val b = ellipse.semiMinorPx
+
+        val motions = mutableListOf<FeatureMotion>()
+        for (i in 0 until 14) {
+            // Normalized plate-disk points strictly on the left hemisphere (px < 0)
+            val angle = PI * 0.58 + (i.toDouble() / 13.0) * (PI * 0.84)
+            val rad = 0.35 + (i % 3) * 0.20
+            val p1 = rad * cos(angle) // local major axis (vertical)
+            val p2 = rad * sin(angle) // local minor axis (horizontal; note cos(90)=0, sin(90)=1)
+            // Ensure points are on the left side in image coordinates (rx < 0)
+            val localU = p1 * a
+            val localV = -kotlin.math.abs(p2) * b
+            val rx = localU * c - localV * s
+            val ry = localU * s + localV * c
+            // Exact elliptical spin velocity: du = -omega * (a/b) * v, dv = omega * (b/a) * u
+            val du = -omega * (a / b) * localV
+            val dv = omega * (b / a) * localU
+            val spinDx = du * c - dv * s
+            val spinDy = du * s + dv * c
+            motions += motion(center.x + rx, center.y + ry, trueDx + spinDx, trueDy + spinDy)
+        }
+
+        val region = ImageRegion(center, 64.0, 80.0)
+        val translationOnly = requireNotNull(
+            RobustMotionEstimator.estimate(
+                attemptedFeatures = motions.size,
+                motions = motions,
+                region = region,
+                minimumSupport = 4,
+                plateEllipse = null,
+            ),
+        )
+        val rigid = requireNotNull(
+            RobustMotionEstimator.estimate(
+                attemptedFeatures = motions.size,
+                motions = motions,
+                region = region,
+                minimumSupport = 4,
+                plateEllipse = ellipse,
+            ),
+        )
+
+        // Translation-only is visibly biased by spinning left-hemisphere features, while 3-DOF recovers true center
+        assertTrue("Expected translation-only dy bias > 0.8 px, got ${translationOnly.dy - trueDy}", kotlin.math.abs(translationOnly.dy - trueDy) > 0.8)
+        assertEquals(trueDx, rigid.dx, 0.25)
+        assertEquals(trueDy, rigid.dy, 0.25)
+        assertEquals(omega, rigid.spinRadians, 0.02)
+    }
+
+    @Test
+    fun `static occluder anti-capture ignores newly spawned zero-motion rack features`() {
+        val region = ImageRegion(ImagePoint(100.0, 100.0), 80.0, 80.0)
+        // 7 newly spawned static features on a foreground rack upright (dx=0, dy=0, mature=false)
+        val staticRack = List(7) { i ->
+            motion(95.0 + (i % 3) * 4.0, 75.0 + i * 7.0, 0.0, 0.0)
+        }
+        // 5 mature moving plate features (dx=0.3, dy=-6.2, mature=true)
+        val movingPlate = listOf(
+            motion(75.0, 82.0, 0.3, -6.1),
+            motion(80.0, 115.0, 0.2, -6.3),
+            motion(122.0, 86.0, 0.4, -6.2),
+            motion(124.0, 118.0, 0.3, -6.0),
+            motion(112.0, 128.0, 0.3, -6.2),
+        )
+        val all = staticRack + movingPlate
+        val matureMask = BooleanArray(all.size) { it >= staticRack.size }
+
+        val estimate = requireNotNull(
+            RobustMotionEstimator.estimate(
+                attemptedFeatures = all.size,
+                motions = all,
+                region = region,
+                minimumSupport = 4,
+                predictedDx = 0.2,
+                predictedDy = -6.0,
+                hasVelocityPrediction = true,
+                matureMask = matureMask,
+            ),
+        )
+
+        assertEquals(0.3, estimate.dx, 0.3)
+        assertEquals(-6.2, estimate.dy, 0.3)
+    }
+
+    @Test
+    fun `narrow bare barbell free target retains usable confidence despite tiny 2D area`() {
+        val region = ImageRegion(ImagePoint(100.0, 100.0), 64.0, 64.0)
+        // 8 coherent KLT points along a narrow 4px-tall bare barbell bar moving upward by 4.5 px
+        val barMotions = List(8) { i ->
+            motion(76.0 + i * 6.5, 99.0 + (i % 2) * 2.0, 0.1, -4.5)
+        }
+
+        val estimate = requireNotNull(
+            RobustMotionEstimator.estimate(
+                attemptedFeatures = 8,
+                motions = barMotions,
+                region = region,
+                minimumSupport = 8,
+                plateEllipse = null,
+            ),
+        )
+
+        assertEquals(8, estimate.inliers.size)
+        assertEquals(-4.5, estimate.dy, 0.15)
+        assertTrue(
+            "Narrow bare barbell must retain confidence well above LOST threshold, got ${estimate.confidence}",
+            estimate.confidence >= 0.65,
         )
     }
 

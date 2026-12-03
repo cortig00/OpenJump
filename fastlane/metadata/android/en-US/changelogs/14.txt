@@ -1,0 +1,5 @@
+OpenJump 1.5.0:
+• Live VBT Encoder (camera), Clean & Snatch, 4-point oblique calibration, free-point/HDR tracking & clearer rep quality.
+• Export Studio: live rep chart in MP4 HUD, per-rep/full-set bar path, best-rep/jump clip, Sayers power & reliable .MOV/HDR export.
+• Horizontal Jump, Angles V2 & refreshed Jumps, Athletes & Teams UX.
+• Colorblind-friendly mode across app, tracking & exports + stability fixes. 100% offline.

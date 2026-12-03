@@ -336,8 +336,17 @@ private fun EncoderTrajectoryPlayer(
     onPlaybackError: () -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val initialSourceFrameIndex = 0
-    val initialSourcePtsUs = playable.index.timeOf(initialSourceFrameIndex)
+    val playbackIndex = remember(playable.index, playable.timeline) {
+        EncoderPlaybackPositionMapper.scopedPlaybackIndex(
+            sourceIndex = playable.index,
+            firstSampleFrameIndex = playable.timeline.samples.first().frameIndex,
+            lastSampleFrameIndex = playable.timeline.samples.last().frameIndex,
+        )
+    }
+    val windowStartSourcePtsUs = playbackIndex.frameTimesUs.first()
+    val windowEndSourcePtsUs = playbackIndex.frameTimesUs.last()
+    val isTrimmedWindow = windowStartSourcePtsUs > playable.index.frameTimesUs.first() ||
+        windowEndSourcePtsUs < playable.index.frameTimesUs.last()
     val player = remember(playable.uri, playable.index, coordinator) {
         ExoPlayer.Builder(context).setSeekParameters(androidx.media3.exoplayer.SeekParameters.EXACT).build().apply {
             volume = 0f
@@ -350,6 +359,10 @@ private fun EncoderTrajectoryPlayer(
             EncoderPlaybackAvailability.AVAILABLE,
             playable.index.frameTimesUs.first(),
         )
+    }
+    val windowStartPositionMs = remember(windowStartSourcePtsUs, bindingGeneration) {
+        val presentationUs = coordinator.presentationPtsFromSource(windowStartSourcePtsUs)
+        if (presentationUs > 0L) (presentationUs + 999L) / 1_000L else 0L
     }
     var isPlaying by remember(player) { mutableStateOf(player.isPlaying) }
     var renderedSourcePtsUs by remember(player) { mutableStateOf<Long?>(null) }
@@ -366,7 +379,7 @@ private fun EncoderTrajectoryPlayer(
             pointColor = pointColor,
         )
     }
-    DisposableEffect(player, lifecycleOwner, coordinator, bindingGeneration, app) {
+    DisposableEffect(player, lifecycleOwner, coordinator, bindingGeneration, app, windowStartPositionMs, windowEndSourcePtsUs, isTrimmedWindow) {
         // This player owns the source independently of the parent composition lease. Release only
         // after ExoPlayer has dropped its source during dispose.
         val playerLease = app?.videoUriGrantReconciler?.registerOwner(setOf(playable.uri.toString()))
@@ -374,9 +387,20 @@ private fun EncoderTrajectoryPlayer(
         val listener = VideoFrameMetadataListener { pts, _, _, _ ->
             mainHandler.post {
                 val sourcePtsUs = coordinator.sourcePtsFromPresentation(pts)
-                if (coordinator.onFrameRendered(bindingGeneration, sourcePtsUs)) {
-                    renderedSourcePtsUs = sourcePtsUs
-                    overlay.setPlayerPts(pts)
+                val reachedWindowEnd = isTrimmedWindow && sourcePtsUs >= windowEndSourcePtsUs
+                if (reachedWindowEnd && player.isPlaying) {
+                    player.pause()
+                    isPlaying = false
+                }
+                val effectiveSourcePtsUs = if (reachedWindowEnd) windowEndSourcePtsUs else sourcePtsUs
+                val effectivePresentationPtsUs = if (reachedWindowEnd) {
+                    coordinator.presentationPtsFromSource(windowEndSourcePtsUs)
+                } else {
+                    pts
+                }
+                if (coordinator.onFrameRendered(bindingGeneration, effectiveSourcePtsUs)) {
+                    renderedSourcePtsUs = effectiveSourcePtsUs
+                    overlay.setPlayerPts(effectivePresentationPtsUs)
                 }
             }
         }
@@ -398,7 +422,11 @@ private fun EncoderTrajectoryPlayer(
         player.setVideoFrameMetadataListener(listener)
         // Install metadata observation before preparing a paused player. A very short
         // cached clip can otherwise produce its only initial frame before registration.
-        player.setMediaItem(MediaItem.fromUri(playable.uri))
+        if (windowStartPositionMs > 0L) {
+            player.setMediaItem(MediaItem.fromUri(playable.uri), windowStartPositionMs)
+        } else {
+            player.setMediaItem(MediaItem.fromUri(playable.uri))
+        }
         player.prepare()
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
@@ -477,14 +505,14 @@ private fun EncoderTrajectoryPlayer(
                 modifier = Modifier.fillMaxSize(),
             )
         }
-        val playbackDurationUs = EncoderPlaybackPositionMapper.playbackDurationUs(playable.index)
+        val playbackDurationUs = EncoderPlaybackPositionMapper.playbackDurationUs(playbackIndex)
         val displayedPositionUs = if (isDragging) {
             EncoderPlaybackPositionMapper.positionUs(dragFraction, playbackDurationUs)
         } else {
             renderedSourcePtsUs?.let {
                 EncoderPlaybackPositionMapper.presentationPtsUs(
                     it,
-                    EncoderPlaybackPositionMapper.firstSourcePtsUs(playable.index),
+                    EncoderPlaybackPositionMapper.firstSourcePtsUs(playbackIndex),
                 )
             } ?: 0L
         }
@@ -510,11 +538,16 @@ private fun EncoderTrajectoryPlayer(
                     if (isPlaying) {
                         player.pause()
                     } else {
-                        if (player.playbackState == Player.STATE_ENDED) {
-                            coordinator.requestSeek(initialSourcePtsUs)
-                        } else {
-                            player.play()
+                        val restartAtWindowStart = player.playbackState == Player.STATE_ENDED ||
+                            EncoderPlaybackPositionMapper.shouldRestartFromWindowStart(
+                                renderedSourcePtsUs = renderedSourcePtsUs,
+                                windowStartSourcePtsUs = windowStartSourcePtsUs,
+                                windowEndSourcePtsUs = windowEndSourcePtsUs,
+                            )
+                        if (restartAtWindowStart) {
+                            player.seekTo(windowStartPositionMs)
                         }
+                        player.play()
                     }
                 },
                 modifier = Modifier
@@ -528,16 +561,16 @@ private fun EncoderTrajectoryPlayer(
                     dragFraction
                 } else {
                     renderedSourcePtsUs?.let {
-                        EncoderPlaybackPositionMapper.fraction(it, playable.index)
+                        EncoderPlaybackPositionMapper.fraction(it, playbackIndex)
                     } ?: 0f
                 },
                 onValueChange = { fraction ->
                     isDragging = true
-                    val snappedSourcePtsUs = EncoderPlaybackPositionMapper.sourcePtsForFraction(fraction, playable.index)
-                    dragFraction = EncoderPlaybackPositionMapper.fraction(snappedSourcePtsUs, playable.index)
+                    val snappedSourcePtsUs = EncoderPlaybackPositionMapper.sourcePtsForFraction(fraction, playbackIndex)
+                    dragFraction = EncoderPlaybackPositionMapper.fraction(snappedSourcePtsUs, playbackIndex)
                 },
                 onValueChangeFinished = {
-                    EncoderPlaybackPositionMapper.sourcePtsForFraction(dragFraction, playable.index)
+                    EncoderPlaybackPositionMapper.sourcePtsForFraction(dragFraction, playbackIndex)
                         .let(coordinator::requestSeek)
                     isDragging = false
                 },
@@ -554,7 +587,7 @@ private fun EncoderTrajectoryPlayer(
         }
         EncoderRepetitionRail(
             segments = playable.repetitionSegments,
-            index = playable.index,
+            index = playbackIndex,
             selectedOrdinal = selectedOrdinal,
             activeOrdinal = activeEncoderRepetitionOrdinal(
                 playable.repetitionSegments,

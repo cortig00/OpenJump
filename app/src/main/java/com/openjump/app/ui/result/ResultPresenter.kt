@@ -80,7 +80,7 @@ object ResultPresenter {
             protocolId = measurement.protocolId,
             primaryMetric = measurement.primaryMetric,
             metrics = attempt.metrics,
-            method = methodFor(measurement.protocolId),
+            method = methodFor(measurement.protocolId, attempt),
             attempt = attempt,
             dateTime = measurement.dateTime,
             temporalSensitivity = if (includeTemporalSensitivity) {
@@ -224,6 +224,10 @@ object ResultPresenter {
                 MetricKey.HEIGHT_CM,
                 MetricKey.FLIGHT_TIME_MS,
             )
+            ProtocolId.HORIZONTAL -> listOf(
+                MetricKey.FLIGHT_TIME_MS,
+                MetricKey.MEAN_HORIZONTAL_VELOCITY_MPS,
+            )
             else -> emptyList()
         }
         return if (order.isEmpty()) remaining else {
@@ -302,15 +306,26 @@ object ResultPresenter {
         )
     }
 
-    private fun methodFor(protocolId: ProtocolId): com.openjump.app.protocol.MeasurementMethod =
+    private fun methodFor(
+        protocolId: ProtocolId,
+        attempt: StoredAttempt,
+    ): com.openjump.app.protocol.MeasurementMethod =
         if (protocolId == ProtocolId.HORIZONTAL) {
-            com.openjump.app.protocol.MeasurementMethod.MANUAL_CALIBRATED_DISTANCE
+            if (attempt.calibration != null) {
+                com.openjump.app.protocol.MeasurementMethod.MANUAL_CALIBRATED_DISTANCE
+            } else {
+                com.openjump.app.protocol.MeasurementMethod.DIRECT_MANUAL_DISTANCE
+            }
         } else {
             com.openjump.app.protocol.MeasurementMethod.FLIGHT_TIME
         }
 
     private fun horizontalResult(protocolId: ProtocolId, attempt: StoredAttempt): HorizontalResultUiModel? {
         if (protocolId != ProtocolId.HORIZONTAL) return null
+        val isDirectManual = attempt.calibration == null &&
+            attempt.spatialMarks.isEmpty() &&
+            attempt.setup.distanceCm?.let { it.isFinite() && it > 0.0 } == true
+        if (isDirectManual) return null
         val calibration = attempt.calibration
             ?: throw InvalidResultData("La medición horizontal no contiene calibración.")
         val start = attempt.spatialMarks.singleOrNull { it.type == SpatialMarkType.START_POINT }

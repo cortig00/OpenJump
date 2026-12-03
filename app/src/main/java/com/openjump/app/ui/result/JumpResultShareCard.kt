@@ -13,6 +13,8 @@ import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
@@ -265,13 +267,25 @@ object ShareCardFrameExtractor {
             val extracted = mutableListOf<ShareCardPhotoFrame>()
             try {
                 val uri = Uri.parse(videoUriString)
+                var opened = false
                 if (uri.scheme == "file") {
                     val path = uri.path ?: return@withContext emptyList()
                     if (!File(path).isFile) return@withContext emptyList()
                     retriever.setDataSource(path)
+                    opened = true
                 } else {
-                    retriever.setDataSource(context, uri)
+                    opened = runCatching {
+                        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                            retriever.setDataSource(pfd.fileDescriptor)
+                            true
+                        } == true
+                    }.getOrDefault(false)
+                    if (!opened) {
+                        retriever.setDataSource(context, uri)
+                        opened = true
+                    }
                 }
+                if (!opened) return@withContext emptyList()
                 for (request in requests.take(2)) {
                     val bmp = extractScaledFrame(retriever, request.ptsUs.coerceAtLeast(0L))
                     if (bmp != null) {
@@ -401,6 +415,34 @@ private val LightCardPalette = CardPalette(
     photoBorder = 0xFFB8CEC4.toInt(),
 )
 
+private val ColorblindDarkCardPalette = DarkCardPalette.copy(
+    accentStart = 0xFF0072B2.toInt(),
+    accentEnd = 0xFF56B4E9.toInt(),
+    brand = 0xFF56B4E9.toInt(),
+    heroStroke = 0xFF1F5D84.toInt(),
+    heroLabel = 0xFF56B4E9.toInt(),
+    refLine = 0x8856B4E9.toInt(),
+    barBest = 0xFF56B4E9.toInt(),
+    barGood = 0xFF0072B2.toInt(),
+    barMid = 0xFFF0E442.toInt(),
+    barFatigue = 0xFFD55E00.toInt(),
+)
+
+private val ColorblindLightCardPalette = LightCardPalette.copy(
+    accentStart = 0xFF0072B2.toInt(),
+    accentEnd = 0xFF56B4E9.toInt(),
+    brand = 0xFF0072B2.toInt(),
+    heroFill = 0xFFE3F1FA.toInt(),
+    heroStroke = 0xFF96C7E8.toInt(),
+    heroLabel = 0xFF00578A.toInt(),
+    refLine = 0x8C0072B2.toInt(),
+    barBest = 0xFF0072B2.toInt(),
+    barGood = 0xFF2E8CC7.toInt(),
+    barMid = 0xFF9E6300.toInt(),
+    barFatigue = 0xFFD55E00.toInt(),
+    barValueBest = 0xFF00456E.toInt(),
+)
+
 object JumpResultShareCardRenderer {
 
     const val CARD_WIDTH = 1080
@@ -489,7 +531,13 @@ object JumpResultShareCardRenderer {
         photos: List<ShareCardPhotoFrame>,
         logoBitmap: Bitmap?,
     ) {
-        val palette = if (options.lightTheme) LightCardPalette else DarkCardPalette
+        val colorblind = com.openjump.app.tracking.TrackingVisualStyle.colorblindSafe
+        val palette = when {
+            colorblind && options.lightTheme -> ColorblindLightCardPalette
+            colorblind -> ColorblindDarkCardPalette
+            options.lightTheme -> LightCardPalette
+            else -> DarkCardPalette
+        }
         val w = options.aspect.widthPx.toFloat()
         val h = options.aspect.heightPx.toFloat()
         val isStory = options.aspect == ShareCardAspect.STORY_9_16
@@ -538,11 +586,15 @@ object JumpResultShareCardRenderer {
                     }
                     canvas.save()
                     canvas.clipPath(clip)
+                    // Tint monochrome frog silhouette to match the active dark/light brand color.
+                    val logoPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                        colorFilter = PorterDuffColorFilter(palette.brand, PorterDuff.Mode.SRC_IN)
+                    }
                     canvas.drawBitmap(
                         logoBitmap,
                         Rect(0, 0, logoBitmap.width, logoBitmap.height),
                         iconRect,
-                        Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+                        logoPaint,
                     )
                     canvas.restore()
                     brandX += iconSize + 14f
@@ -1057,7 +1109,7 @@ object JumpResultShareCardRenderer {
             color = Color.argb(195, 9, 16, 14)
         }
         val pillTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#67D1B8")
+            color = palette.accentEnd
             textSize = 24f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             letterSpacing = 0.05f
@@ -1232,12 +1284,6 @@ internal fun ResultShareStudioSheet(
             extractedPhotos = emptyList()
         }
     }
-    DisposableEffect(extractedPhotos) {
-        val current = extractedPhotos
-        onDispose {
-            current.forEach { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
-        }
-    }
 
     val options = ShareCardOptions(
         aspect = aspect,
@@ -1267,14 +1313,13 @@ internal fun ResultShareStudioSheet(
                 )
             }.getOrNull()
         }
-        val old = previewBitmap
         previewBitmap = rendered
-        if (old != null && old !== rendered && !old.isRecycled) old.recycle()
     }
     DisposableEffect(Unit) {
         onDispose {
-            previewBitmap?.let { if (!it.isRecycled) it.recycle() }
-            cardLogoBitmap?.let { if (!it.isRecycled) it.recycle() }
+            // Release Compose state reference; let Android's NativeAllocationRegistry/GC reclaim
+            // bitmaps once RenderThread and any background render/share jobs finish using them.
+            previewBitmap = null
         }
     }
 

@@ -89,6 +89,7 @@ fun AthleteProfileScreen(
     onEncoderSelected: (Long) -> Unit,
     onRecordsSelected: () -> Unit = {},
     onProgressSelected: () -> Unit = {},
+    onLoadVelocityProfileSelected: (() -> Unit)? = null,
     personalMode: Boolean = false,
     mode: ExperienceMode = ExperienceMode.PERSONAL,
     onModeSelected: (ExperienceMode) -> Unit = {},
@@ -145,7 +146,9 @@ fun AthleteProfileScreen(
     ) { padding ->
         val current = athlete
         if (current == null) {
-            Text(stringResource(R.string.athlete_no_history), Modifier.padding(padding).padding(Spacing.lg))
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
         } else {
             val jumpTotal = jumpSummary?.total ?: 0
             val encoderTotal = encoderSummary?.total ?: 0
@@ -180,6 +183,9 @@ fun AthleteProfileScreen(
                             RecordsSection(encoderRecords, encoderLoadLabels, onRecordsSelected, onEncoderSelected)
                         }
                         item { ProgressEntry(onProgressSelected) }
+                        if (encoderRecords.isNotEmpty() && onLoadVelocityProfileSelected != null) {
+                            item { LoadVelocityProfileEntry(onLoadVelocityProfileSelected) }
+                        }
                     }
                     if (total > 0 || history.isNotEmpty() || pagination.loading) {
                         item {
@@ -423,6 +429,39 @@ private fun ProgressEntry(onClick: () -> Unit) {
                 Text(stringResource(R.string.athlete_evolution), style = OpenJumpTypes.Body)
                 Text(stringResource(R.string.progress_open), style = OpenJumpTypes.Secondary,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null)
+        }
+    }
+}
+
+@Composable
+private fun LoadVelocityProfileEntry(onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = ShapeTokens.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+    ) {
+        Row(
+            Modifier.padding(Spacing.lg),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                painterResource(R.drawable.ic_encoder),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(24.dp),
+            )
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.lvp_entry_title), style = OpenJumpTypes.Body)
+                Text(
+                    stringResource(R.string.lvp_entry_summary),
+                    style = OpenJumpTypes.Secondary,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
             Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null)
         }

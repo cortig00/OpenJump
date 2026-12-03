@@ -11,7 +11,11 @@ import com.openjump.app.OpenJumpApp
 import com.openjump.app.data.AngleAnalysisV2Dao
 import com.openjump.app.data.angles.AngleImageIntegrity
 import com.openjump.app.data.angles.AngleImageReadResult
+import com.openjump.app.data.angles.AngleMediaCoordination
+import com.openjump.app.data.angles.AngleV2DeletePreparation
+import com.openjump.app.data.angles.AngleV2DeleteRun
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -111,12 +115,21 @@ class AngleV2SavedDetailViewModel(
     private val loadAthleteIdentity: (suspend (Long) -> AngleV2SavedAthleteIdentity?)? = null,
     private val decodeImage: (AngleImageReadResult<ByteArray>, AngleV2SavedDetailFrame) -> AngleV2SavedImage = ::angleV2SavedImage,
     maxImageCacheKb: Int = defaultAngleImageCacheKb(),
+    private val deleteRoot: (suspend (Long) -> Boolean)? = null,
 ) : ViewModel() {
 
     private val imageCache = BoundedAngleImageCache(maxCacheKb = maxImageCacheKb)
 
     private val _state = MutableStateFlow<AngleV2SavedDetailState>(AngleV2SavedDetailState.Loading)
     val state: StateFlow<AngleV2SavedDetailState> = _state.asStateFlow()
+
+    val canDelete: Boolean get() = deleteRoot != null
+
+    private val _deleting = MutableStateFlow(false)
+    val deleting: StateFlow<Boolean> = _deleting.asStateFlow()
+
+    private val _deleteFailed = MutableStateFlow(false)
+    val deleteFailed: StateFlow<Boolean> = _deleteFailed.asStateFlow()
 
     /**
      * `true` mientras se prepara un envío múltiple; la cabecera del detalle lo usa para indicar
@@ -174,6 +187,35 @@ class AngleV2SavedDetailViewModel(
 
     fun retry() {
         if (rootId > 0L) load(rootId)
+    }
+
+    fun delete(onDeleted: () -> Unit) {
+        val currentId = rootId
+        val performDelete = deleteRoot ?: return
+        if (currentId <= 0L || _deleting.value) return
+        _deleting.value = true
+        _deleteFailed.value = false
+        viewModelScope.launch {
+            val deleted = try {
+                withContext(Dispatchers.IO) { performDelete(currentId) }
+            } catch (cancellation: CancellationException) {
+                _deleting.value = false
+                throw cancellation
+            } catch (_: Exception) {
+                false
+            }
+            _deleting.value = false
+            if (deleted) {
+                imageCache.clear()
+                onDeleted()
+            } else {
+                _deleteFailed.value = true
+            }
+        }
+    }
+
+    fun acknowledgeDeleteFailure() {
+        _deleteFailed.value = false
     }
 
     /** Publica un estado nuevo e invalida cualquier envío múltiple preparado sobre el anterior. */
@@ -457,6 +499,38 @@ class AngleV2SavedDetailViewModel(
                                 name = athlete.displayName,
                                 avatarKey = athlete.avatarKey,
                             )
+                        }
+                    },
+                    deleteRoot = { targetRootId ->
+                        val token = AngleMediaCoordination.restoreEpoch.current()
+                        when (val prep = app.angleV2DeleteRepository.prepare(targetRootId, token)) {
+                            is AngleV2DeletePreparation.Prepared -> {
+                                val done = CompletableDeferred<AngleV2DeleteRun>()
+                                val started = app.angleV2DeleteOwnership.start(
+                                    repository = app.angleV2DeleteRepository,
+                                    proof = prep.proof,
+                                    onFinished = { run -> done.complete(run) },
+                                )
+                                if (!started) {
+                                    false
+                                } else {
+                                    when (done.await()) {
+                                        is AngleV2DeleteRun.Deleted,
+                                        is AngleV2DeleteRun.Missing,
+                                        -> true
+
+                                        is AngleV2DeleteRun.Stale,
+                                        is AngleV2DeleteRun.Changed,
+                                        is AngleV2DeleteRun.Failed,
+                                        -> false
+                                    }
+                                }
+                            }
+
+                            is AngleV2DeletePreparation.Missing -> true
+                            is AngleV2DeletePreparation.Stale,
+                            is AngleV2DeletePreparation.Failed,
+                            -> false
                         }
                     },
                 )

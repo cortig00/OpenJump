@@ -6,6 +6,14 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.util.Log
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.FileDataSource
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.inspector.MediaExtractorCompat
+import java.io.File
 import java.io.FileDescriptor
 import java.util.concurrent.CancellationException
 import kotlin.math.roundToInt
@@ -32,9 +40,18 @@ data class VideoFrameIndex(
     val colorTransfer: Int? = null,
     val colorRange: Int? = null,
     val hasAudio: Boolean = false,
+    /**
+     * Mayor desplazamiento hacia atrás entre el orden de decodificación y el de presentación:
+     * `max(highWatermark - pts)` sobre las muestras leídas en orden de decode. Es el ancho
+     * máximo de una ventana de reordenación (B-frames) y, por tanto, la cota de frames que
+     * deben seguir entrando al decoder después del último frame visible de un recorte.
+     * Cero cuando el contenedor ya entrega los PTS en orden de presentación.
+     */
+    val maxBackwardPtsSpanUs: Long = 0L,
 ) {
 
     init {
+        require(maxBackwardPtsSpanUs >= 0L) { "El desplazamiento de reordenación no puede ser negativo." }
         require(frameTimesUs.isNotEmpty()) { "El vídeo no contiene frames analizables." }
         require(frameTimesUs.size <= VideoFrameSafety.MAX_FRAME_COUNT) {
             "El vídeo supera el límite de frames procesables."
@@ -117,6 +134,30 @@ data class VideoFrameIndex(
         return frameTimesUs.getOrNull(frameIndex + 1)
     }
 
+    /**
+     * Sub-rango de frames `[firstFrameInclusive, lastFrameInclusive]` conservando los PTS
+     * absolutos y los metadatos del track. La duración del contenedor se recalcula al
+     * último frame del rango más un paso, de modo que [playbackDurationUs] sea el span real.
+     *
+     * Se usa como "fuente" acotada al validar una exportación recortada; no altera el índice
+     * original ni normaliza los PTS a cero.
+     */
+    fun subRange(firstFrameInclusive: Int, lastFrameInclusive: Int): VideoFrameIndex {
+        require(firstFrameInclusive >= 0 && firstFrameInclusive < frameCount)
+        require(lastFrameInclusive in firstFrameInclusive until frameCount)
+        val slice = frameTimesUs.copyOfRange(firstFrameInclusive, lastFrameInclusive + 1)
+        val stepUs = if (slice.size >= 2) {
+            val deltas = LongArray(slice.size - 1) { slice[it + 1] - slice[it] }.apply { sort() }
+            deltas[deltas.size / 2]
+        } else {
+            temporalContinuity.medianDeltaUs.coerceAtLeast(0L)
+        }
+        return copy(
+            frameTimesUs = slice,
+            durationUs = slice.last() + stepUs,
+        )
+    }
+
     /** Índice del frame cuyo timestamp está más cerca de [timeUs]. */
     fun indexOfNearest(timeUs: Long): Int {
         var lo = 0
@@ -173,6 +214,25 @@ private class BoundedTimestampCollector(private val maximumCount: Int) {
     }
 }
 
+/**
+ * Acumula la mayor diferencia negativa entre el PTS y el máximo ya visto mientras se leen
+ * muestras en orden de decodificación. Es puro y se puede probar en JVM: el barrido del
+ * contenedor lo alimenta con los PTS reales, sin reescanear ni tocar la base de datos.
+ */
+internal class DecodeOrderPtsTracker {
+    private var highWatermarkUs = 0L
+
+    var maxBackwardSpanUs = 0L
+        private set
+
+    fun accept(presentationTimeUs: Long) {
+        require(presentationTimeUs >= 0L) { "Los PTS de reproducción no pueden ser negativos." }
+        val backwardSpanUs = highWatermarkUs - presentationTimeUs
+        if (backwardSpanUs > maxBackwardSpanUs) maxBackwardSpanUs = backwardSpanUs
+        if (presentationTimeUs > highWatermarkUs) highWatermarkUs = presentationTimeUs
+    }
+}
+
 data class TemporalContinuity(
     val medianDeltaUs: Long,
     val gapThresholdUs: Long,
@@ -183,10 +243,15 @@ data class TemporalContinuity(
 }
 
 /**
- * Construye un [VideoFrameIndex] leyendo los timestamps reales del track de vídeo con [MediaExtractor].
- * Es una pasada de metadatos (sin decode), rápida para vídeos cortos de salto.
+ * Construye un [VideoFrameIndex] leyendo los timestamps reales del track de vídeo con [MediaExtractor]
+ * y respaldo progresivo (URI directa y `MediaExtractorCompat` de Media3 para contenedores `.MOV` /
+ * proveedores externos con peculiaridades de OEM). Es una pasada de metadatos sin decode.
  */
 object VideoFrameIndexer {
+
+    private const val TAG = "VideoFrameIndexer"
+    private const val MAX_FALLBACK_COPY_BYTES = 512L * 1024L * 1024L
+    private const val COPY_BUFFER_BYTES = 64 * 1024
 
     fun indexFromUri(
         context: Context,
@@ -195,30 +260,70 @@ object VideoFrameIndexer {
     ): VideoFrameIndex {
         val captureRate = readCaptureRate(cancellationCheck) { it.setDataSource(context, uri) }
         cancellationCheck()
-        return context.contentResolver.openFileDescriptor(uri, "r").use { pfd ->
-            requireNotNull(pfd) { "No se pudo abrir el vídeo (URI inaccesible)." }
-            indexFromFd(pfd.fileDescriptor, captureRate, cancellationCheck)
-        }
+        return VideoIndexerFallback.run(
+            tiers = listOf(
+                "platform-fd" to {
+                    context.contentResolver.openFileDescriptor(uri, "r").use { pfd ->
+                        requireNotNull(pfd) { "No se pudo abrir el vídeo (URI inaccesible)." }
+                        indexWithPlatformFd(pfd.fileDescriptor, captureRate, cancellationCheck)
+                    }
+                },
+                "platform-uri" to {
+                    indexWithPlatformUri(context, uri, captureRate, cancellationCheck)
+                },
+                "media3-uri" to {
+                    indexWithMedia3Uri(context, uri, captureRate, cancellationCheck)
+                },
+                "media3-cache-copy" to {
+                    indexWithMedia3CacheCopy(context, uri, captureRate, cancellationCheck)
+                },
+            ),
+            cancellationCheck = cancellationCheck,
+            onTierFailure = { tier, error ->
+                Log.w(TAG, "Video indexing tier '$tier' failed for uri=$uri; trying fallback.", error)
+            },
+        )
     }
 
     fun indexFromPath(path: String, cancellationCheck: () -> Unit = {}): VideoFrameIndex {
         val captureRate = readCaptureRate(cancellationCheck) { it.setDataSource(path) }
-        val extractor = MediaExtractor()
-        try {
-            cancellationCheck()
-            extractor.setDataSource(path)
-            return build(extractor, captureRate, cancellationCheck)
-        } finally {
-            extractor.release()
-        }
+        cancellationCheck()
+        return VideoIndexerFallback.run(
+            tiers = listOf(
+                "platform-path" to {
+                    indexWithPlatformPath(path, captureRate, cancellationCheck)
+                },
+                "media3-path" to {
+                    indexWithMedia3Path(path, captureRate, cancellationCheck)
+                },
+            ),
+            cancellationCheck = cancellationCheck,
+            onTierFailure = { tier, error ->
+                Log.w(TAG, "Video indexing tier '$tier' failed for path=$path; trying fallback.", error)
+            },
+        )
     }
 
     fun indexFromFd(fd: FileDescriptor, cancellationCheck: () -> Unit = {}): VideoFrameIndex {
         val captureRate = readCaptureRate(cancellationCheck) { it.setDataSource(fd) }
-        return indexFromFd(fd, captureRate, cancellationCheck)
+        cancellationCheck()
+        return VideoIndexerFallback.run(
+            tiers = listOf(
+                "platform-fd" to {
+                    indexWithPlatformFd(fd, captureRate, cancellationCheck)
+                },
+                "media3-fd" to {
+                    indexWithMedia3Fd(fd, captureRate, cancellationCheck)
+                },
+            ),
+            cancellationCheck = cancellationCheck,
+            onTierFailure = { tier, error ->
+                Log.w(TAG, "Video indexing tier '$tier' failed for FileDescriptor; trying fallback.", error)
+            },
+        )
     }
 
-    private fun indexFromFd(
+    private fun indexWithPlatformFd(
         fd: FileDescriptor,
         captureRate: Double?,
         cancellationCheck: () -> Unit,
@@ -227,34 +332,184 @@ object VideoFrameIndexer {
         try {
             cancellationCheck()
             extractor.setDataSource(fd)
-            return build(extractor, captureRate, cancellationCheck)
+            return build(PlatformSampleSource(extractor), captureRate, cancellationCheck)
         } finally {
             extractor.release()
         }
     }
 
+    private fun indexWithPlatformUri(
+        context: Context,
+        uri: Uri,
+        captureRate: Double?,
+        cancellationCheck: () -> Unit,
+    ): VideoFrameIndex {
+        val extractor = MediaExtractor()
+        try {
+            cancellationCheck()
+            extractor.setDataSource(context, uri, null)
+            return build(PlatformSampleSource(extractor), captureRate, cancellationCheck)
+        } finally {
+            extractor.release()
+        }
+    }
+
+    private fun indexWithPlatformPath(
+        path: String,
+        captureRate: Double?,
+        cancellationCheck: () -> Unit,
+    ): VideoFrameIndex {
+        val extractor = MediaExtractor()
+        try {
+            cancellationCheck()
+            extractor.setDataSource(path)
+            return build(PlatformSampleSource(extractor), captureRate, cancellationCheck)
+        } finally {
+            extractor.release()
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun indexWithMedia3Uri(
+        context: Context,
+        uri: Uri,
+        captureRate: Double?,
+        cancellationCheck: () -> Unit,
+    ): VideoFrameIndex {
+        val extractor = MediaExtractorCompat(context)
+        try {
+            cancellationCheck()
+            extractor.setDataSource(uri, 0L)
+            return build(Media3SampleSource(extractor), captureRate, cancellationCheck)
+        } finally {
+            extractor.release()
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun indexWithMedia3CacheCopy(
+        context: Context,
+        uri: Uri,
+        captureRate: Double?,
+        cancellationCheck: () -> Unit,
+    ): VideoFrameIndex {
+        val tempFile = File.createTempFile("oj_idx_", ".tmp", context.cacheDir)
+        try {
+            val stream = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalArgumentException("No se pudo abrir el stream del vídeo (URI inaccesible).")
+            stream.use { input ->
+                tempFile.outputStream().use { output ->
+                    val buffer = ByteArray(COPY_BUFFER_BYTES)
+                    var copied = 0L
+                    while (true) {
+                        cancellationCheck()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        copied += read
+                        require(copied <= MAX_FALLBACK_COPY_BYTES) {
+                            "El vídeo supera el límite de tamaño para indexación temporal."
+                        }
+                        output.write(buffer, 0, read)
+                    }
+                }
+            }
+            cancellationCheck()
+            return indexWithMedia3Path(tempFile.absolutePath, captureRate, cancellationCheck)
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun indexWithMedia3Path(
+        path: String,
+        captureRate: Double?,
+        cancellationCheck: () -> Unit,
+    ): VideoFrameIndex {
+        val extractor = MediaExtractorCompat(
+            DefaultExtractorsFactory(),
+            FileDataSource.Factory(),
+        )
+        try {
+            cancellationCheck()
+            extractor.setDataSource(Uri.fromFile(File(path)), 0L)
+            return build(Media3SampleSource(extractor), captureRate, cancellationCheck)
+        } finally {
+            extractor.release()
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun indexWithMedia3Fd(
+        fd: FileDescriptor,
+        captureRate: Double?,
+        cancellationCheck: () -> Unit,
+    ): VideoFrameIndex = ParcelFileDescriptor.dup(fd).use { duped ->
+        val extractor = MediaExtractorCompat(
+            DefaultExtractorsFactory(),
+            FileDataSource.Factory(),
+        )
+        try {
+            cancellationCheck()
+            extractor.setDataSource(duped.fileDescriptor)
+            build(Media3SampleSource(extractor), captureRate, cancellationCheck)
+        } finally {
+            extractor.release()
+        }
+    }
+
+    private interface SampleSource {
+        val trackCount: Int
+        fun getTrackFormat(trackIndex: Int): MediaFormat
+        fun selectTrack(trackIndex: Int)
+        val sampleTrackIndex: Int
+        val sampleTime: Long
+        fun advance(): Boolean
+    }
+
+    private class PlatformSampleSource(private val extractor: MediaExtractor) : SampleSource {
+        override val trackCount: Int get() = extractor.trackCount
+        override fun getTrackFormat(trackIndex: Int): MediaFormat = extractor.getTrackFormat(trackIndex)
+        override fun selectTrack(trackIndex: Int) = extractor.selectTrack(trackIndex)
+        override val sampleTrackIndex: Int get() = extractor.sampleTrackIndex
+        override val sampleTime: Long get() = extractor.sampleTime
+        override fun advance(): Boolean = extractor.advance()
+    }
+
+    @OptIn(UnstableApi::class)
+    private class Media3SampleSource(private val extractor: MediaExtractorCompat) : SampleSource {
+        override val trackCount: Int get() = extractor.trackCount
+        override fun getTrackFormat(trackIndex: Int): MediaFormat = extractor.getTrackFormat(trackIndex)
+        override fun selectTrack(trackIndex: Int) = extractor.selectTrack(trackIndex)
+        override val sampleTrackIndex: Int get() = extractor.sampleTrackIndex
+        override val sampleTime: Long get() = extractor.sampleTime
+        override fun advance(): Boolean = extractor.advance()
+    }
+
     private fun build(
-        extractor: MediaExtractor,
+        extractor: SampleSource,
         captureRate: Double?,
         cancellationCheck: () -> Unit,
     ): VideoFrameIndex {
         require(extractor.trackCount in 1..VideoFrameSafety.MAX_TRACK_COUNT) {
             "El vídeo supera el límite de tracks procesables."
         }
-        var videoTrackIndex = -1
+        val trackMimes = ArrayList<String?>(extractor.trackCount)
         var hasAudio = false
         for (trackIndex in 0 until extractor.trackCount) {
             cancellationCheck()
-            val mime = extractor.getTrackFormat(trackIndex).getString(MediaFormat.KEY_MIME).orEmpty()
-            if (videoTrackIndex < 0 && mime.startsWith("video/")) videoTrackIndex = trackIndex
-            if (mime.startsWith("audio/")) hasAudio = true
+            val mime = extractor.getTrackFormat(trackIndex).getString(MediaFormat.KEY_MIME)
+            trackMimes += mime
+            if (mime != null && mime.startsWith("audio/")) hasAudio = true
         }
+        val videoTrackIndex = VideoIndexerFallback.selectPreferredVideoTrackIndex(trackMimes)
         require(videoTrackIndex >= 0) { "El archivo no contiene un track de vídeo." }
 
         val format = extractor.getTrackFormat(videoTrackIndex)
         val width = if (format.containsKey(MediaFormat.KEY_WIDTH)) format.getInteger(MediaFormat.KEY_WIDTH) else 0
         val height = if (format.containsKey(MediaFormat.KEY_HEIGHT)) format.getInteger(MediaFormat.KEY_HEIGHT) else 0
-        val rotation = if (format.containsKey(MediaFormat.KEY_ROTATION)) format.getInteger(MediaFormat.KEY_ROTATION) else 0
+        val rawRotation = if (format.containsKey(MediaFormat.KEY_ROTATION)) format.getInteger(MediaFormat.KEY_ROTATION) else 0
+        val rotation = VideoIndexerFallback.normalizeRotationDegrees(rawRotation)
         VideoFrameSafety.checkedArea(width, height)
         val mime = format.getString(MediaFormat.KEY_MIME)
         val colorStandard = format.intValueOrNull(MediaFormat.KEY_COLOR_STANDARD)
@@ -279,14 +534,29 @@ object VideoFrameIndexer {
 
         extractor.selectTrack(videoTrackIndex)
 
-        // MediaExtractor can expose decode order (for example with B-frames). Keep every
-        // presentation timestamp, sort into presentation order, and reject duplicates.
+        // MediaExtractor can expose decode order (for example with B-frames) and negative
+        // presentation timestamps for edit-list (`elst`) pre-roll frames before playback t=0
+        // (standard in iPhone 4K/HDR .MOV files). Skip pre-roll frames (`timestampUs < 0L`) so
+        // the index matches playable frames presented by ExoPlayer and hardware decoders, while
+        // sorting playable timestamps into presentation order and rejecting duplicates.
         val raw = BoundedTimestampCollector(VideoFrameSafety.MAX_FRAME_COUNT)
+        val decodeOrderTracker = DecodeOrderPtsTracker()
+        var scannedSamples = 0
         while (true) {
             cancellationCheck()
+            if (extractor.sampleTrackIndex < 0) break
             val timestampUs = extractor.sampleTime
-            if (timestampUs < 0L) break
-            raw.add(timestampUs)
+            if (timestampUs == -1L) break
+            scannedSamples++
+            require(scannedSamples <= VideoFrameSafety.MAX_FRAME_COUNT) {
+                VideoIndexerFallback.MAX_FRAMES_EXCEEDED_MESSAGE
+            }
+            if (timestampUs >= 0L) {
+                raw.add(timestampUs)
+                // Muestras en orden de decode: un B-frame aparece después de un PTS mayor.
+                // La mayor diferencia observada acota la ventana de reordenación real del clip.
+                decodeOrderTracker.accept(timestampUs)
+            }
             if (!extractor.advance()) break
         }
         cancellationCheck()
@@ -314,6 +584,7 @@ object VideoFrameIndexer {
             colorTransfer = colorTransfer,
             colorRange = colorRange,
             hasAudio = hasAudio,
+            maxBackwardPtsSpanUs = decodeOrderTracker.maxBackwardSpanUs,
         )
     }
 
@@ -342,4 +613,69 @@ object VideoFrameIndexer {
         } finally {
             release()
         }
+}
+
+/**
+ * Pure fallback coordinator for multi-tier video container indexing, isolated for JVM unit tests.
+ */
+internal object VideoIndexerFallback {
+    const val MAX_FRAMES_EXCEEDED_MESSAGE = "El vídeo supera el límite de frames procesables."
+
+    fun normalizeRotationDegrees(rawRotation: Int): Int = ((rawRotation % 360) + 360) % 360
+
+    /**
+     * Prefers a backward-compatible video track (e.g., HEVC base layer alongside Dolby Vision
+     * Profile 8.4 in iPhone HDR `.MOV` clips) so devices without a Dolby Vision decoder still use
+     * hardware HEVC decode. Falls back to Dolby Vision only if no other video track exists.
+     */
+    fun selectPreferredVideoTrackIndex(mimeTypes: List<String?>): Int {
+        var dolbyVisionFallback = -1
+        for ((index, rawMime) in mimeTypes.withIndex()) {
+            val mime = rawMime?.trim()?.lowercase(java.util.Locale.ROOT) ?: continue
+            if (!mime.startsWith("video/")) continue
+            if (mime == "video/dolby-vision") {
+                if (dolbyVisionFallback < 0) dolbyVisionFallback = index
+            } else {
+                return index
+            }
+        }
+        return dolbyVisionFallback
+    }
+
+    fun <T> run(
+        tiers: List<Pair<String, () -> T>>,
+        cancellationCheck: () -> Unit = {},
+        onTierFailure: (tierName: String, error: Exception) -> Unit = { _, _ -> },
+    ): T {
+        require(tiers.isNotEmpty()) { "At least one indexing tier is required." }
+        var primaryFailure: Exception? = null
+        for ((index, entry) in tiers.withIndex()) {
+            val (tierName, attempt) = entry
+            cancellationCheck()
+            try {
+                return attempt()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (isHardFrameLimitFailure(error)) {
+                    if (primaryFailure != null && primaryFailure !== error) {
+                        error.addSuppressed(primaryFailure)
+                    }
+                    throw error
+                }
+                if (primaryFailure == null) {
+                    primaryFailure = error
+                } else if (primaryFailure !== error) {
+                    primaryFailure.addSuppressed(error)
+                }
+                if (index < tiers.lastIndex) {
+                    onTierFailure(tierName, error)
+                }
+            }
+        }
+        throw checkNotNull(primaryFailure)
+    }
+
+    private fun isHardFrameLimitFailure(error: Exception): Boolean =
+        error is IllegalArgumentException && error.message == MAX_FRAMES_EXCEEDED_MESSAGE
 }

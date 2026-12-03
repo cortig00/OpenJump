@@ -20,6 +20,28 @@ object MediaCodecYPlaneExtractor {
         (((y - 16) * 255 + 109) / 219).coerceIn(0, 255).toByte()
     }
 
+    /** Android [android.graphics.ImageFormat.YCBCR_P010] constant (API 33+, value 54). */
+    internal const val IMAGE_FORMAT_YCBCR_P010 = 54
+
+    /**
+     * Returns the byte offset of the 8-bit MSB luma byte inside each [pixelStride]-byte sample.
+     *
+     * On 8-bit YUV420 planes (`pixelStride == 1`, or interleaved 8-bit buffers), luma lives at
+     * offset `0`. On 10-bit little-endian P010 planes (`ImageFormat.YCBCR_P010` or 10-bit HDR
+     * planes with `pixelStride == 2`), each 16-bit word stores the 10-bit sample in bits `[15:6]`,
+     * so byte `1` holds the 8 most-significant luma bits while byte `0` holds only the 2 LSB noise
+     * bits.
+     */
+    internal fun lumaSampleByteOffset(
+        imageFormat: Int,
+        pixelStride: Int,
+        isHdr10Bit: Boolean = false,
+    ): Int = if (pixelStride >= 2 && (imageFormat == IMAGE_FORMAT_YCBCR_P010 || (isHdr10Bit && pixelStride == 2))) {
+        1
+    } else {
+        0
+    }
+
     /**
      * Pure JVM-testable extraction from a byte array backing a luma (Y) plane.
      */
@@ -37,9 +59,11 @@ object MediaCodecYPlaneExtractor {
         targetWidth: Int? = null,
         targetHeight: Int? = null,
         expandLimitedRange: Boolean = false,
+        sampleByteOffset: Int = 0,
     ): GrayFrame {
         require(cropWidth > 0 && cropHeight > 0)
         require(rowStride > 0 && pixelStride > 0)
+        require(sampleByteOffset in 0 until pixelStride)
         require(maximumDimension >= 1)
         val rot = ((rotationDegrees % 360) + 360) % 360
         require(rot in setOf(0, 90, 180, 270))
@@ -62,7 +86,7 @@ object MediaCodecYPlaneExtractor {
             for (x in 0 until outW) {
                 val ox = sampleCoord(x, orientedW, outW)
                 val (sx, sy) = mapToEncoded(ox, oy, cropWidth, cropHeight, rot)
-                val idx = bufferOffset + (cropTop + sy) * rowStride + (cropLeft + sx) * pixelStride
+                val idx = bufferOffset + (cropTop + sy) * rowStride + (cropLeft + sx) * pixelStride + sampleByteOffset
                 val raw = yBytes[idx]
                 output[rowOut + x] = if (lut != null) lut[raw.toInt() and 0xFF] else raw
             }
@@ -88,9 +112,12 @@ object MediaCodecYPlaneExtractor {
         targetWidth: Int? = null,
         targetHeight: Int? = null,
         expandLimitedRange: Boolean = false,
+        mirrorHorizontal: Boolean = false,
+        sampleByteOffset: Int = 0,
     ): GrayFrame {
         require(cropWidth > 0 && cropHeight > 0)
         require(rowStride > 0 && pixelStride > 0)
+        require(sampleByteOffset in 0 until pixelStride)
         require(maximumDimension >= 1)
         val rot = ((rotationDegrees % 360) + 360) % 360
         require(rot in setOf(0, 90, 180, 270))
@@ -108,7 +135,7 @@ object MediaCodecYPlaneExtractor {
         val output = ByteArray(Math.multiplyExact(outW, outH))
         val lut = if (expandLimitedRange) LIMITED_RANGE_TO_FULL_LUT else null
 
-        val neededRowBytes = (cropWidth - 1) * pixelStride + 1
+        val neededRowBytes = (cropWidth - 1) * pixelStride + sampleByteOffset + 1
         val scratch = if (rowScratch != null && rowScratch.size >= neededRowBytes) {
             rowScratch
         } else {
@@ -124,7 +151,7 @@ object MediaCodecYPlaneExtractor {
                 dup.position(rowStart)
                 dup.get(scratch, 0, neededRowBytes)
                 val outRow = y * outW
-                if (rot == 0 && pixelStride == 1) {
+                if (rot == 0 && pixelStride == 1 && sampleByteOffset == 0 && !mirrorHorizontal) {
                     if (lut != null) {
                         for (x in 0 until outW) {
                             output[outRow + x] = lut[scratch[sampleCoord(x, orientedW, outW)].toInt() and 0xFF]
@@ -138,8 +165,9 @@ object MediaCodecYPlaneExtractor {
                     for (x in 0 until outW) {
                         val ox = sampleCoord(x, orientedW, outW)
                         val sx = if (rot == 180) cropWidth - 1 - ox else ox
-                        val raw = scratch[sx * pixelStride]
-                        output[outRow + x] = if (lut != null) lut[raw.toInt() and 0xFF] else raw
+                        val raw = scratch[sx * pixelStride + sampleByteOffset]
+                        val destX = if (mirrorHorizontal) outW - 1 - x else x
+                        output[outRow + destX] = if (lut != null) lut[raw.toInt() and 0xFF] else raw
                     }
                 }
             }
@@ -150,11 +178,12 @@ object MediaCodecYPlaneExtractor {
                 val rowStart = basePos + (cropTop + sy) * rowStride + cropLeft * pixelStride
                 dup.position(rowStart)
                 dup.get(scratch, 0, neededRowBytes)
+                val destX = if (mirrorHorizontal) outW - 1 - x else x
                 for (y in 0 until outH) {
                     val oy = sampleCoord(y, orientedH, outH)
                     val sx = if (rot == 90) oy else cropWidth - 1 - oy
-                    val raw = scratch[sx * pixelStride]
-                    output[y * outW + x] = if (lut != null) lut[raw.toInt() and 0xFF] else raw
+                    val raw = scratch[sx * pixelStride + sampleByteOffset]
+                    output[y * outW + destX] = if (lut != null) lut[raw.toInt() and 0xFF] else raw
                 }
             }
         }

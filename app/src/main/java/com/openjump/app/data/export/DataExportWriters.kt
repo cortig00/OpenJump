@@ -339,7 +339,10 @@ object CsvDataExportWriter {
         val text = when (value) {
             is Boolean -> if (value) "true" else "false"
             is Double -> requireFinite(value, "CSV value").toString()
-            is Float -> require(value.isFinite()) { "CSV value must be finite" }.toString()
+            is Float -> {
+                require(value.isFinite()) { "CSV value must be finite" }
+                value.toString()
+            }
             else -> value.toString()
         }
         val hardened = if (value is String && text.hasFormulaPrefix()) "'$text" else text

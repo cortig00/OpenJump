@@ -6,8 +6,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -20,9 +22,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -32,7 +35,6 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -66,7 +68,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -81,12 +83,15 @@ import com.openjump.app.settings.EncoderSettings
 import com.openjump.app.settings.JumpSettings
 import com.openjump.app.settings.ThemeMode
 import com.openjump.app.settings.UnitProfile
+import com.openjump.app.settings.WeightRulerStepOption
 import com.openjump.app.ui.LocalUnitSystem
 import com.openjump.app.ui.MeasurementFormatting
 import com.openjump.app.ui.MeasurementQuantity
-import com.openjump.app.ui.UnitAwareNumericInputState
 import com.openjump.app.ui.components.OpenJumpTopAppBar
+import com.openjump.app.ui.components.PlateDiameterRulerSheet
+import com.openjump.app.ui.components.WeightRulerMath
 import com.openjump.app.ui.currentAppLocale
+import com.openjump.app.ui.encoder.LiveEncoderConfigSheet
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
@@ -96,7 +101,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
-private enum class SettingsPicker { LANGUAGE, THEME, FPS_JUMPS, FPS_ENCODER }
+private enum class SettingsPicker { LANGUAGE, APPEARANCE, CAMERA_FPS, WEIGHT_STEP, LIVE_ENCODER, DATA_BACKUP }
 
 private val exportFileDateFormatter: DateTimeFormatter =
     DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC)
@@ -169,6 +174,8 @@ fun SettingsScreen(
     var plateDiameterCm by remember { mutableStateOf(encoderSettings.defaultPlateDiameterCm) }
     var editDefaultLoads by rememberSaveable { mutableStateOf(false) }
     var defaultLoadsKg by remember { mutableStateOf(EncoderExercise.entries.associateWith(encoderSettings::defaultLoadKg)) }
+    var weightStepOption by remember { mutableStateOf(encoderSettings.weightRulerStepOption) }
+    var liveEncoderConfig by remember { mutableStateOf(encoderSettings.liveAlertConfig) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val exportViewModel: DataExportViewModel = viewModel(factory = DataExportViewModel.Factory)
@@ -259,6 +266,38 @@ fun SettingsScreen(
         unitSystem,
         locale,
     )
+    val massUnitSymbol = MeasurementFormatting.unit(MeasurementQuantity.MASS_KG, unitSystem).symbol
+    val weightStepSummary = "${WeightRulerMath.formatCompactNumber(weightStepOption.stepFor(unitSystem.mass), locale)} $massUnitSymbol"
+    val themeTitle = stringResource(displayPreferences.themeMode.titleResource())
+    val appearanceSummary = buildList {
+        add(themeTitle)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && displayPreferences.dynamicColor) {
+            add(stringResource(R.string.settings_dynamic_color_title))
+        }
+        if (displayPreferences.colorblindMode) {
+            add(stringResource(R.string.settings_colorblind_mode_title))
+        }
+    }.joinToString(" · ")
+    val cameraFpsSummary = stringResource(R.string.settings_camera_fps_summary, jumpSummary, encoderSummary)
+    val liveEncoderSummary = buildList {
+        if (liveEncoderConfig.voiceEnabled) add(stringResource(R.string.encoder_live_voice_label))
+        liveEncoderConfig.minVelocityMps?.let { minV ->
+            val minFmt = MeasurementFormatting.format(minV, MeasurementQuantity.SPEED_MPS, unitSystem, locale)
+            val maxV = liveEncoderConfig.targetMaxVelocityMps
+            if (maxV != null) {
+                val maxFmt = MeasurementFormatting.formatValue(maxV, MeasurementQuantity.SPEED_MPS, unitSystem, locale)
+                add("$minFmt–$maxFmt")
+            } else {
+                add(stringResource(R.string.encoder_live_alert_below_min, minFmt))
+            }
+        }
+        liveEncoderConfig.maxVelocityLossPercent?.let { loss ->
+            add(stringResource(R.string.encoder_live_alert_loss_reached, kotlin.math.round(loss).toInt()))
+        }
+        liveEncoderConfig.autoStopIdleSeconds?.let { sec ->
+            add("Auto ${stringResource(R.string.encoder_live_auto_stop_seconds, sec)}")
+        }
+    }.joinToString(" · ").ifEmpty { stringResource(R.string.settings_live_encoder_summary) }
 
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
 
@@ -279,7 +318,7 @@ fun SettingsScreen(
                 horizontal = Spacing.screenHorizontal,
                 vertical = Spacing.md,
             ),
-            verticalArrangement = Arrangement.spacedBy(Spacing.xl),
+            verticalArrangement = Arrangement.spacedBy(Spacing.lg),
         ) {
             item {
                 SettingsGroup(stringResource(R.string.settings_general_section)) {
@@ -291,6 +330,14 @@ fun SettingsScreen(
                     )
                     SettingsDivider()
                     SettingsRow(
+                        icon = R.drawable.ic_palette,
+                        title = stringResource(R.string.settings_appearance_title),
+                        summary = appearanceSummary,
+                        onClick = { picker = SettingsPicker.APPEARANCE },
+                        modifier = Modifier.testTag("settings-appearance"),
+                    )
+                    SettingsDivider()
+                    SettingsRow(
                         icon = R.drawable.ic_units,
                         title = stringResource(R.string.settings_units_title),
                         summary = stringResource(displayPreferences.unitProfile.preset().titleResource()),
@@ -298,66 +345,24 @@ fun SettingsScreen(
                     )
                     SettingsDivider()
                     SettingsRow(
-                        icon = R.drawable.ic_palette,
-                        title = stringResource(R.string.settings_theme_title),
-                        summary = stringResource(displayPreferences.themeMode.titleResource()),
-                        onClick = { picker = SettingsPicker.THEME },
-                    )
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        SettingsDivider()
-                        SettingsSwitchRow(
-                            icon = R.drawable.ic_palette,
-                            title = stringResource(R.string.settings_dynamic_color_title),
-                            description = stringResource(R.string.settings_dynamic_color_description),
-                            checked = displayPreferences.dynamicColor,
-                            onCheckedChange = app.displayPreferencesStore::setDynamicColor,
-                            modifier = Modifier.testTag("settings-dynamic-color"),
-                        )
-                    }
-                    SettingsDivider()
-                    SettingsRow(
                         icon = R.drawable.ic_people,
                         title = stringResource(R.string.onboarding_settings_title),
                         summary = stringResource(R.string.onboarding_settings_summary),
                         onClick = onOnboardingSelected,
                     )
-                    if (onTryDemoJump != null || onTryDemoEncoder != null) {
-                        SettingsDivider()
-                        SettingsRow(
-                            icon = R.drawable.ic_videocam,
-                            title = stringResource(R.string.settings_sample_videos_title),
-                            summary = stringResource(R.string.settings_sample_videos_summary),
-                            onClick = { showSampleVideos = true },
-                            modifier = Modifier.testTag("settings-sample-videos"),
-                        )
-                    }
                 }
             }
 
             item {
-                SettingsGroup(stringResource(R.string.settings_camera_section)) {
+                SettingsGroup(stringResource(R.string.settings_measurement_section)) {
                     SettingsRow(
                         icon = R.drawable.ic_videocam,
-                        title = stringResource(R.string.settings_fps_title_jumps),
-                        summary = jumpSummary,
-                        supporting = stringResource(R.string.settings_fps_row_description),
-                        onClick = { picker = SettingsPicker.FPS_JUMPS },
-                        modifier = Modifier.testTag("settings-fps-jumps"),
+                        title = stringResource(R.string.settings_camera_fps_title),
+                        summary = cameraFpsSummary,
+                        onClick = { picker = SettingsPicker.CAMERA_FPS },
+                        modifier = Modifier.testTag("settings-camera-fps"),
                     )
                     SettingsDivider()
-                    SettingsRow(
-                        icon = R.drawable.ic_videocam,
-                        title = stringResource(R.string.settings_fps_title_encoder),
-                        summary = encoderSummary,
-                        supporting = stringResource(R.string.settings_fps_row_description),
-                        onClick = { picker = SettingsPicker.FPS_ENCODER },
-                        modifier = Modifier.testTag("settings-fps-encoder"),
-                    )
-                }
-            }
-
-            item {
-                SettingsGroup(stringResource(R.string.settings_jump_section)) {
                     SettingsSwitchRow(
                         icon = R.drawable.ic_jumps,
                         title = stringResource(R.string.settings_jump_mark_start_title),
@@ -369,17 +374,13 @@ fun SettingsScreen(
                         },
                         modifier = Modifier.testTag("settings-jump-mark-start"),
                     )
-                }
-            }
-
-            item {
-                SettingsGroup(stringResource(R.string.settings_defaults_section)) {
+                    SettingsDivider()
                     SettingsRow(
                         icon = R.drawable.ic_encoder,
                         title = stringResource(R.string.settings_plate_short_title),
                         summary = plateSummary,
-                        supporting = stringResource(R.string.settings_plate_row_description),
                         onClick = { editPlateDiameter = true },
+                        modifier = Modifier.testTag("settings-plate-diameter"),
                     )
                     SettingsDivider()
                     SettingsRow(
@@ -392,55 +393,37 @@ fun SettingsScreen(
                         },
                         modifier = Modifier.testTag("settings-default-loads"),
                     )
+                    SettingsDivider()
+                    SettingsRow(
+                        icon = R.drawable.ic_ruler,
+                        title = stringResource(R.string.settings_weight_step_title),
+                        summary = weightStepSummary,
+                        onClick = { picker = SettingsPicker.WEIGHT_STEP },
+                        modifier = Modifier.testTag("settings-weight-step"),
+                    )
+                    SettingsDivider()
+                    SettingsRow(
+                        icon = R.drawable.ic_live_sensors,
+                        title = stringResource(R.string.settings_live_encoder_title),
+                        summary = liveEncoderSummary,
+                        onClick = {
+                            liveEncoderConfig = encoderSettings.liveAlertConfig
+                            picker = SettingsPicker.LIVE_ENCODER
+                        },
+                        modifier = Modifier.testTag("settings-live-encoder"),
+                    )
                 }
             }
 
             item {
                 SettingsGroup(stringResource(R.string.settings_data_section)) {
-                    Text(
-                        stringResource(R.string.settings_data_description),
-                        modifier = Modifier.padding(horizontal = Spacing.lg, vertical = Spacing.sm),
-                        style = OpenJumpTypes.Secondary,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    SettingsDivider()
                     SettingsRow(
                         icon = R.drawable.ic_export,
-                        title = stringResource(R.string.settings_export_json),
-                        summary = stringResource(R.string.settings_export_json_description),
+                        title = stringResource(R.string.settings_data_backup_title),
+                        summary = stringResource(R.string.settings_data_backup_summary),
                         enabled = exportFormat == null && !backupBusy,
-                        onClick = { privacyFormat = DataExportFormat.JSON },
-                    )
-                    SettingsDivider()
-                    SettingsRow(
-                        icon = R.drawable.ic_export,
-                        title = stringResource(R.string.settings_export_csv),
-                        summary = stringResource(R.string.settings_export_csv_description),
-                        enabled = exportFormat == null && !backupBusy,
-                        onClick = { privacyFormat = DataExportFormat.CSV },
-                    )
-                    SettingsDivider()
-                    SettingsRow(
-                        icon = R.drawable.ic_export,
-                        title = stringResource(R.string.settings_backup_create),
-                        summary = stringResource(R.string.settings_backup_create_description),
-                        enabled = exportFormat == null && !backupBusy,
-                        onClick = { backupPrivacy = true },
-                    )
-                    SettingsDivider()
-                    SettingsRow(
-                        icon = R.drawable.ic_export,
-                        title = stringResource(R.string.settings_backup_restore),
-                        summary = stringResource(R.string.settings_backup_restore_description),
-                        enabled = exportFormat == null && !backupBusy,
-                        onClick = { backupOpenLauncher.launch(BACKUP_IMPORT_MIME_TYPES) },
-                    )
-                    SettingsDivider()
-                    SettingsRow(
-                        icon = R.drawable.ic_privacy,
-                        title = stringResource(R.string.settings_privacy_title),
-                        summary = stringResource(R.string.settings_privacy_summary),
-                        onClick = onPrivacySelected,
+                        onClick = { picker = SettingsPicker.DATA_BACKUP },
+                        modifier = Modifier.testTag("settings-data-backup"),
                     )
                     exportFormat?.let { format ->
                         val formatTitle = when (format) {
@@ -469,6 +452,13 @@ fun SettingsScreen(
                         )
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.lg, vertical = Spacing.sm))
                     }
+                    SettingsDivider()
+                    SettingsRow(
+                        icon = R.drawable.ic_privacy,
+                        title = stringResource(R.string.settings_privacy_title),
+                        summary = stringResource(R.string.settings_privacy_summary),
+                        onClick = onPrivacySelected,
+                    )
                 }
             }
 
@@ -479,13 +469,22 @@ fun SettingsScreen(
                     }.getOrDefault("")
                 }
                 SettingsGroup(stringResource(R.string.settings_about_section)) {
+                    if (onTryDemoJump != null || onTryDemoEncoder != null) {
+                        SettingsRow(
+                            icon = R.drawable.ic_videocam,
+                            title = stringResource(R.string.settings_sample_videos_title),
+                            summary = stringResource(R.string.settings_sample_videos_summary),
+                            onClick = { showSampleVideos = true },
+                            modifier = Modifier.testTag("settings-sample-videos"),
+                        )
+                        SettingsDivider()
+                    }
                     SettingsRow(
                         icon = R.drawable.ic_info,
                         title = stringResource(R.string.settings_about_title),
-                        summary = stringResource(R.string.settings_about_summary),
-                        supporting = installedVersion.takeIf { it.isNotBlank() }?.let {
+                        summary = installedVersion.takeIf { it.isNotBlank() }?.let {
                             stringResource(R.string.about_version, it)
-                        },
+                        } ?: stringResource(R.string.settings_about_summary),
                         onClick = onAboutSelected,
                     )
                 }
@@ -508,51 +507,63 @@ fun SettingsScreen(
                 AppLanguageManager.apply(selected)
             },
         )
-        SettingsPicker.THEME -> SettingsSelectionSheet(
-            title = stringResource(R.string.settings_theme_title),
-            description = stringResource(R.string.settings_theme_description),
-            options = ThemeMode.entries.map { option ->
-                SettingsOption(option, stringResource(option.titleResource()))
+        SettingsPicker.APPEARANCE -> AppearanceSheet(
+            selectedTheme = displayPreferences.themeMode,
+            dynamicColor = displayPreferences.dynamicColor,
+            colorblindMode = displayPreferences.colorblindMode,
+            onSelectTheme = app.displayPreferencesStore::setThemeMode,
+            onDynamicColorChange = app.displayPreferencesStore::setDynamicColor,
+            onColorblindModeChange = app.displayPreferencesStore::setColorblindMode,
+            onDismiss = { picker = null },
+        )
+        SettingsPicker.CAMERA_FPS -> CameraFpsSheet(
+            availableFps = availableFps,
+            jumpFps = jumpFps,
+            encoderFps = encoderFps,
+            onJumpFpsSelected = { selected ->
+                jumpFps = selected
+                cameraSettings.setPreferredFps(RecordingUse.JUMPS, selected)
             },
-            selected = displayPreferences.themeMode,
+            onEncoderFpsSelected = { selected ->
+                encoderFps = selected
+                cameraSettings.setPreferredFps(RecordingUse.ENCODER, selected)
+            },
+            onDismiss = { picker = null },
+        )
+        SettingsPicker.WEIGHT_STEP -> SettingsSelectionSheet(
+            title = stringResource(R.string.settings_weight_step_title),
+            description = stringResource(R.string.settings_weight_step_summary),
+            options = WeightRulerStepOption.entries.map { option ->
+                val formatted = "${WeightRulerMath.formatCompactNumber(option.stepFor(unitSystem.mass), locale)} $massUnitSymbol"
+                SettingsOption(option, formatted)
+            },
+            selected = weightStepOption,
             onDismiss = { picker = null },
             onSelected = { selected ->
-                app.displayPreferencesStore.setThemeMode(selected)
+                weightStepOption = selected
+                encoderSettings.weightRulerStepOption = selected
                 picker = null
             },
         )
-        SettingsPicker.FPS_JUMPS, SettingsPicker.FPS_ENCODER -> {
-            val use = if (picker == SettingsPicker.FPS_JUMPS) RecordingUse.JUMPS else RecordingUse.ENCODER
-            val options = buildList {
-                add(SettingsOption(CameraSettings.AUTO, stringResource(R.string.settings_fps_auto)))
-                availableFps.forEach { fps ->
-                    add(SettingsOption(fps, stringResource(R.string.settings_fps_value, fps)))
-                }
-            }
-            val sheetTitle = if (use == RecordingUse.JUMPS) {
-                stringResource(R.string.settings_fps_title_jumps)
-            } else {
-                stringResource(R.string.settings_fps_title_encoder)
-            }
-            val selectedFps = if (use == RecordingUse.JUMPS) jumpFps else encoderFps
-            SettingsSelectionSheet(
-                title = sheetTitle,
-                titleTestTag = "settings-fps-picker-title",
-                description = stringResource(R.string.settings_fps_description),
-                options = options,
-                selected = selectedFps,
-                onDismiss = { picker = null },
-                onSelected = { selected ->
-                    if (use == RecordingUse.JUMPS) {
-                        jumpFps = selected
-                    } else {
-                        encoderFps = selected
-                    }
-                    cameraSettings.setPreferredFps(use, selected)
-                    picker = null
-                },
-            )
-        }
+        SettingsPicker.LIVE_ENCODER -> LiveEncoderConfigSheet(
+            initial = liveEncoderConfig,
+            onTestAudio = null,
+            onDismiss = { picker = null },
+            onApply = { updated ->
+                liveEncoderConfig = updated
+                encoderSettings.liveAlertConfig = updated
+            },
+        )
+        SettingsPicker.DATA_BACKUP -> DataBackupSheet(
+            onExportJson = { picker = null; privacyFormat = DataExportFormat.JSON },
+            onExportCsv = { picker = null; privacyFormat = DataExportFormat.CSV },
+            onCreateBackup = { picker = null; backupPrivacy = true },
+            onRestoreBackup = {
+                picker = null
+                backupOpenLauncher.launch(BACKUP_IMPORT_MIME_TYPES)
+            },
+            onDismiss = { picker = null },
+        )
         null -> Unit
     }
 
@@ -683,11 +694,14 @@ fun SettingsScreen(
     }
 
     if (editPlateDiameter) {
-        PlateDiameterEditor(
+        PlateDiameterRulerSheet(
+            title = stringResource(R.string.settings_plate_label),
             initialCanonicalCm = plateDiameterCm,
-            unitSystem = unitSystem,
+            unitProfile = unitSystem,
+            confirmLabel = stringResource(R.string.common_save),
+            dismissLabel = stringResource(R.string.common_cancel),
             onDismiss = { editPlateDiameter = false },
-            onSave = { canonicalCm ->
+            onConfirmCanonicalCm = { canonicalCm ->
                 encoderSettings.defaultPlateDiameterCm = canonicalCm
                 plateDiameterCm = canonicalCm
                 editPlateDiameter = false
@@ -732,19 +746,19 @@ private fun SettingsRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 72.dp)
+            .heightIn(min = 64.dp)
             .clip(MaterialTheme.shapes.medium)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics {
                 contentDescription = semanticsLabel
                 stateDescription = summary
             }
-            .padding(horizontal = Spacing.lg, vertical = Spacing.md),
+            .padding(horizontal = Spacing.md, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Spacing.md),
     ) {
         Surface(
-            modifier = Modifier.size(40.dp),
+            modifier = Modifier.size(36.dp),
             shape = ShapeTokens.small,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
@@ -862,19 +876,19 @@ private fun SettingsSwitchRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 72.dp)
+            .heightIn(min = 64.dp)
             .clip(MaterialTheme.shapes.medium)
             .toggleable(
                 value = checked,
                 role = Role.Switch,
                 onValueChange = onCheckedChange,
             )
-            .padding(horizontal = Spacing.lg, vertical = Spacing.md),
+            .padding(horizontal = Spacing.md, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Spacing.md),
     ) {
         Surface(
-            modifier = Modifier.size(40.dp),
+            modifier = Modifier.size(36.dp),
             shape = ShapeTokens.small,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
@@ -903,9 +917,367 @@ private fun SettingsSwitchRow(
 @Composable
 private fun SettingsDivider() {
     HorizontalDivider(
-        modifier = Modifier.padding(start = 68.dp),
+        modifier = Modifier.padding(start = 64.dp),
         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AppearanceSheet(
+    selectedTheme: ThemeMode,
+    dynamicColor: Boolean,
+    colorblindMode: Boolean,
+    onSelectTheme: (ThemeMode) -> Unit,
+    onDynamicColorChange: (Boolean) -> Unit,
+    onColorblindModeChange: (Boolean) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = Spacing.screenHorizontal)
+                .padding(bottom = Spacing.lg)
+                .testTag("settings-appearance-sheet"),
+            verticalArrangement = Arrangement.spacedBy(Spacing.md),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                Text(
+                    stringResource(R.string.settings_appearance_title),
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                Text(
+                    stringResource(R.string.settings_theme_description),
+                    style = OpenJumpTypes.Secondary,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Surface(
+                shape = ShapeTokens.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+            ) {
+                Column {
+                    ThemeMode.entries.forEachIndexed { index, mode ->
+                        if (index > 0) SettingsDivider()
+                        ListItem(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 56.dp)
+                                .selectable(
+                                    selected = mode == selectedTheme,
+                                    role = Role.RadioButton,
+                                    onClick = { onSelectTheme(mode) },
+                                ),
+                            colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                            leadingContent = { RadioButton(selected = mode == selectedTheme, onClick = null) },
+                            headlineContent = { Text(stringResource(mode.titleResource())) },
+                        )
+                    }
+                }
+            }
+            Surface(
+                shape = ShapeTokens.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+            ) {
+                Column {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        SettingsSwitchRow(
+                            icon = R.drawable.ic_palette,
+                            title = stringResource(R.string.settings_dynamic_color_title),
+                            description = stringResource(R.string.settings_dynamic_color_description),
+                            checked = dynamicColor,
+                            onCheckedChange = onDynamicColorChange,
+                            modifier = Modifier.testTag("settings-dynamic-color"),
+                        )
+                        SettingsDivider()
+                    }
+                    SettingsSwitchRow(
+                        icon = R.drawable.ic_palette,
+                        title = stringResource(R.string.settings_colorblind_mode_title),
+                        description = stringResource(R.string.settings_colorblind_mode_description),
+                        checked = colorblindMode,
+                        onCheckedChange = onColorblindModeChange,
+                        modifier = Modifier.testTag("settings-colorblind-mode"),
+                    )
+                }
+            }
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            ) { Text(stringResource(R.string.common_back)) }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CameraFpsSheet(
+    availableFps: List<Int>,
+    jumpFps: Int,
+    encoderFps: Int,
+    onJumpFpsSelected: (Int) -> Unit,
+    onEncoderFpsSelected: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val fpsOptions = remember(availableFps) { listOf(CameraSettings.AUTO) + availableFps }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = Spacing.screenHorizontal)
+                .padding(bottom = Spacing.lg)
+                .testTag("settings-camera-fps-sheet"),
+            verticalArrangement = Arrangement.spacedBy(Spacing.md),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                Text(
+                    stringResource(R.string.settings_camera_fps_title),
+                    style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier.testTag("settings-fps-picker-title"),
+                )
+                Text(
+                    stringResource(R.string.settings_fps_description),
+                    style = OpenJumpTypes.Secondary,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Surface(
+                shape = ShapeTokens.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+            ) {
+                Column {
+                    CameraFpsSegmentedRow(
+                        icon = R.drawable.ic_jumps,
+                        title = stringResource(R.string.settings_fps_title_jumps),
+                        options = fpsOptions,
+                        selectedFps = jumpFps,
+                        tagPrefix = "settings-fps-jumps",
+                        onSelected = onJumpFpsSelected,
+                    )
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                    )
+                    CameraFpsSegmentedRow(
+                        icon = R.drawable.ic_encoder,
+                        title = stringResource(R.string.settings_fps_title_encoder),
+                        options = fpsOptions,
+                        selectedFps = encoderFps,
+                        tagPrefix = "settings-fps-encoder",
+                        onSelected = onEncoderFpsSelected,
+                    )
+                }
+            }
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            ) { Text(stringResource(R.string.common_back)) }
+        }
+    }
+}
+
+@Composable
+private fun CameraFpsSegmentedRow(
+    @DrawableRes icon: Int,
+    title: String,
+    options: List<Int>,
+    selectedFps: Int,
+    tagPrefix: String,
+    onSelected: (Int) -> Unit,
+) {
+    val selectedSummary = if (selectedFps == CameraSettings.AUTO) {
+        stringResource(R.string.settings_fps_auto)
+    } else {
+        stringResource(R.string.settings_fps_value, selectedFps)
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(Spacing.md),
+        verticalArrangement = Arrangement.spacedBy(Spacing.md),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+        ) {
+            Surface(
+                modifier = Modifier.size(36.dp),
+                shape = ShapeTokens.small,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            ) {
+                Icon(
+                    painter = painterResource(icon),
+                    contentDescription = null,
+                    modifier = Modifier.padding(Spacing.sm),
+                    tint = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag(tagPrefix),
+            )
+            Text(
+                text = selectedSummary,
+                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        Surface(
+            shape = ShapeTokens.small,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                options.forEach { fps ->
+                    val accessibleLabel = if (fps == CameraSettings.AUTO) {
+                        stringResource(R.string.settings_fps_auto)
+                    } else {
+                        stringResource(R.string.settings_fps_value, fps)
+                    }
+                    val compactLabel = if (fps == CameraSettings.AUTO) {
+                        stringResource(R.string.settings_fps_auto)
+                    } else {
+                        fps.toString()
+                    }
+                    val isSelected = fps == selectedFps
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .clip(ShapeTokens.small)
+                            .background(
+                                if (isSelected) MaterialTheme.colorScheme.primary
+                                else androidx.compose.ui.graphics.Color.Transparent,
+                            )
+                            .selectable(
+                                selected = isSelected,
+                                role = Role.RadioButton,
+                                onClick = { onSelected(fps) },
+                            )
+                            .semantics { contentDescription = accessibleLabel }
+                            .testTag("$tagPrefix-$fps")
+                            .padding(horizontal = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = compactLabel,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DataBackupSheet(
+    onExportJson: () -> Unit,
+    onExportCsv: () -> Unit,
+    onCreateBackup: () -> Unit,
+    onRestoreBackup: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = Spacing.screenHorizontal)
+                .padding(bottom = Spacing.lg)
+                .testTag("settings-data-backup-sheet"),
+            verticalArrangement = Arrangement.spacedBy(Spacing.md),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                Text(
+                    stringResource(R.string.settings_data_backup_title),
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                Text(
+                    stringResource(R.string.settings_data_description),
+                    style = OpenJumpTypes.Secondary,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Surface(
+                shape = ShapeTokens.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+            ) {
+                Column {
+                    SettingsRow(
+                        icon = R.drawable.ic_export,
+                        title = stringResource(R.string.settings_export_json),
+                        summary = stringResource(R.string.settings_export_json_description),
+                        onClick = onExportJson,
+                    )
+                    SettingsDivider()
+                    SettingsRow(
+                        icon = R.drawable.ic_export,
+                        title = stringResource(R.string.settings_export_csv),
+                        summary = stringResource(R.string.settings_export_csv_description),
+                        onClick = onExportCsv,
+                    )
+                    SettingsDivider()
+                    SettingsRow(
+                        icon = R.drawable.ic_export,
+                        title = stringResource(R.string.settings_backup_create),
+                        summary = stringResource(R.string.settings_backup_create_description),
+                        onClick = onCreateBackup,
+                    )
+                    SettingsDivider()
+                    SettingsRow(
+                        icon = R.drawable.ic_export,
+                        title = stringResource(R.string.settings_backup_restore),
+                        summary = stringResource(R.string.settings_backup_restore_description),
+                        onClick = onRestoreBackup,
+                    )
+                }
+            }
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            ) { Text(stringResource(R.string.common_cancel)) }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -980,83 +1352,4 @@ private fun <T> SettingsSelectionSheet(
             ) { Text(stringResource(R.string.common_cancel)) }
         }
     }
-}
-
-@Composable
-private fun PlateDiameterEditor(
-    initialCanonicalCm: Double,
-    unitSystem: UnitProfile,
-    onDismiss: () -> Unit,
-    onSave: (Double) -> Unit,
-) {
-    val locale = currentAppLocale()
-    val quantity = MeasurementQuantity.SHORT_LENGTH_CM
-    val displayUnit = MeasurementFormatting.unit(quantity, unitSystem)
-    val initialDisplayText = MeasurementFormatting.formatInputValue(initialCanonicalCm, quantity, unitSystem, locale)
-    var input by rememberSaveable(initialCanonicalCm, stateSaver = UnitAwareNumericInputState.Saver) {
-        mutableStateOf(UnitAwareNumericInputState.initial(initialDisplayText, unitSystem, initialCanonicalCm))
-    }
-    LaunchedEffect(unitSystem) {
-        input = UnitAwareNumericInputState.rebase(input, unitSystem, quantity, locale)
-    }
-    val text = input.text
-    val canonicalCm = UnitAwareNumericInputState.canonical(input, quantity, locale, unitSystem)
-    val inputInvalid = UnitAwareNumericInputState.hasInvalidCurrentValue(input, quantity, locale)
-    val valid = !input.requiresReview && !inputInvalid && canonicalCm?.let(EncoderSettings::isValidPlateDiameterCm) == true
-    val rangeDecimals = MeasurementFormatting.unit(quantity, unitSystem).decimals
-    val minimum = MeasurementFormatting.format(
-        EncoderSettings.MINIMUM_PLATE_DIAMETER_CM,
-        quantity,
-        unitSystem,
-        locale,
-        decimals = rangeDecimals,
-    )
-    val maximum = MeasurementFormatting.format(
-        EncoderSettings.MAXIMUM_PLATE_DIAMETER_CM,
-        quantity,
-        unitSystem,
-        locale,
-        decimals = rangeDecimals,
-    )
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.settings_plate_label)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                Text(
-                    stringResource(R.string.settings_plate_description),
-                    style = OpenJumpTypes.Secondary,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { input = UnitAwareNumericInputState.edited(it, unitSystem, quantity, locale) },
-                    label = { Text(stringResource(R.string.settings_plate_short_title)) },
-                    suffix = { Text(displayUnit.symbol) },
-                    singleLine = true,
-                    isError = input.requiresReview || text.isNotBlank() && !valid,
-                    supportingText = when {
-                        input.requiresReview -> { { Text(stringResource(R.string.unit_input_review_required)) } }
-                        inputInvalid -> { { Text(stringResource(R.string.unit_input_invalid)) } }
-                        text.isNotBlank() && !valid -> { { Text(stringResource(R.string.settings_plate_range_error_values, minimum, maximum)) } }
-                        else -> null
-                    },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = { onSave(requireNotNull(canonicalCm)) },
-                enabled = valid && canonicalCm != initialCanonicalCm,
-            ) {
-                Text(stringResource(R.string.common_save))
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
-        },
-    )
 }

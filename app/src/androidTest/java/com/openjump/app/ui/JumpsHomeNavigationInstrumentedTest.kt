@@ -233,19 +233,19 @@ class JumpsHomeNavigationInstrumentedTest {
         waitForText(target.getString(R.string.home_question))
     }
 
-    /** Saltos REAL en pantalla: su subtítulo no existe en Home ni en la barra inferior. */
+    /** Saltos REAL en pantalla: el CTA principal de grabación no existe en Home ni en la barra inferior. */
     private fun assertJumpsVisible() {
-        waitForText(target.getString(R.string.jumps_subtitle))
+        waitForText(target.getString(R.string.common_record_camera))
     }
 
     /** Saltos REAL ya no está en pantalla cuando Home vuelve a estar delante. */
     private fun assertJumpsGoneFromScreen() {
         rule.waitUntil(TIMEOUT_MILLIS) {
-            !hasNodeWithText(target.getString(R.string.jumps_subtitle))
+            !hasNodeWithText(target.getString(R.string.common_record_camera))
         }
         assertFalse(
             "Saltos no puede seguir en pantalla con Home delante",
-            hasNodeWithText(target.getString(R.string.jumps_subtitle)),
+            hasNodeWithText(target.getString(R.string.common_record_camera)),
         )
     }
 

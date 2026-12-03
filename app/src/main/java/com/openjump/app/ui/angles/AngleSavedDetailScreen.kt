@@ -1,19 +1,26 @@
 package com.openjump.app.ui.angles
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -28,7 +35,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -91,6 +101,8 @@ fun AngleSavedDetailScreen(
     // no reabre vídeo ni pierde el contenido si la relectura falla.
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.refresh() }
 
+    var showOverflowMenu by remember { mutableStateOf(false) }
+
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -98,6 +110,47 @@ fun AngleSavedDetailScreen(
                 title = stringResource(R.string.angle_saved_title),
                 onNavigationClick = onBack,
                 navigationContentDescription = stringResource(R.string.common_back),
+                actions = {
+                    if (state is AngleSavedDetailState.Loaded) {
+                        Box {
+                            val moreDescription = stringResource(R.string.encoder_reference_more_options)
+                            IconButton(
+                                onClick = { showOverflowMenu = true },
+                                enabled = !deleting,
+                                modifier = Modifier.semantics { contentDescription = moreDescription },
+                            ) {
+                                val color = LocalContentColor.current
+                                Canvas(modifier = Modifier.size(20.dp)) {
+                                    val radius = 2.dp.toPx()
+                                    val cx = size.width / 2f
+                                    val cy = size.height / 2f
+                                    val step = 6.dp.toPx()
+                                    drawCircle(color = color, radius = radius, center = Offset(cx, cy - step))
+                                    drawCircle(color = color, radius = radius, center = Offset(cx, cy))
+                                    drawCircle(color = color, radius = radius, center = Offset(cx, cy + step))
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            stringResource(R.string.result_delete_action),
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
+                                    enabled = !deleting,
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        pendingDelete = true
+                                    },
+                                )
+                            }
+                        }
+                    }
+                },
             )
         },
     ) { padding ->
@@ -110,10 +163,16 @@ fun AngleSavedDetailScreen(
             verticalArrangement = Arrangement.spacedBy(Spacing.sm),
         ) {
             when (val current = state) {
-                AngleSavedDetailState.Loading -> Text(
-                    stringResource(R.string.angle_saved_loading),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                AngleSavedDetailState.Loading -> Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Text(
+                        stringResource(R.string.angle_saved_loading),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
 
                 AngleSavedDetailState.Missing -> {
                     EmptyState(
@@ -184,16 +243,6 @@ fun AngleSavedDetailScreen(
                         style = OpenJumpTypes.Secondary,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    OutlinedButton(
-                        onClick = { pendingDelete = true },
-                        enabled = !deleting,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    ) {
-                        Text(
-                            stringResource(R.string.result_delete_action),
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
                 }
             }
         }

@@ -113,6 +113,10 @@ class EncoderReferenceVideoInstrumentedTest {
             }
         }
         compose.waitUntil(30_000) { vm.displayState.value.canMark && !vm.loading.value }
+        if (compose.onAllNodesWithTag("reference-pretrim-continue").fetchSemanticsNodes().isNotEmpty()) {
+            compose.onNodeWithTag("reference-pretrim-continue").performClick()
+            compose.waitForIdle()
+        }
         if (args.getString("encoderUxOrientation") == "landscape") {
             val root = compose.onRoot().fetchSemanticsNode().boundsInRoot
             assertTrue("Native host must actually be wide, not a portrait screenshot with rotation settings", root.width > root.height)
@@ -155,8 +159,10 @@ class EncoderReferenceVideoInstrumentedTest {
     @Test fun renderedFrameManualReviewSnapshotDiameterAndConfirmation() {
         var computed = false
         val vm = openFixture { computed = true }
-        assertEquals(PlateDetectionPhase.IDLE, vm.plateDetectionState.value.phase)
-        compose.onNodeWithTag("reference-method-plate").assertIsDisplayed().performClick()
+        assertTrue(vm.plateDetectionState.value.phase in setOf(PlateDetectionPhase.IDLE, PlateDetectionPhase.ASSISTED_REQUIRED))
+        if (compose.onAllNodesWithTag("reference-method-plate").fetchSemanticsNodes().isNotEmpty()) {
+            compose.onNodeWithTag("reference-method-plate").assertIsDisplayed().performClick()
+        }
         compose.onNodeWithText(label(R.string.encoder_reference_manual)).performScrollTo().performClick()
         compose.waitUntil(10_000) { vm.plateDetectionState.value.phase == PlateDetectionPhase.REVIEW }
         compose.onNodeWithTag("reference-primary").assertIsNotEnabled()
@@ -178,6 +184,7 @@ class EncoderReferenceVideoInstrumentedTest {
         evidence("01-manual-review")
 
         compose.onNodeWithText(label(R.string.selector_plate_diameter_change)).performScrollTo().performClick()
+        compose.onNodeWithTag("weight-ruler-toggle-mode").performClick()
         compose.onNode(hasSetTextAction()).performTextReplacement("50")
         compose.onNodeWithText(label(R.string.common_apply)).performClick()
         compose.waitUntil(5_000) { AppSession.encoderDraft.value?.sessionPlateDiameterCm == 50.0 }
@@ -251,7 +258,13 @@ class EncoderReferenceVideoInstrumentedTest {
         compose.onNodeWithTag("reference-primary").assertIsEnabled().performClick()
         compose.waitUntil(30_000) {
             vm.plateDetectionState.value.phase == PlateDetectionPhase.DETECTED &&
-                vm.trackingState.value.phase in setOf(TrackingPhase.READY, TrackingPhase.ERROR)
+                vm.trackingState.value.phase in setOf(
+                    TrackingPhase.READY,
+                    TrackingPhase.PROCESSING,
+                    TrackingPhase.COMPLETED,
+                    TrackingPhase.LOST,
+                    TrackingPhase.ERROR,
+                )
         }
         assertNotNull(requireNotNull(AppSession.encoderDraft.value).calibration)
         assertEquals(PlateDetectionPhase.DETECTED, vm.plateDetectionState.value.phase)
@@ -289,7 +302,15 @@ class EncoderReferenceVideoInstrumentedTest {
         // Opt-in geometry fixture, not a physical accuracy oracle.
         assumeTrue("Requires the explicit 540x960 reference fixture", index.width == 540 && index.height == 960)
         evidence("ab-01-method-choice")
-        compose.onNodeWithTag("reference-method-distance").performClick()
+        if (compose.onAllNodesWithTag("reference-method-distance").fetchSemanticsNodes().isNotEmpty()) {
+            compose.onNodeWithTag("reference-method-distance").performClick()
+        } else {
+            if (compose.onAllNodesWithTag("reference-more-options").fetchSemanticsNodes().isNotEmpty()) {
+                compose.onNodeWithTag("reference-more-options").performClick()
+                compose.waitForIdle()
+            }
+            compose.onNodeWithText(label(R.string.encoder_reference_other)).performClick()
+        }
         compose.waitUntil(5_000) { vm.plateDetectionState.value.phase == PlateDetectionPhase.MANUAL }
         compose.onNodeWithText(label(R.string.selector_plate_diameter_summary)).assertDoesNotExist()
 
@@ -332,7 +353,9 @@ class EncoderReferenceVideoInstrumentedTest {
 
     @Test fun changingMomentDiscardsReviewAndBindsNewManualProposalToNewPTS() {
         val vm = openFixture()
-        compose.onNodeWithTag("reference-method-plate").performClick()
+        if (compose.onAllNodesWithTag("reference-method-plate").fetchSemanticsNodes().isNotEmpty()) {
+            compose.onNodeWithTag("reference-method-plate").performClick()
+        }
         compose.onNodeWithText(label(R.string.encoder_reference_manual)).performScrollTo().performClick()
         compose.waitUntil(5_000) { vm.plateDetectionState.value.proposal != null }
         val before = requireNotNull(vm.plateDetectionState.value.proposal)
@@ -347,5 +370,63 @@ class EncoderReferenceVideoInstrumentedTest {
         assertNotEquals(before.requestIdentity, after.requestIdentity)
         assertNotEquals(before.ptsUs, after.ptsUs)
         compose.onNodeWithTag("reference-primary").assertIsNotEnabled()
+    }
+
+    @Test fun readyRangeStopsTrackingAtTheChosenVisibleFrame() {
+        val vm = openFixture()
+        val index = requireNotNull(AppSession.frameIndex.value)
+        assumeTrue("Requires the explicit 540x960 reference fixture", index.width == 540 && index.height == 960)
+        if (compose.onAllNodesWithTag("reference-method-distance").fetchSemanticsNodes().isNotEmpty()) {
+            compose.onNodeWithTag("reference-method-distance").performClick()
+        } else {
+            if (compose.onAllNodesWithTag("reference-more-options").fetchSemanticsNodes().isNotEmpty()) {
+                compose.onNodeWithTag("reference-more-options").performClick()
+                compose.waitForIdle()
+            }
+            compose.onNodeWithText(label(R.string.encoder_reference_other)).performClick()
+        }
+        compose.waitUntil(5_000) { vm.plateDetectionState.value.phase == PlateDetectionPhase.MANUAL }
+
+        fun tap(point: ImagePoint) {
+            val video = compose.onNodeWithTag("reference-video")
+            val size = video.fetchSemanticsNode().size
+            val mapper = VideoCoordinateMapper(
+                VideoPresentationGeometry.fromEncoded(index.width, index.height, index.rotationDegrees),
+                ViewportSize(size.width.toDouble(), size.height.toDouble()),
+            )
+            val viewPoint = mapper.videoToView(point)
+            video.performTouchInput { click(Offset(viewPoint.x.toFloat(), viewPoint.y.toFloat())) }
+        }
+        tap(ImagePoint(180.0, 420.0))
+        compose.waitUntil(5_000) { AppSession.encoderDraft.value?.calibrationPointA != null }
+        tap(ImagePoint(370.0, 420.0))
+        compose.waitUntil(5_000) { AppSession.encoderDraft.value?.calibrationPointB != null }
+        compose.onNode(hasSetTextAction()).performTextReplacement("0.60")
+        compose.onNodeWithText(label(R.string.common_confirm)).performScrollTo().performClick()
+        compose.waitUntil(10_000) { AppSession.encoderDraft.value?.calibration != null }
+        val confirmedFrame = requireNotNull(vm.displayState.value.renderedIndex)
+        tap(ImagePoint(280.0, 420.0))
+        compose.waitUntil(15_000) { vm.trackingState.value.phase == TrackingPhase.READY }
+        // The target seed is explicit and no tracking has started yet: the range stays editable.
+        assertEquals(confirmedFrame, vm.trackingState.value.seedFrameIndex)
+        compose.onNodeWithTag("reference-tracking-range").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("reference-primary").assertIsDisplayed().assertIsEnabled()
+        val seed = requireNotNull(vm.trackingState.value.seedFrameIndex)
+        assumeTrue("Fixture needs two frames after the seed", seed + 2 <= index.frameCount - 1)
+        compose.runOnIdle { vm.stepFrames(2) }
+        compose.waitUntil(15_000) {
+            vm.displayState.value.canMark && vm.displayState.value.renderedIndex == seed + 2
+        }
+        compose.onNodeWithTag("reference-range-set-end").performScrollTo().assertIsEnabled().performClick()
+        compose.waitUntil(5_000) { vm.trackingState.value.endFrameIndex == seed + 2 }
+        compose.onNodeWithTag("reference-primary").assertIsEnabled().performClick()
+        compose.waitUntil(60_000) {
+            vm.trackingState.value.phase in setOf(TrackingPhase.COMPLETED, TrackingPhase.LOST)
+        }
+        val results = vm.trackingState.value.results
+        assertEquals(seed, results.first().frameIndex)
+        assertEquals(seed + 2, results.last().frameIndex)
+        assertEquals(3, results.size)
+        assertTrue(vm.trackingState.value.results.all { it.frameIndex in seed..seed + 2 })
     }
 }

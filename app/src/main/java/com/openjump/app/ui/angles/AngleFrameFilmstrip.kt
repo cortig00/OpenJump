@@ -13,9 +13,11 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -34,6 +36,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
 import com.openjump.app.angles.AngleFrameId
@@ -50,11 +53,14 @@ internal const val ANGLE_WORKSPACE_THUMB_TAG_PREFIX = "angle-workspace-thumb-"
 internal fun angleWorkspaceThumbTag(frameId: AngleFrameId): String =
     ANGLE_WORKSPACE_THUMB_TAG_PREFIX + frameId.value
 
-/** Etiqueta corta del instante del fotograma (PTS de la fuente), para su descripción accesible. */
+/** Etiqueta corta del instante del fotograma (PTS de la fuente, con décimas de segundo). */
 internal fun angleFrameTimestampLabel(sourcePtsUs: Long): String {
-    val totalSeconds = (sourcePtsUs / 1_000_000L).coerceAtLeast(0L)
+    val safeUs = sourcePtsUs.coerceAtLeast(0L)
+    val totalTenths = safeUs / 100_000L
+    val tenths = totalTenths % 10L
+    val totalSeconds = totalTenths / 10L
     val seconds = (totalSeconds % 60L).toString().padStart(2, '0')
-    return "${totalSeconds / 60L}:$seconds"
+    return "${totalSeconds / 60L}:$seconds.$tenths"
 }
 
 /**
@@ -146,8 +152,8 @@ private fun FilmstripVideoTile(
     }
     Box(
         modifier = Modifier
-            .width(72.dp)
-            .height(56.dp)
+            .width(76.dp)
+            .height(66.dp)
             .clip(ShapeTokens.small)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .then(
@@ -165,7 +171,21 @@ private fun FilmstripVideoTile(
             .testTag(ANGLE_WORKSPACE_VIDEO_TILE_TAG),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = label, style = MaterialTheme.typography.labelLarge)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = "▶",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            )
+        }
     }
 }
 
@@ -272,15 +292,22 @@ private fun FilmstripThumbnail(
                 .padding(horizontal = 2.dp),
         )
         if (hasCompleteMeasurement) {
-            // Marca de medición completa; no afirma que esté guardado.
-            Text(
-                text = "✓",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.primary,
+            // Marca de medición completa con píldora de contraste legible sobre cualquier vídeo.
+            Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(2.dp),
-            )
+                    .padding(4.dp)
+                    .size(18.dp)
+                    .background(MaterialTheme.colorScheme.primary, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "✓",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+            }
         }
     }
 }

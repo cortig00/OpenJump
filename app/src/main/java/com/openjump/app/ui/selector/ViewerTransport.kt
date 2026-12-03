@@ -1,6 +1,8 @@
 package com.openjump.app.ui.selector
 
 import android.content.Context
+import android.net.Uri
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
@@ -9,6 +11,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
+import com.openjump.app.BuildConfig
 import com.openjump.app.R
 import com.openjump.app.video.VideoFrameIndex
 import com.openjump.app.video.VideoFrameIndexer
@@ -86,7 +89,12 @@ class ViewerTransport(
 
     private val playerListener = object : Player.Listener {
         override fun onPlayerError(error: PlaybackException) {
-            _error.value = context.getString(R.string.selector_error_show_video)
+            Log.w(TAG, "ExoPlayer playback error for uri=${session.videoUri}", error)
+            _error.value = formatPlaybackError(
+                baseMessage = context.getString(R.string.selector_error_show_video),
+                uri = session.videoUri,
+                error = error,
+            )
             _loading.value = false
         }
 
@@ -172,7 +180,12 @@ class ViewerTransport(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (e: Exception) {
-            _error.value = context.getString(R.string.selector_error_analyze_video)
+            Log.w(TAG, "Failed to open or index video uri=${session.videoUri}", e)
+            _error.value = formatAnalyzeError(
+                baseMessage = context.getString(R.string.selector_error_analyze_video),
+                uri = session.videoUri,
+                error = e,
+            )
             _loading.value = false
         }
     }
@@ -428,7 +441,48 @@ class ViewerTransport(
         _player.value = null
     }
 
+    private fun formatAnalyzeError(
+        baseMessage: String,
+        uri: Uri?,
+        error: Throwable,
+    ): String {
+        if (!BuildConfig.DEBUG) return baseMessage
+        return buildString {
+            append(baseMessage)
+            append("\n\n[DEBUG] uri=").append(uri?.toString().orEmpty().take(160))
+            append("\n• T1: ").append(describeThrowable(error))
+            error.suppressed.forEachIndexed { idx, sup ->
+                append("\n• T").append(idx + 2).append(": ").append(describeThrowable(sup))
+            }
+        }
+    }
+
+    private fun formatPlaybackError(
+        baseMessage: String,
+        uri: Uri?,
+        error: PlaybackException,
+    ): String {
+        if (!BuildConfig.DEBUG) return baseMessage
+        return buildString {
+            append(baseMessage)
+            append("\n\n[DEBUG] uri=").append(uri?.toString().orEmpty().take(160))
+            append("\n• ExoPlayer ").append(error.errorCodeName).append(": ").append(describeThrowable(error))
+        }
+    }
+
+    private fun describeThrowable(error: Throwable): String {
+        val base = "${error.javaClass.simpleName}: ${error.message ?: "(sin mensaje)"}"
+        val cause = error.cause
+        val full = if (cause != null && cause !== error) {
+            "$base -> ${cause.javaClass.simpleName}: ${cause.message ?: "(sin mensaje)"}"
+        } else {
+            base
+        }
+        return full.take(220)
+    }
+
     companion object {
+        private const val TAG = "ViewerTransport"
         internal const val STEP_SCRUB_RELEASE_MS = 300L
     }
 }

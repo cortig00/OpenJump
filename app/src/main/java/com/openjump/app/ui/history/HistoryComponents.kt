@@ -1,22 +1,38 @@
 package com.openjump.app.ui.history
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
@@ -103,7 +119,7 @@ fun HistoryEntryRow(
                 null
             } else {
                 {
-                    Column(horizontalAlignment = androidx.compose.ui.Alignment.End) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         val value = presentation.value
                         if (value != null && presentation.valuePlaceholder) {
                             // Los estados sin dato no deben competir con las cifras reales:
@@ -116,18 +132,44 @@ fun HistoryEntryRow(
                         } else if (value != null) {
                             Text(value, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
                         }
-                        // F035: Delete lives next to the empty value so the row keeps its
-                        // existing tokens/layout; reuse of result_delete_action copy.
                         if (onDelete != null) {
-                            TextButton(
-                                onClick = onDelete,
-                                enabled = !deleting,
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) {
-                                Text(
-                                    stringResource(R.string.result_delete_action),
-                                    color = MaterialTheme.colorScheme.error,
-                                )
+                            var menuOpen by remember(item) { mutableStateOf(false) }
+                            val moreDescription = stringResource(R.string.encoder_reference_more_options)
+                            Box {
+                                IconButton(
+                                    onClick = { menuOpen = true },
+                                    enabled = !deleting,
+                                    modifier = Modifier.semantics { contentDescription = moreDescription },
+                                ) {
+                                    val color = LocalContentColor.current
+                                    Canvas(modifier = Modifier.size(20.dp)) {
+                                        val radius = 2.dp.toPx()
+                                        val cx = size.width / 2f
+                                        val cy = size.height / 2f
+                                        val step = 6.dp.toPx()
+                                        drawCircle(color = color, radius = radius, center = Offset(cx, cy - step))
+                                        drawCircle(color = color, radius = radius, center = Offset(cx, cy))
+                                        drawCircle(color = color, radius = radius, center = Offset(cx, cy + step))
+                                    }
+                                }
+                                DropdownMenu(
+                                    expanded = menuOpen,
+                                    onDismissRequest = { menuOpen = false },
+                                ) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                stringResource(R.string.result_delete_action),
+                                                color = MaterialTheme.colorScheme.error,
+                                            )
+                                        },
+                                        enabled = !deleting,
+                                        onClick = {
+                                            menuOpen = false
+                                            onDelete()
+                                        },
+                                    )
+                                }
                             }
                         }
                     }

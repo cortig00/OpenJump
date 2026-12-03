@@ -187,6 +187,8 @@ fun OnboardingScreen(
                 targetAthleteId = athleteId
                 createdAthleteId = null
                 step = OnboardingStep.BASICS
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
                 profileError = true
             } finally {

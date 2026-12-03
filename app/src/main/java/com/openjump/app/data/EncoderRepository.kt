@@ -37,7 +37,7 @@ class EncoderRepository(
     suspend fun save(
         draft: EncoderDraft,
         analysis: EncoderAnalysis,
-        index: VideoFrameIndex,
+        index: VideoFrameIndex? = null,
         dateTime: Long = System.currentTimeMillis(),
     ): Long {
         require(draft.athleteId > 0L) { "La sesión necesita un atleta seleccionado." }
@@ -52,8 +52,8 @@ class EncoderRepository(
             source = source.name,
             videoUri = draft.videoUri,
             observedFps = analysis.effectiveFps,
-            nominalFps = index.nominalFrameRate,
-            captureFps = index.metadataCaptureFrameRate,
+            nominalFps = index?.nominalFrameRate,
+            captureFps = index?.metadataCaptureFrameRate,
             timingMode = analysis.timingDecision.mode.name,
             slowMotionFactor = analysis.timingDecision.slowMotionFactor,
             calibrationFrameIndex = analysis.calibration.frameIndex,
@@ -108,6 +108,41 @@ class EncoderRepository(
     suspend fun updateNotes(id: Long, notes: String?): Boolean =
         dao.updateNotes(id, NoteNormalizer.normalize(notes)) == 1
 
+    /**
+     * Load-only correction of an ordinary session. Returns false when the row is missing, linked to
+     * a testing protocol (whose load is fixed) or the load is not a finite non-negative mass.
+     * Notes, athlete, exercise, timing and every kinematic sample/repetition stay untouched, so the
+     * estimate derived from the new load is recomputed without reanalysis.
+     */
+    suspend fun updateLoad(id: Long, loadKg: Double): Boolean {
+        require(loadKg.isFinite() && loadKg >= 0.0) { "La carga debe ser un número mayor o igual que cero." }
+        return dao.updateLoadKg(id, loadKg) == 1
+    }
+
+    suspend fun athleteBodyWeightKg(athleteId: Long): Double? = dao.athleteBodyWeightKg(athleteId)
+
+    /**
+     * Persists a repetition removal for a saved session. [corrected] must come from
+     * [com.openjump.app.encoder.EncoderAnalyzer.removeRepetition], so its repetitions already carry
+     * renumbered ordinals, recalculated ROM/velocity loss and derived warnings. Only repetition/
+     * metric rows and the session summary are written inside one Room transaction; the session row
+     * keeps its id, load, notes, athlete, protocol link and media/sample data.
+     */
+    suspend fun replaceRepetitions(id: Long, corrected: EncoderAnalysis): Boolean =
+        dao.replaceRepetitions(
+            sessionId = id,
+            repetitions = corrected.repetitions.map { repetition ->
+                PersistableEncoderRepetition(
+                    repetition = repetition.toEntity(0),
+                    metrics = repetition.metrics.map { it.toEntity(0) },
+                )
+            },
+            totalRepetitions = corrected.repetitions.size,
+            validRepetitions = corrected.validRepetitions.size,
+            bestMcv = corrected.bestMcv,
+            setVelocityLoss = corrected.setVelocityLoss,
+        )
+
     suspend fun deleteSession(id: Long): Boolean {
         val deleted = dao.deleteSession(id)
         if (deleted) {
@@ -148,6 +183,9 @@ class EncoderRepository(
     fun athleteSummary(athleteId: Long): Flow<AthleteEncoderSummary> = dao.athleteSummary(athleteId)
     fun athleteEncoderRecords(athleteId: Long): Flow<List<AthleteEncoderRecord>> =
         dao.athleteEncoderRecordCandidates(athleteId).map(::bestEncoderRecords)
+    /** All valid sessions (with bestMcv) per athlete so LVP can filter by time window accurately. */
+    fun athleteEncoderCandidates(athleteId: Long): Flow<List<AthleteEncoderRecord>> =
+        dao.athleteEncoderRecordCandidates(athleteId)
     suspend fun athleteEncoderStats(athleteId: Long, exercise: String, loadKg: Double): AthleteSeriesStats =
         dao.athleteEncoderStats(athleteId, exercise, loadKg)
 
@@ -264,6 +302,7 @@ class EncoderRepository(
             videoUri = session.videoUri,
             analysis = analysis,
             notes = session.notes,
+            testingSessionId = session.testingSessionId,
         )
     }
 

@@ -88,6 +88,7 @@ enum class MetricKey(val storageKey: String, val isEstimate: Boolean = false) {
     RSI("RSI"),
     DISTANCE_CM("DISTANCE_CM"),
     DISTANCE_M("DISTANCE_M"),
+    MEAN_HORIZONTAL_VELOCITY_MPS("MEAN_HORIZONTAL_VELOCITY_MPS"),
     ASYMMETRY_PERCENT("ASYMMETRY_PERCENT"),
     BEST_FIVE_RSI_MEAN("BEST_FIVE_RSI_MEAN"),
     ESTIMATED_PEAK_POWER_SAYERS_W("ESTIMATED_PEAK_POWER_SAYERS_W", true),
@@ -129,7 +130,7 @@ data class MetricValue(
     val ordinal: Int = 0,
 )
 
-enum class MeasurementMethod { FLIGHT_TIME, MANUAL_CALIBRATED_DISTANCE }
+enum class MeasurementMethod { FLIGHT_TIME, MANUAL_CALIBRATED_DISTANCE, DIRECT_MANUAL_DISTANCE }
 
 data class ProtocolResult(
     val protocolId: ProtocolId,

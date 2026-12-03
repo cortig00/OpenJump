@@ -1,0 +1,5 @@
+OpenJump 1.5.0:
+• Live-VBT-Encoder, Umsetzen/Reißen, 4-Punkt-Kalibrierung, freier Punkt/HDR-Tracking & klarere Wdh.-Qualität.
+• Export Studio: Live-Kurve im MP4-HUD, Hantelpfad pro Wdh./Satz, Beste-Wdh.-/Sprung-Clip, Sayers-Leistung & zuverlässiger .MOV/HDR-Export.
+• Horizontalsprung, Winkel V2 & neue UX für Sprünge, Athleten & Teams.
+• Farbenblind-Modus in App, Tracking & Export + Stabilitäts-Fixes. 100 % offline.

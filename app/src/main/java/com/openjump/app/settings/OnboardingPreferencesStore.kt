@@ -2,6 +2,7 @@ package com.openjump.app.settings
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,13 +23,16 @@ class OnboardingPreferencesStore(context: Context) {
     }
 
     private fun persistCompletion(value: OnboardingCompletion) {
-        check(preferences.edit().putString(KEY_COMPLETION, value.name).commit()) {
-            "Unable to persist onboarding completion state."
+        val editor = preferences.edit().putString(KEY_COMPLETION, value.name)
+        if (!editor.commit()) {
+            Log.w(TAG, "Unable to synchronously commit onboarding completion; falling back to apply().")
+            editor.apply()
         }
         _completion.value = value
     }
 
     companion object {
+        private const val TAG = "OnboardingPrefs"
         private const val PREFERENCES = "openjump_settings"
         private const val DATABASE_NAME = "openjump.db"
         private const val KEY_COMPLETION = "onboarding_completion"
@@ -47,8 +51,10 @@ class OnboardingPreferencesStore(context: Context) {
             } else {
                 OnboardingCompletion.PENDING
             }
-            check(preferences.edit().putString(KEY_COMPLETION, initial.name).commit()) {
-                "Unable to persist initial onboarding migration state."
+            val editor = preferences.edit().putString(KEY_COMPLETION, initial.name)
+            if (!editor.commit()) {
+                Log.w(TAG, "Unable to synchronously commit initial onboarding state; falling back to apply().")
+                editor.apply()
             }
             return initial
         }

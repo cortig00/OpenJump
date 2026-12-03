@@ -486,7 +486,17 @@ fun ManualBackupDocument.validate(): ManualBackupDocument {
     ).forEach { (ids, field) -> ids.forEach { require(it > 0L) { "$field must be positive" } } }
     unique(t.assessments.map { it.sessionKey }, "assessment sessionKey")
     unique(t.encoderSessions.map { it.sessionKey }, "encoder sessionKey")
-    t.athletes.forEach { require(it.displayName.isNotBlank()); finite(it.weightKg,"weightKg"); finite(it.heightCm,"heightCm") }
+    t.athleteGroups.forEach { require(it.name.isNotBlank()) { "group name must not be blank" } }
+    t.athletes.forEach { a ->
+        require(a.displayName.isNotBlank())
+        finite(a.weightKg, "weightKg")
+        require(a.weightKg == null || a.weightKg > 0.0) { "weightKg must be positive" }
+        finite(a.heightCm, "heightCm")
+        require(a.heightCm == null || a.heightCm > 0.0) { "heightCm must be positive" }
+        require(
+            a.birthDate == null || a.birthDate in java.time.LocalDate.MIN.toEpochDay()..java.time.LocalDate.MAX.toEpochDay(),
+        ) { "birthDate out of valid LocalDate epochDay range" }
+    }
     t.athleteGroupCrossRef.forEach { require(it.groupId in groupIds && it.athleteId in athleteIds) }
     t.testingSessions.forEach { s ->
         require(s.groupId == null || s.groupId in groupIds)
@@ -604,11 +614,17 @@ fun ManualBackupDocument.validate(): ManualBackupDocument {
         val protocol = requireNotNull(assessmentById[attempt.assessmentId]).protocolId
         when (protocol) {
             ProtocolId.HORIZONTAL.storageKey -> {
-                require(calibrationsByAttempt[attempt.id] != null)
-                val marks = spatialMarksByAttempt[attempt.id].orEmpty().associateBy { it.type }
-                val start = requireNotNull(marks[SpatialMarkType.START_POINT.storageKey])
-                val landing = requireNotNull(marks[SpatialMarkType.LANDING_HEEL.storageKey])
-                require(landing.ptsUs > start.ptsUs)
+                val calibration = calibrationsByAttempt[attempt.id]
+                val marks = spatialMarksByAttempt[attempt.id].orEmpty()
+                val isDirectManual = calibration == null && marks.isEmpty() &&
+                    attempt.distanceCm != null && attempt.distanceCm.isFinite() && attempt.distanceCm > 0.0
+                if (!isDirectManual) {
+                    require(calibration != null)
+                    val marksByType = marks.associateBy { it.type }
+                    val start = requireNotNull(marksByType[SpatialMarkType.START_POINT.storageKey])
+                    val landing = requireNotNull(marksByType[SpatialMarkType.LANDING_HEEL.storageKey])
+                    require(landing.ptsUs > start.ptsUs)
+                }
             }
             ProtocolId.ASYMMETRY.storageKey -> {
                 // Bilateral children are unilateral attempts. Never sort by event type text:

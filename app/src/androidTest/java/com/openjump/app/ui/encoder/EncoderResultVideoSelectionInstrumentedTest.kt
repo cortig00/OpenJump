@@ -173,7 +173,7 @@ class EncoderResultVideoSelectionInstrumentedTest {
             compose.onNodeWithText(text(R.string.encoder_view_in_video)).performClick()
 
             evidence("enter-r3-video")
-            awaitPosition(analysis.repetitions[2].startSample)
+            awaitPosition(analysis, analysis.repetitions[2].startSample)
             evidence("selected-r3-video")
             compose.onNodeWithTag("encoder-result-content")
                 .performScrollToNode(hasTestTag("encoder-video-repetition-2"))
@@ -185,7 +185,7 @@ class EncoderResultVideoSelectionInstrumentedTest {
             content.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, scrollPage) }
             compose.waitForIdle()
             rail.performScrollTo().assertIsDisplayed().performClick()
-            awaitPosition(analysis.repetitions[1].startSample)
+            awaitPosition(analysis, analysis.repetitions[1].startSample)
             compose.onNodeWithTag("encoder-tab-analysis").performClick()
             compose.onNodeWithTag("encoder-analysis-chip-2").assertIsSelected()
 
@@ -205,7 +205,7 @@ class EncoderResultVideoSelectionInstrumentedTest {
             }
             compose.onAllNodesWithTag("encoder-result-video").assertCountEquals(1)
             compose.onAllNodesWithTag("encoder-video-player-surface").assertCountEquals(1)
-            awaitPosition(analysis.repetitions[1].startSample)
+            awaitPosition(analysis, analysis.repetitions[1].startSample)
             assertEquals("Returning creates exactly one active real player", listOf(true, false, true, false, true), playerLifecycleEvents)
         } finally {
             originalOrientation?.let { requested ->
@@ -228,7 +228,7 @@ class EncoderResultVideoSelectionInstrumentedTest {
             val ordinal = visit % 3 + 1
             selectFromList(ordinal)
             compose.onNodeWithTag("encoder-tab-video").performScrollTo().performClick()
-            awaitPosition(analysis.repetitions[ordinal - 1].startSample)
+            awaitPosition(analysis, analysis.repetitions[ordinal - 1].startSample)
             compose.onAllNodesWithTag("encoder-video-player-surface").assertCountEquals(1)
             compose.onNodeWithTag("encoder-tab-summary").performScrollTo().performClick()
             compose.onNodeWithTag("encoder-video-player-surface").assertDoesNotExist()
@@ -270,11 +270,16 @@ class EncoderResultVideoSelectionInstrumentedTest {
         compose.onNodeWithTag("encoder-tab-analysis").assertIsDisplayed()
     }
 
-    private fun awaitPosition(sampleIndex: Int) {
+    private fun awaitPosition(analysis: EncoderAnalysis, sampleIndex: Int) {
+        val scopedIndex = EncoderPlaybackPositionMapper.scopedPlaybackIndex(
+            sourceIndex = index,
+            firstSampleFrameIndex = analysis.samples.first().frameIndex,
+            lastSampleFrameIndex = analysis.samples.last().frameIndex,
+        )
         val expected = localized.getString(
             R.string.encoder_video_position,
-            Formatting.usToClockMs(index.timeOf(sampleIndex) - index.frameTimesUs.first()),
-            Formatting.usToClockMs(EncoderPlaybackPositionMapper.playbackDurationUs(index)),
+            Formatting.usToClockMs(index.timeOf(sampleIndex) - scopedIndex.frameTimesUs.first()),
+            Formatting.usToClockMs(EncoderPlaybackPositionMapper.playbackDurationUs(scopedIndex)),
         )
         try {
             compose.waitUntil(20_000) {

@@ -96,6 +96,64 @@ class AppSessionTest {
     }
 
     @Test
+    fun `load correction updates only the matching session setup and its analysis`() {
+        AppSession.beginEncoder(EncoderSetup(EncoderExercise.SQUAT, 80.0), athleteId = 1L)
+        val key = AppSession.encoderDraft.value!!.sessionKey
+        val analysis = com.openjump.app.encoder.EncoderAnalysis(
+            setup = EncoderSetup(EncoderExercise.SQUAT, 80.0),
+            timingDecision = VideoTimingDecision(VideoTimingMode.REAL_TIME),
+            calibration = com.openjump.app.encoder.MetricCalibrator.create(
+                frameIndex = 0,
+                pointA = ImagePoint(0.0, 0.0),
+                pointB = ImagePoint(100.0, 0.0),
+                referenceLengthM = 0.5,
+            ),
+            samples = emptyList(),
+            repetitions = emptyList(),
+            effectiveFps = 120.0,
+            smoothingWindowSamples = 3,
+            velocityEnterMps = null,
+            velocityExitMps = null,
+            warnings = emptyList(),
+        )
+        AppSession.setEncoderAnalysis(analysis)
+
+        AppSession.updateEncoderLoad(key, 90.0)
+
+        assertEquals(90.0, AppSession.encoderDraft.value!!.setup.loadKg, 0.0)
+        assertEquals(EncoderExercise.SQUAT, AppSession.encoderDraft.value!!.setup.exercise)
+        // The computed analysis is patched in place instead of being cleared for a reanalysis.
+        assertEquals(90.0, AppSession.encoderAnalysis.value!!.setup.loadKg, 0.0)
+        assertEquals(analysis.samples, AppSession.encoderAnalysis.value!!.samples)
+        assertEquals(analysis.repetitions, AppSession.encoderAnalysis.value!!.repetitions)
+
+        // A stale sessionKey (another result) never mutates the live session.
+        AppSession.updateEncoderLoad("stale-key", 120.0)
+        assertEquals(90.0, AppSession.encoderDraft.value!!.setup.loadKg, 0.0)
+        assertEquals(90.0, AppSession.encoderAnalysis.value!!.setup.loadKg, 0.0)
+    }
+
+    @Test
+    fun `moveCalibrationPoint updates A or B independently without erasing the opposite point`() {
+        AppSession.beginEncoder(EncoderSetup(EncoderExercise.PULL_UP, 0.0), athleteId = 1L)
+        installFrameIndex(VideoFrameIndex(longArrayOf(0L, 16_667L), 16_667L, 1080, 1920, 0, "video/hevc"))
+        val a0 = ImagePoint(400.0, 900.0)
+        val b0 = ImagePoint(650.0, 900.0)
+        AppSession.markCalibrationPoint(a0, 0)
+        AppSession.markCalibrationPoint(b0, 0)
+
+        val a1 = ImagePoint(412.5, 905.0)
+        AppSession.moveCalibrationPoint(isPointA = true, point = a1, visibleFrameIndex = 0)
+        assertEquals(a1, AppSession.encoderDraft.value!!.calibrationPointA)
+        assertEquals(b0, AppSession.encoderDraft.value!!.calibrationPointB)
+
+        val b1 = ImagePoint(642.0, 898.5)
+        AppSession.moveCalibrationPoint(isPointA = false, point = b1, visibleFrameIndex = 0)
+        assertEquals(a1, AppSession.encoderDraft.value!!.calibrationPointA)
+        assertEquals(b1, AppSession.encoderDraft.value!!.calibrationPointB)
+    }
+
+    @Test
     fun `video ownership includes bilateral active pending and completed snapshot drafts`() {
         AppSession.beginBilateral(targetAttempts = 1, athleteId = 1L)
         val uri = "content://provider/bilateral"
@@ -660,6 +718,41 @@ class AppSessionTest {
         assertFalse(updated.automaticPlateCalibration)
         assertEquals(0.40 / 400.0, updated.calibration!!.metersPerPixel, 1e-12)
         assertTrue(updated.tracking.isEmpty())
+    }
+
+    @Test
+    fun `manual oblique ellipse preserves perspective model and recalculates scale on diameter override`() {
+        AppSession.beginEncoder(EncoderSetup(EncoderExercise.SQUAT, 100.0), athleteId = 1L)
+        installFrameIndex(
+            VideoFrameIndex(
+                frameTimesUs = longArrayOf(0L, 10_000L),
+                durationUs = 10_000L,
+                width = 1000,
+                height = 1000,
+                rotationDegrees = 0,
+                mimeType = "video/avc",
+            ),
+        )
+
+        // Pure pitch ellipse: horizontal major=400 px, vertical minor=340 px
+        AppSession.applyManualPlateCircle(
+            center = ImagePoint(500.0, 500.0),
+            diameterPx = 400.0,
+            angleRadians = 0.0,
+            visibleFrameIndex = 0,
+            minorAxisPx = 340.0,
+        )
+        val first = requireNotNull(AppSession.encoderDraft.value)
+        val firstPerspective = requireNotNull(first.calibration!!.perspective)
+        assertEquals(400.0, firstPerspective.majorAxisPx, 1e-9)
+        assertEquals(340.0, firstPerspective.minorAxisPx, 1e-9)
+        assertEquals(0.45 / 340.0, first.calibration!!.metersPerPixel, 1e-12)
+
+        AppSession.setSessionPlateDiameterCm(40.0)
+        val updated = requireNotNull(AppSession.encoderDraft.value)
+        val updatedPerspective = requireNotNull(updated.calibration!!.perspective)
+        assertEquals(firstPerspective, updatedPerspective)
+        assertEquals(0.40 / 340.0, updated.calibration!!.metersPerPixel, 1e-12)
     }
 
     @Test

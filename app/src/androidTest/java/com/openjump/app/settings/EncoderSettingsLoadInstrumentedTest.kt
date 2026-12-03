@@ -21,7 +21,7 @@ class EncoderSettingsLoadInstrumentedTest {
     @Test fun eachExercisePersistsIndependentlyAndASeparateSettingsInstanceRestoresExactValues() {
         val settings = EncoderSettings(prefs)
         EncoderExercise.entries.forEach { assertEquals(0.0, settings.defaultLoadKg(it), 0.0) }
-        val values = listOf(131.54, 80.25, 45.359237, 0.12345678912345678)
+        val values = listOf(131.54, 80.25, 45.359237, 0.12345678912345678, 92.5, 67.25)
         EncoderExercise.entries.zip(values).forEach { (exercise, value) -> settings.setDefaultLoadKg(exercise, value) }
         EncoderExercise.entries.zip(values).forEach { (exercise, value) ->
             assertEquals(value.toRawBits(), EncoderSettings(prefs).defaultLoadKg(exercise).toRawBits())

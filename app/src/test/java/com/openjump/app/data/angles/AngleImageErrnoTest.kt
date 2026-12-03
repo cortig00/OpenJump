@@ -26,6 +26,16 @@ class AngleImageErrnoTest {
     val folder = TemporaryFolder()
 
     @Test
+    fun `linuxODirectoryFlag usa 0x4000 en ARM y ARM64 y 0x10000 en x86 y riscv64`() {
+        assertEquals(0x4000, linuxODirectoryFlag("arm64-v8a"))
+        assertEquals(0x4000, linuxODirectoryFlag("armeabi-v7a"))
+        assertEquals(0x10000, linuxODirectoryFlag("x86_64"))
+        assertEquals(0x10000, linuxODirectoryFlag("x86"))
+        assertEquals(0x10000, linuxODirectoryFlag("riscv64"))
+        assertEquals(0x10000, linuxODirectoryFlag(null))
+    }
+
+    @Test
     fun `EEXIST se traduce a FileAlreadyExistsException`() {
         val error = errnoToIOException(AngleImageErrno.EEXIST, "enlazar temporal con clave", "/privado/clave")
         assertTrue("se esperaba FileAlreadyExistsException: $error", error is FileAlreadyExistsException)

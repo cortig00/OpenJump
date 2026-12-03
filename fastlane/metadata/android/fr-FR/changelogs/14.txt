@@ -1,0 +1,5 @@
+OpenJump 1.5.0 :
+• Encodeur VBT en direct, Épaulé/Arraché, calibration 4 points, suivi point libre/HDR et qualité de rép. plus claire.
+• Export Studio : courbe live dans le HUD MP4, trajectoire par rép./série, clip meilleure rép./saut, puissance Sayers et export .MOV/HDR fiable.
+• Saut horizontal, Angles V2 et UX modernisée pour Sauts, Athlètes et Équipes.
+• Mode daltonien partout (app, suivi et export) + correctifs de stabilité. 100 % hors ligne.

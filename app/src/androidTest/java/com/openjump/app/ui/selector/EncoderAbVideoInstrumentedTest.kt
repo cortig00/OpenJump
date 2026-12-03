@@ -126,7 +126,20 @@ class EncoderAbVideoInstrumentedTest {
     }
 
     private fun enterManual(vm: FrameSelectorViewModel) {
-        compose.onNodeWithTag("reference-method-distance").performClick()
+        if (compose.onAllNodesWithTag("reference-pretrim-continue").fetchSemanticsNodes().isNotEmpty()) {
+            compose.onNodeWithTag("reference-pretrim-continue").performClick()
+            compose.waitUntil(10_000) { !vm.plateDetectionState.value.isBusy }
+        }
+        if (compose.onAllNodesWithTag("reference-method-distance").fetchSemanticsNodes().isNotEmpty()) {
+            compose.onNodeWithTag("reference-method-distance").performClick()
+        } else {
+            if (compose.onAllNodesWithTag("reference-more-options").fetchSemanticsNodes().isNotEmpty()) {
+                compose.onNodeWithTag("reference-more-options").performClick()
+                compose.waitForIdle()
+            }
+            val otherLabel = InstrumentationRegistry.getInstrumentation().targetContext.getString(R.string.encoder_reference_other)
+            compose.onNodeWithText(otherLabel).performClick()
+        }
         compose.waitUntil(5_000) { vm.plateDetectionState.value.phase == PlateDetectionPhase.MANUAL }
     }
 

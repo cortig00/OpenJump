@@ -1,23 +1,37 @@
 package com.openjump.app.ui.groups
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
@@ -31,7 +45,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.pluralStringResource
@@ -167,38 +184,81 @@ fun GroupsScreen(
                 } else {
                     LazyColumn(
                         Modifier.fillMaxWidth(),
-                        contentPadding = PaddingValues(horizontal = Spacing.screenHorizontal),
-                        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                        contentPadding = PaddingValues(
+                            start = Spacing.screenHorizontal,
+                            end = Spacing.screenHorizontal,
+                            bottom = Spacing.xl,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(Spacing.sm),
                     ) {
                         items(visible, key = { it.group.id }) { entry ->
                             val group = entry.group
                             val activeMembers = entry.members.count { it.archivedAt == null }
-                            ListItem(
-                                modifier = Modifier.fillMaxWidth().clickable(role = Role.Button) { onGroupSelected(group.id) },
-                                headlineContent = { Text(group.name, style = OpenJumpTypes.SectionTitle) },
-                                supportingContent = {
-                                    Text(
-                                        group.notes ?: pluralStringResource(
-                                            R.plurals.group_members_count,
-                                            activeMembers,
-                                            activeMembers,
-                                        ),
-                                    )
-                                },
-                            )
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                                if (showArchived) {
-                                    TextButton(onClick = { viewModel.restore(group.id) }, Modifier.weight(1f).heightIn(min = 48.dp)) {
-                                        Text(stringResource(R.string.group_restore))
-                                    }
-                                } else {
-                                    TextButton(onClick = { editing = group }, Modifier.weight(1f).heightIn(min = 48.dp)) {
-                                        Text(stringResource(R.string.group_edit))
-                                    }
-                                    TextButton(onClick = { archiveCandidate = group }, Modifier.weight(1f).heightIn(min = 48.dp)) {
-                                        Text(stringResource(R.string.group_archive))
-                                    }
-                                }
+                            var menuOpen by remember(group.id) { mutableStateOf(false) }
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = com.openjump.app.ui.theme.ShapeTokens.large,
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            ) {
+                                ListItem(
+                                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                                    modifier = Modifier.fillMaxWidth().clickable(role = Role.Button) { onGroupSelected(group.id) },
+                                    headlineContent = { Text(group.name, style = OpenJumpTypes.SectionTitle) },
+                                    supportingContent = {
+                                        Text(
+                                            group.notes ?: pluralStringResource(
+                                                R.plurals.group_members_count,
+                                                activeMembers,
+                                                activeMembers,
+                                            ),
+                                        )
+                                    },
+                                    trailingContent = {
+                                        Box {
+                                            val moreDescription = stringResource(R.string.encoder_reference_more_options)
+                                            IconButton(
+                                                onClick = { menuOpen = true },
+                                                modifier = Modifier.semantics { contentDescription = moreDescription },
+                                            ) {
+                                                GroupOverflowDotsIcon()
+                                            }
+                                            DropdownMenu(
+                                                expanded = menuOpen,
+                                                onDismissRequest = { menuOpen = false },
+                                            ) {
+                                                if (showArchived) {
+                                                    DropdownMenuItem(
+                                                        text = { Text(stringResource(R.string.group_restore)) },
+                                                        onClick = {
+                                                            menuOpen = false
+                                                            viewModel.restore(group.id)
+                                                        },
+                                                    )
+                                                } else {
+                                                    DropdownMenuItem(
+                                                        text = { Text(stringResource(R.string.group_edit)) },
+                                                        onClick = {
+                                                            menuOpen = false
+                                                            editing = group
+                                                        },
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = {
+                                                            Text(
+                                                                stringResource(R.string.group_archive),
+                                                                color = MaterialTheme.colorScheme.error,
+                                                            )
+                                                        },
+                                                        onClick = {
+                                                            menuOpen = false
+                                                            archiveCandidate = group
+                                                        },
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
                             }
                         }
                     }
@@ -226,13 +286,41 @@ private fun GroupEditor(
             membersLoaded = true
         }
     }
-    Scaffold(topBar = {
-        OpenJumpTopAppBar(
-            title = stringResource(if (group == null) R.string.group_add_title else R.string.group_edit_title),
-            onNavigationClick = onCancel,
-            navigationContentDescription = stringResource(R.string.common_back),
-        )
-    }) { padding ->
+    Scaffold(
+        topBar = {
+            OpenJumpTopAppBar(
+                title = stringResource(if (group == null) R.string.group_add_title else R.string.group_edit_title),
+                onNavigationClick = onCancel,
+                navigationContentDescription = stringResource(R.string.common_back),
+            )
+        },
+        bottomBar = {
+            Surface(modifier = Modifier.fillMaxWidth(), tonalElevation = 3.dp) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .imePadding()
+                            .navigationBarsPadding()
+                            .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    ) {
+                        OutlinedButton(onClick = onCancel, Modifier.weight(1f).heightIn(min = 52.dp)) {
+                            Text(stringResource(R.string.common_cancel))
+                        }
+                        Button(
+                            onClick = { onSave(name.trim(), notes.trim(), selected) },
+                            enabled = name.isNotBlank() && membersLoaded,
+                            modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                        ) {
+                            Text(stringResource(R.string.group_save))
+                        }
+                    }
+                }
+            }
+        },
+    ) { padding ->
         Column(
             Modifier.fillMaxSize().padding(padding).padding(horizontal = Spacing.screenHorizontal),
             verticalArrangement = Arrangement.spacedBy(Spacing.sm),
@@ -258,16 +346,6 @@ private fun GroupEditor(
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                OutlinedButton(onClick = onCancel, Modifier.weight(1f).heightIn(min = 48.dp)) { Text(stringResource(R.string.common_cancel)) }
-                Button(
-                    onClick = { onSave(name.trim(), notes.trim(), selected) },
-                    enabled = name.isNotBlank() && membersLoaded,
-                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                ) {
-                    Text(stringResource(R.string.group_save))
-                }
-            }
         }
     }
 }
@@ -280,22 +358,142 @@ fun GroupDetailScreen(
     onAthleteSelected: (Long) -> Unit,
     onTesting: (Long) -> Unit = {},
 ) {
-    val detail by remember(groupId) { viewModel.observeDetail(groupId) }.collectAsStateWithLifecycle(initialValue = null)
+    var detailLoaded by remember(groupId) { mutableStateOf(false) }
+    var detail by remember(groupId) { mutableStateOf<com.openjump.app.data.GroupWithMembers?>(null) }
+    var showOverflowMenu by remember(groupId) { mutableStateOf(false) }
+    var confirmArchive by remember(groupId) { mutableStateOf(false) }
+    LaunchedEffect(groupId) {
+        viewModel.observeDetail(groupId).collect { value ->
+            detail = value
+            detailLoaded = true
+        }
+    }
     val group = detail
-    if (group == null) {
-        EmptyState(stringResource(R.string.group_missing), stringResource(R.string.group_missing_body), Modifier.fillMaxSize())
+    if (!detailLoaded) {
+        Scaffold(
+            topBar = {
+                OpenJumpTopAppBar(
+                    title = stringResource(R.string.groups_title),
+                    onNavigationClick = onBack,
+                    navigationContentDescription = stringResource(R.string.common_back),
+                )
+            },
+        ) { padding ->
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        }
         return
     }
-    Scaffold(topBar = {
-        OpenJumpTopAppBar(
-            title = group.group.name,
-            onNavigationClick = onBack,
-            navigationContentDescription = stringResource(R.string.common_back),
+    if (group == null) {
+        Scaffold(
+            topBar = {
+                OpenJumpTopAppBar(
+                    title = stringResource(R.string.groups_title),
+                    onNavigationClick = onBack,
+                    navigationContentDescription = stringResource(R.string.common_back),
+                )
+            },
+        ) { padding ->
+            EmptyState(
+                stringResource(R.string.group_missing),
+                stringResource(R.string.group_missing_body),
+                Modifier.fillMaxSize().padding(padding),
+            )
+        }
+        return
+    }
+    if (confirmArchive) {
+        AlertDialog(
+            onDismissRequest = { confirmArchive = false },
+            title = { Text(stringResource(R.string.group_archive_title)) },
+            text = { Text(stringResource(R.string.group_archive_message)) },
+            dismissButton = {
+                TextButton(onClick = { confirmArchive = false }) { Text(stringResource(R.string.common_cancel)) }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmArchive = false
+                    viewModel.archive(groupId)
+                }) {
+                    Text(stringResource(R.string.common_confirm), color = MaterialTheme.colorScheme.error)
+                }
+            },
         )
-    }) { padding ->
+    }
+    Scaffold(
+        topBar = {
+            OpenJumpTopAppBar(
+                title = group.group.name,
+                onNavigationClick = onBack,
+                navigationContentDescription = stringResource(R.string.common_back),
+                actions = {
+                    if (group.group.archivedAt == null) {
+                        Box {
+                            val moreDescription = stringResource(R.string.encoder_reference_more_options)
+                            IconButton(
+                                onClick = { showOverflowMenu = true },
+                                modifier = Modifier.semantics { contentDescription = moreDescription },
+                            ) {
+                                GroupOverflowDotsIcon()
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            stringResource(R.string.group_archive),
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        confirmArchive = true
+                                    },
+                                )
+                            }
+                        }
+                    }
+                },
+            )
+        },
+        bottomBar = {
+            Surface(modifier = Modifier.fillMaxWidth(), tonalElevation = 3.dp) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
+                    ) {
+                        if (group.group.archivedAt != null) {
+                            Button(
+                                onClick = { viewModel.restore(groupId) },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                            ) { Text(stringResource(R.string.group_restore)) }
+                        } else {
+                            Button(
+                                onClick = { onTesting(groupId) },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                            ) { Text(stringResource(R.string.testing_create)) }
+                        }
+                    }
+                }
+            }
+        },
+    ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).padding(horizontal = Spacing.screenHorizontal)) {
-            Text(group.group.notes.orEmpty(), color = androidx.compose.material3.MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(stringResource(R.string.group_members), style = OpenJumpTypes.SectionTitle, modifier = Modifier.padding(top = Spacing.lg, bottom = Spacing.sm))
+            if (!group.group.notes.isNullOrBlank()) {
+                Text(
+                    group.group.notes,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = Spacing.sm),
+                )
+            }
+            Text(stringResource(R.string.group_members), style = OpenJumpTypes.SectionTitle, modifier = Modifier.padding(top = Spacing.md, bottom = Spacing.sm))
             if (group.members.isEmpty()) {
                 Text(stringResource(R.string.group_no_members))
             } else {
@@ -320,12 +518,20 @@ fun GroupDetailScreen(
                     }
                 }
             }
-            if (group.group.archivedAt != null) {
-                Button(onClick = { viewModel.restore(groupId) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(stringResource(R.string.group_restore)) }
-            } else {
-                OutlinedButton(onClick = { onTesting(groupId) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(stringResource(R.string.testing_create)) }
-                OutlinedButton(onClick = { viewModel.archive(groupId) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text(stringResource(R.string.group_archive)) }
-            }
         }
+    }
+}
+
+@Composable
+private fun GroupOverflowDotsIcon() {
+    val color = LocalContentColor.current
+    Canvas(modifier = Modifier.size(20.dp)) {
+        val radius = 2.dp.toPx()
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val step = 6.dp.toPx()
+        drawCircle(color = color, radius = radius, center = Offset(cx, cy - step))
+        drawCircle(color = color, radius = radius, center = Offset(cx, cy))
+        drawCircle(color = color, radius = radius, center = Offset(cx, cy + step))
     }
 }

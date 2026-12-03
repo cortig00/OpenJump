@@ -50,14 +50,19 @@ class VideoTrackingFrameSource(
         coroutineContext.ensureActive()
         val decoder = decoder()
         val bitmap = performanceProfiler.measure(TrackingPerformanceProfiler.Stage.DECODE) {
+            var decoded: Bitmap? = null
             if (Build.VERSION.SDK_INT >= 28 && retrieverFrameCount(decoder) == frameCount) {
                 performanceProfiler.count(TrackingPerformanceProfiler.Metric.INDEXED_SINGLE_ATTEMPTS)
-                frameAtIndex(decoder, index)
-            } else {
-                frameAtTime(decoder, this@VideoTrackingFrameSource.index.timeOf(index)).also { decoded ->
-                    if (decoded != null) performanceProfiler.count(TrackingPerformanceProfiler.Metric.DECODE_FALLBACK_FRAMES)
-                }
+                decoded = runCatching { frameAtIndex(decoder, index) }.getOrNull()
+                    ?: runCatching { frameAtIndexUnconstrained(decoder, index) }.getOrNull()
             }
+            if (decoded == null) {
+                val targetTimeUs = this@VideoTrackingFrameSource.index.timeOf(index)
+                decoded = runCatching { frameAtTime(decoder, targetTimeUs) }.getOrNull()
+                    ?: runCatching { decoder.getFrameAtTime(targetTimeUs, MediaMetadataRetriever.OPTION_CLOSEST) }.getOrNull()
+                if (decoded != null) performanceProfiler.count(TrackingPerformanceProfiler.Metric.DECODE_FALLBACK_FRAMES)
+            }
+            decoded
         } ?: error("No se pudo decodificar el frame ${index + 1}.")
         try {
             coroutineContext.ensureActive()
@@ -167,7 +172,23 @@ class VideoTrackingFrameSource(
     private fun decoder(): MediaMetadataRetriever = retriever ?: performanceProfiler.measureDetailed(
         TrackingPerformanceProfiler.Stage.DECODER_PREPARE,
     ) {
-        MediaMetadataRetriever().also { it.setDataSource(context, uri) }
+        val mmr = MediaMetadataRetriever()
+        try {
+            var fdSucceeded = false
+            runCatching {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                    mmr.setDataSource(pfd.fileDescriptor)
+                    fdSucceeded = true
+                }
+            }
+            if (!fdSucceeded) {
+                mmr.setDataSource(context, uri)
+            }
+            mmr
+        } catch (error: Throwable) {
+            runCatching { mmr.release() }
+            throw error
+        }
     }.also { retriever = it }
 
     private fun retrieverFrameCount(decoder: MediaMetadataRetriever): Int? =
@@ -182,6 +203,10 @@ class VideoTrackingFrameSource(
     @androidx.annotation.RequiresApi(28)
     private fun frameAtIndex(decoder: MediaMetadataRetriever, frameIndex: Int): Bitmap? =
         decoder.getFrameAtIndex(frameIndex, bitmapParams())
+
+    @androidx.annotation.RequiresApi(28)
+    private fun frameAtIndexUnconstrained(decoder: MediaMetadataRetriever, frameIndex: Int): Bitmap? =
+        decoder.getFrameAtIndex(frameIndex)
 
     @androidx.annotation.RequiresApi(28)
     private fun framesAtIndex(
@@ -261,5 +286,6 @@ class VideoTrackingFrameSource(
             sourceHeight = bitmap.height,
             rotationDegrees = rotationDegrees,
             maximumDimension = maximumTrackingDimension,
+            antiAlias = true,
         ) { y, row -> bitmap.getPixels(row, 0, bitmap.width, 0, y, bitmap.width, 1) }
 }

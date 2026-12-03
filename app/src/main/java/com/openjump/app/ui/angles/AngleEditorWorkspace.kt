@@ -1,29 +1,43 @@
 package com.openjump.app.ui.angles
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -38,14 +52,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -56,18 +74,23 @@ import com.openjump.app.angles.AngleEditorState
 import com.openjump.app.angles.AngleFrameConfirmation
 import com.openjump.app.angles.AngleFrameId
 import com.openjump.app.angles.AngleMarker
+import com.openjump.app.angles.AngleMeasurement
 import com.openjump.app.angles.AnglePoint
 import com.openjump.app.ui.Formatting
 import com.openjump.app.ui.components.OpenJumpTopAppBar
+import com.openjump.app.ui.components.VideoSourceInfoAction
 import com.openjump.app.ui.currentAppLocale
 import com.openjump.app.ui.selector.AnalysisVideoSurface
 import com.openjump.app.ui.selector.CropViewportState
+import com.openjump.app.ui.selector.FloatingVideoTransportOverlay
 import com.openjump.app.ui.selector.MIN_CROP_ZOOM
 import com.openjump.app.ui.selector.SportsTimeline
+import com.openjump.app.ui.selector.TimelineMarker
 import com.openjump.app.ui.selector.ViewportSize
 import com.openjump.app.ui.selector.VideoCoordinateMapper
 import com.openjump.app.ui.selector.VideoScaleMode
-import com.openjump.app.ui.selector.VideoTransportControls
+import com.openjump.app.ui.theme.DarkPrimary
+import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
 import java.text.NumberFormat
 
@@ -133,6 +156,8 @@ internal fun AngleEditorWorkspace(
     val displayState by viewModel.displayState.collectAsStateWithLifecycle()
     val player by viewModel.player.collectAsStateWithLifecycle()
     val videoGeometry by viewModel.videoGeometry.collectAsStateWithLifecycle()
+    val videoFrameIndex by viewModel.videoFrameIndex.collectAsStateWithLifecycle()
+    val videoUri by viewModel.videoUri.collectAsStateWithLifecycle()
 
     val videoReady = videoState is AngleVideoState.Ready
     val saving = saveState is AngleMultiFrameSaveState.Saving
@@ -487,6 +512,10 @@ internal fun AngleEditorWorkspace(
                     onNavigationClick = { if (!saving) onCloseRequest() },
                     navigationContentDescription = stringResource(R.string.angle_workspace_close),
                     actions = {
+                        VideoSourceInfoAction(
+                            videoUri = videoUri,
+                            index = videoFrameIndex,
+                        )
                         TextButton(
                             onClick = { fullscreen = true },
                             modifier = Modifier
@@ -542,6 +571,7 @@ internal fun AngleEditorWorkspace(
                                 mapperProvider = { sourceMapper },
                                 interactionKey = viewModel,
                                 enabled = true,
+                                allowSingleFingerPan = sourceCrop.zoom > MIN_CROP_ZOOM + 1e-3,
                                 onFramingGesture = { centroid, zoomChange, panDx, panDy ->
                                     sourceMapper?.let { current ->
                                         updateCrop(
@@ -556,8 +586,29 @@ internal fun AngleEditorWorkspace(
                             videoSurface()
                         }
                     }
-                    // Source HUD: zoom± y reset accesibles con objetivos de 48dp. Solo sobre el
-                    // vídeo en directo; la foto usa el encuadre de su inspector.
+                    if (!videoReady && !videoFailed) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .background(Color.Black.copy(alpha = 0.65f), ShapeTokens.medium)
+                                .padding(horizontal = Spacing.lg, vertical = Spacing.md),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(28.dp),
+                                strokeWidth = 3.dp,
+                                color = Color.White,
+                            )
+                            Text(
+                                text = stringResource(R.string.angle_video_preparing),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White,
+                            )
+                        }
+                    }
+                    // Source HUD: zoom± y reset compactos con iconos y objetivos de 48dp.
+                    // En fullscreen live video se alinea a TopCenter para no solapar con Salir/Medir.
                     AngleSourceZoomControls(
                         zoom = sourceCrop.zoom,
                         onZoomIn = {
@@ -568,27 +619,39 @@ internal fun AngleEditorWorkspace(
                         },
                         onReset = { updateCrop(angleWorkspaceResetCrop) },
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
+                            .align(if (fullscreen) Alignment.TopCenter else Alignment.TopEnd)
+                            .then(if (fullscreen) Modifier.statusBarsPadding() else Modifier)
                             .padding(Spacing.sm),
                     )
-                    // HUD del visor: solo sobre el vídeo en directo. Una foto congelada no tiene
-                    // play/paso/búsqueda porque no hay reproducción que controlar.
+                    // HUD del visor: transporte flotante cristal + timeline con PTS en ms y marcadores
+                    // de los fotogramas ya capturados.
+                    val capturedMarkers = remember(frames) {
+                        frames.mapIndexed { idx, frame ->
+                            TimelineMarker(
+                                ptsUs = frame.anchor.sourcePtsUs,
+                                label = "#${idx + 1}",
+                                color = if (frame.hasCompleteMeasurement) DarkPrimary else Color.White,
+                            )
+                        }
+                    }
                     Column(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .background(Color.Black.copy(alpha = 0.55f))
-                            .padding(bottom = Spacing.xs),
+                            .then(if (fullscreen) Modifier.navigationBarsPadding() else Modifier)
+                            .background(Color.Black.copy(alpha = 0.45f))
+                            .padding(top = Spacing.xs, bottom = Spacing.xs),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
                     ) {
-                        VideoTransportControls(
+                        FloatingVideoTransportOverlay(
                             isPlaying = displayState.isPlaying,
                             enabled = videoReady && !saving,
                             onPreviousFrame = { viewModel.stepFrames(-1) },
                             onTogglePlayback = { viewModel.togglePlayback() },
                             onNextFrame = { viewModel.stepFrames(1) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = Spacing.xs),
+                            fps = videoFrameIndex?.detectedFps?.takeIf { it > 0 }?.toDouble(),
+                            onStepFrames = { delta -> viewModel.stepFrames(delta) },
                         )
                         if (timeline != null) {
                             SportsTimeline(
@@ -596,14 +659,14 @@ internal fun AngleEditorWorkspace(
                                 selectedIndex = displayState.renderedIndex
                                     ?: displayState.requestedIndex,
                                 enabled = videoReady && !saving,
-                                markers = emptyList(),
+                                markers = capturedMarkers,
                                 onPreviewFrame = {},
                                 onScrubStart = { viewModel.beginScrubbing() },
                                 onScrubToFrame = { index -> viewModel.scrubToFrame(index) },
                                 onScrubEnd = { viewModel.endScrubbing() },
-                                // Tiempo REAL renderizado por el visor; sin FPS ni objetivo fingido.
+                                // Tiempo REAL renderizado por el visor en milisegundos.
                                 selectedTimeLabel = displayState.renderedPtsUs
-                                    ?.let { Formatting.usToClock(it) } ?: "--",
+                                    ?.let { Formatting.usToClockMs(it) } ?: "--",
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = Spacing.screenHorizontal)
@@ -715,6 +778,23 @@ internal fun AngleEditorWorkspace(
                     } else {
                         frozenCanvas()
                     }
+                    if (activeCanEdit && openLease != null) {
+                        AngleSourceZoomControls(
+                            zoom = activeCrop.zoom,
+                            onZoomIn = {
+                                updateCrop(angleWorkspaceNextCrop(activeCrop, zoomIn = true))
+                            },
+                            onZoomOut = {
+                                updateCrop(angleWorkspaceNextCrop(activeCrop, zoomIn = false))
+                            },
+                            onReset = { updateCrop(angleWorkspaceResetCrop) },
+                            enabled = !saving,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .then(if (fullscreen) Modifier.statusBarsPadding() else Modifier)
+                                .padding(Spacing.sm),
+                        )
+                    }
                 }
                     }
                 }
@@ -750,15 +830,90 @@ internal fun AngleEditorWorkspace(
                         modifier = controlsModifier,
                         verticalArrangement = Arrangement.spacedBy(Spacing.xs),
                     ) {
-            if (framesExist && saveState !is AngleMultiFrameSaveState.Saved) {
-                Text(
-                    text = stringResource(R.string.angle_workspace_unsaved),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+            // Guía de colocación A/B/C visible ARRIBA (junto a la foto), con descarte rápido del
+            // borrador parcial A/B sin obligar a abrir el inspector modal.
+            if (activeFrameId != null && overlayMode == AngleOverlayMode.PLACEMENT) {
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = Spacing.screenHorizontal),
-                )
+                        .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.xs),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(
+                            R.string.angle_workspace_guidance,
+                            nextDraftMarker(draftPoints.size).name,
+                        ),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag(ANGLE_WORKSPACE_GUIDANCE_TAG),
+                    )
+                    if (draftPoints.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                geometryTarget()?.let {
+                                    if (applied(viewModel.cancelMultiFrameDraft(it), it)) {
+                                        addingAngle = false
+                                    }
+                                }
+                            },
+                            enabled = activeCanEdit && !saving && !workspaceGestureBusy,
+                            modifier = Modifier.heightIn(min = Spacing.xxxl),
+                        ) {
+                            Text(
+                                stringResource(R.string.angle_workspace_inspector_discard_draft),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                }
+            }
+            // Tira horizontal de ángulos medidos en el fotograma actual: color + nombre + grados,
+            // seleccionables directamente sin tener que abrir «Precisión».
+            val frameAngles = editorState?.angles.orEmpty()
+            if (activeFrameId != null && frameAngles.isNotEmpty()) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = Spacing.screenHorizontal),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                ) {
+                    items(frameAngles, key = { it.id.value }) { angle ->
+                        val isSelected = angle.id == editorState?.selectedAngleId
+                        val degrees = (angle.measurement as? AngleMeasurement.Measured)?.degrees
+                        FilterChip(
+                            selected = isSelected,
+                            enabled = activeCanEdit && !saving && !workspaceGestureBusy && angle.visible,
+                            onClick = {
+                                geometryTarget()?.let { target ->
+                                    val result = viewModel.selectMultiFrameAngle(target, angle.id)
+                                    if (result is AngleMultiFrameResult.Applied) addingAngle = false
+                                    report(result)
+                                }
+                            },
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .background(Color(angle.colorArgb), CircleShape),
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = if (degrees != null) {
+                                        "${angle.name} · ${formatDegrees(degrees)}"
+                                    } else {
+                                        angle.name
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                        )
+                    }
+                }
             }
             // --- acciones: una CTA primaria contextual y secundarias compactas ------------------
             Column(
@@ -768,24 +923,32 @@ internal fun AngleEditorWorkspace(
                 verticalArrangement = Arrangement.spacedBy(Spacing.xs),
             ) {
                 if (activeFrameId != null) {
-                    // Dos secundarias con objetivo cómodo y wrapping + acciones raras en overflow.
-                    // Ya NO hay una fila de tres TextButton estrechos.
                     val moreActionsLabel = stringResource(R.string.angle_workspace_more_actions)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        TextButton(
-                            onClick = { if (!saving && !workspaceGestureBusyNow()) addingAngle = true },
+                        FilterChip(
+                            selected = addingAngle,
+                            onClick = {
+                                if (!saving && !workspaceGestureBusyNow()) {
+                                    addingAngle = !addingAngle
+                                }
+                            },
                             enabled = activeCanEdit && !saving && !workspaceGestureBusy,
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = Spacing.xxxl)
                                 .testTag(ANGLE_WORKSPACE_ADD_ANGLE_TAG),
-                        ) {
-                            Text(stringResource(R.string.angle_workspace_add_angle))
-                        }
+                            label = {
+                                Text(
+                                    stringResource(R.string.angle_workspace_add_angle),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                        )
                         TextButton(
                             onClick = { openPrecision() },
                             enabled = activeCanEdit && !saving && openLease != null &&
@@ -798,9 +961,6 @@ internal fun AngleEditorWorkspace(
                             Text(stringResource(R.string.angle_workspace_precision))
                         }
                         Box {
-                            // Overflow compacto 48dp con la MISMA etiqueta/CD: a fontScale 1.5 la
-                            // fila de tres textos largos desbordaba; el icono no recorta la acción.
-                            // Sin nueva dependencia de icons: glifo vertical con CD localizada.
                             IconButton(
                                 onClick = { overflowOpen = true },
                                 enabled = !saving,
@@ -810,10 +970,7 @@ internal fun AngleEditorWorkspace(
                                         contentDescription = moreActionsLabel
                                     },
                             ) {
-                                Text(
-                                    text = "\u22EE",
-                                    style = MaterialTheme.typography.titleLarge,
-                                )
+                                WorkspaceOverflowDotsIcon()
                             }
                             DropdownMenu(
                                 expanded = overflowOpen,
@@ -821,7 +978,10 @@ internal fun AngleEditorWorkspace(
                             ) {
                                 DropdownMenuItem(
                                     text = {
-                                        Text(stringResource(R.string.angle_workspace_remove_frame))
+                                        Text(
+                                            stringResource(R.string.angle_workspace_remove_frame),
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
                                     },
                                     onClick = {
                                         removeRequested = activeFrameId
@@ -845,6 +1005,13 @@ internal fun AngleEditorWorkspace(
                             .fillMaxWidth()
                             .heightIn(min = Spacing.xxxl),
                     ) {
+                        if (saving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(Modifier.width(Spacing.sm))
+                        }
                         Text(stringResource(R.string.angle_workspace_save))
                     }
                 }
@@ -860,7 +1027,19 @@ internal fun AngleEditorWorkspace(
                             .heightIn(min = Spacing.xxxl)
                             .testTag(ANGLE_WORKSPACE_SAVE_TAG),
                     ) {
-                        Text(stringResource(R.string.angle_workspace_save))
+                        if (saving) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                            Spacer(Modifier.width(Spacing.sm))
+                        }
+                        Text(
+                            stringResource(
+                                if (saving) R.string.common_saving else R.string.angle_workspace_save,
+                            ),
+                        )
                     }
                 } else {
                     // Vídeo: la CTA primaria es Medir el fotograma pausado.
@@ -875,6 +1054,16 @@ internal fun AngleEditorWorkspace(
                         Text(stringResource(R.string.angle_workspace_capture))
                     }
                 }
+            }
+            if (framesExist && saveState !is AngleMultiFrameSaveState.Saved) {
+                Text(
+                    text = stringResource(R.string.angle_workspace_unsaved),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = Spacing.screenHorizontal),
+                )
             }
             // --- estado visible (vídeo, preparación, captura, fase, guardado) -------------------
             Column(
@@ -945,16 +1134,6 @@ internal fun AngleEditorWorkspace(
                         text = it,
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (activeFrameId != null && overlayMode == AngleOverlayMode.PLACEMENT) {
-                    Text(
-                        text = stringResource(
-                            R.string.angle_workspace_guidance,
-                            nextDraftMarker(draftPoints.size).name,
-                        ),
-                        style = MaterialTheme.typography.titleMedium,
-                        modifier = Modifier.testTag(ANGLE_WORKSPACE_GUIDANCE_TAG),
                     )
                 }
                 sessionCaptureFailure?.let { failure ->
@@ -1032,46 +1211,59 @@ internal fun AngleEditorWorkspace(
                     filmstrip = filmstripStage,
                     controls = controlsStage,
                 ) {
-                    // Fullscreen: TODO el viewport para la media y chrome superpuesto. Salir siempre
-                    // visible >=48dp y una acción esencial real (medir/guardar/precisión).
+                    // Fullscreen: TODO el viewport para la media y chrome superpuesto SIN solapar
+                    // el transporte/timeline del vídeo (en vídeo vivo Medir va arriba a la derecha;
+                    // en foto congelada Guardar y Precisión van abajo con navigationBarsPadding).
                     Box(modifier = Modifier.fillMaxSize()) {
-                        TextButton(
-                            onClick = { fullscreen = false },
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.65f),
+                            shape = ShapeTokens.full,
                             modifier = Modifier
                                 .align(Alignment.TopStart)
                                 .statusBarsPadding()
-                                .padding(Spacing.sm)
-                                .heightIn(min = Spacing.xxxl)
-                                .testTag(ANGLE_WORKSPACE_EXIT_FULLSCREEN_TAG),
-                        ) {
-                            Text(stringResource(R.string.angle_workspace_exit_fullscreen))
-                        }
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth()
-                                .background(Color.Black.copy(alpha = 0.55f))
                                 .padding(Spacing.sm),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(Spacing.sm),
                         ) {
-                            if (activeFrameId == null) {
-                                Button(
-                                    onClick = { performCapture() },
-                                    enabled = captureEnabled && !workspaceGestureBusy,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = Spacing.xxxl),
-                                ) {
-                                    Text(stringResource(R.string.angle_workspace_capture))
-                                }
-                            } else {
+                            TextButton(
+                                onClick = { fullscreen = false },
+                                modifier = Modifier
+                                    .heightIn(min = Spacing.xxxl)
+                                    .testTag(ANGLE_WORKSPACE_EXIT_FULLSCREEN_TAG),
+                            ) {
+                                Text(
+                                    stringResource(R.string.angle_workspace_exit_fullscreen),
+                                    color = Color.White,
+                                )
+                            }
+                        }
+                        if (activeFrameId == null) {
+                            Button(
+                                onClick = { performCapture() },
+                                enabled = captureEnabled && !workspaceGestureBusy,
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .statusBarsPadding()
+                                    .padding(Spacing.sm)
+                                    .heightIn(min = Spacing.xxxl),
+                            ) {
+                                Text(stringResource(R.string.angle_workspace_capture))
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .background(Color.Black.copy(alpha = 0.6f))
+                                    .navigationBarsPadding()
+                                    .padding(horizontal = Spacing.sm, vertical = Spacing.xs),
+                                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Button(
                                     onClick = { requestSave() },
                                     enabled = saveAvailability ==
                                         AngleMultiFrameSaveAvailability.Ready && !workspaceGestureBusy,
                                     modifier = Modifier
-                                        .fillMaxWidth()
+                                        .weight(1f)
                                         .heightIn(min = Spacing.xxxl),
                                 ) {
                                     Text(stringResource(R.string.angle_workspace_save))
@@ -1082,7 +1274,10 @@ internal fun AngleEditorWorkspace(
                                         !workspaceGestureBusy,
                                     modifier = Modifier.heightIn(min = Spacing.xxxl),
                                 ) {
-                                    Text(stringResource(R.string.angle_workspace_precision))
+                                    Text(
+                                        stringResource(R.string.angle_workspace_precision),
+                                        color = Color.White,
+                                    )
                                 }
                             }
                         }
@@ -1221,9 +1416,8 @@ internal fun AngleEditorWorkspace(
 
 
 /**
- * Controles reales de encuadre de la fuente (vídeo): zoom relativo ± y reset 1x.
- * Objetivos ≥48dp y etiquetas de contenido; no son un panel placebo: cada uno muta el
- * [CropViewportState] que alimenta al mapper compartido.
+ * Controles reales de encuadre (vídeo y foto congelada): iconos compactos de zoom ±, valor
+ * actual y reset 1× con objetivos ≥48dp y etiquetas accesibles localizadas.
  */
 @Composable
 internal fun AngleSourceZoomControls(
@@ -1235,49 +1429,96 @@ internal fun AngleSourceZoomControls(
     enabled: Boolean = true,
     resetEnabled: Boolean = true,
 ) {
+    val enabledContent = Color.White
+    val disabledContent = Color.White.copy(alpha = 0.42f)
+    val zoomedIn = zoom > MIN_CROP_ZOOM + 1e-3
+    val canZoomOut = enabled && zoom > MIN_CROP_ZOOM
+    val canZoomIn = enabled && zoom < com.openjump.app.ui.selector.MAX_CROP_ZOOM
+    val canReset = enabled && resetEnabled
+    val zoomOutDesc = stringResource(R.string.angle_workspace_zoom_out)
+    val zoomInDesc = stringResource(R.string.angle_workspace_zoom_in)
+    val zoomResetDesc = stringResource(R.string.angle_workspace_zoom_reset)
     Row(
         modifier = modifier
-            .background(Color.Black.copy(alpha = 0.55f))
+            .background(Color(0xFF141916).copy(alpha = 0.84f), CircleShape)
+            .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape)
             .padding(horizontal = Spacing.xs),
-        horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TextButton(
+        IconButton(
             onClick = onZoomOut,
-            enabled = enabled && zoom > MIN_CROP_ZOOM,
+            enabled = canZoomOut,
             modifier = Modifier
-                .heightIn(min = Spacing.xxxl)
+                .size(48.dp)
                 .testTag(ANGLE_WORKSPACE_SOURCE_ZOOM_OUT_TAG),
         ) {
-            Text(stringResource(R.string.angle_workspace_zoom_out))
+            Icon(
+                painter = painterResource(R.drawable.ic_angle_zoom_out),
+                contentDescription = zoomOutDesc,
+                tint = if (canZoomOut) enabledContent else disabledContent,
+                modifier = Modifier.size(20.dp),
+            )
         }
         Text(
             text = stringResource(
                 R.string.angle_workspace_zoom_value,
                 NumberFormat.getNumberInstance(currentAppLocale()).apply {
-                    maximumFractionDigits = 2
+                    maximumFractionDigits = 1
                 }.format(zoom),
             ),
-            style = MaterialTheme.typography.labelMedium,
-            color = Color.White,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = FontWeight.SemiBold,
+                fontFeatureSettings = "tnum",
+            ),
+            color = when {
+                !enabled -> disabledContent
+                zoomedIn -> DarkPrimary
+                else -> Color.White
+            },
+            modifier = Modifier.padding(horizontal = 2.dp),
         )
-        TextButton(
+        IconButton(
             onClick = onZoomIn,
-            enabled = enabled && zoom < com.openjump.app.ui.selector.MAX_CROP_ZOOM,
+            enabled = canZoomIn,
             modifier = Modifier
-                .heightIn(min = Spacing.xxxl)
+                .size(48.dp)
                 .testTag(ANGLE_WORKSPACE_SOURCE_ZOOM_IN_TAG),
         ) {
-            Text(stringResource(R.string.angle_workspace_zoom_in))
+            Icon(
+                painter = painterResource(R.drawable.ic_angle_zoom_in),
+                contentDescription = zoomInDesc,
+                tint = if (canZoomIn) enabledContent else disabledContent,
+                modifier = Modifier.size(20.dp),
+            )
         }
-        TextButton(
+        IconButton(
             onClick = onReset,
-            enabled = enabled && resetEnabled,
+            enabled = canReset,
             modifier = Modifier
-                .heightIn(min = Spacing.xxxl)
+                .size(48.dp)
                 .testTag(ANGLE_WORKSPACE_SOURCE_ZOOM_RESET_TAG),
         ) {
-            Text(stringResource(R.string.angle_workspace_zoom_reset))
+            Icon(
+                painter = painterResource(R.drawable.ic_angle_collapse),
+                contentDescription = zoomResetDesc,
+                tint = if (canReset) enabledContent else disabledContent,
+                modifier = Modifier.size(20.dp),
+            )
         }
+    }
+}
+
+@Composable
+private fun WorkspaceOverflowDotsIcon() {
+    val color = LocalContentColor.current
+    Canvas(modifier = Modifier.size(20.dp)) {
+        val radius = 2.dp.toPx()
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val step = 6.dp.toPx()
+        drawCircle(color = color, radius = radius, center = Offset(cx, cy - step))
+        drawCircle(color = color, radius = radius, center = Offset(cx, cy))
+        drawCircle(color = color, radius = radius, center = Offset(cx, cy + step))
     }
 }

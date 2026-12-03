@@ -1,5 +1,6 @@
 package com.openjump.app.data.angles
 
+import android.os.Build
 import android.os.StatFs
 import android.system.ErrnoException
 import android.system.Os
@@ -168,7 +169,7 @@ class AndroidAngleImageFileIo : AngleImageFileIo {
         val descriptor = try {
             Os.open(
                 directory.path,
-                OsConstants.O_RDONLY or O_DIRECTORY or O_CLOEXEC,
+                OsConstants.O_RDONLY or oDirectoryFlag() or O_CLOEXEC,
                 0,
             )
         } catch (error: ErrnoException) {
@@ -254,13 +255,17 @@ class AndroidAngleImageFileIo : AngleImageFileIo {
 
     private companion object {
         /**
-         * `O_DIRECTORY` de Linux (`0200000`). No está expuesto en `android.system.OsConstants`
-         * público, igual que otros errnos de [AngleImageErrno]: se declara aquí con su valor
-         * genérico de Linux, el único que usan todas las ABI de Android. Abrir el directorio con
-         * este flag falla si la ruta no es un directorio real, de modo que el `fsync` no puede
-         * aplicarse a otra cosa.
+         * `O_DIRECTORY` de Linux. No está expuesto en `android.system.OsConstants` público y su
+         * valor **depende de la ABI**:
+         * - En ARM (`armeabi-v7a`) y ARM64 (`arm64-v8a`), `arch/arm{,64}/include/uapi/asm/fcntl.h`
+         *   define `O_DIRECTORY = 040000` (`0x4000`), mientras que `0x10000` es `O_DIRECT` (que
+         *   hace fallar `open(2)` sobre directorios con `EINVAL`!).
+         * - En x86, x86_64 y riscv64 (`asm-generic/fcntl.h`), `O_DIRECTORY = 0200000` (`0x10000`).
          */
-        const val O_DIRECTORY: Int = 0x10000
+        const val O_DIRECTORY_ARM: Int = 0x4000
+        const val O_DIRECTORY_GENERIC: Int = 0x10000
+
+        fun oDirectoryFlag(): Int = linuxODirectoryFlag(Build.SUPPORTED_ABIS.firstOrNull())
 
         /**
          * `O_CLOEXEC` de Linux (`02000000`, es decir `0x80000`).
@@ -269,8 +274,8 @@ class AndroidAngleImageFileIo : AngleImageFileIo {
          * mantiene `minSdk 26`. En un dispositivo API 26 el campo sí existe en el runtime
          * (`OsConstants` lo declara en AOSP como `@hide`), pero al no formar parte de la API
          * pública de 26 no se puede referenciar compilando contra ese SDK. Por eso se declara aquí
-         * el literal de Linux, igual que [O_DIRECTORY], en lugar de quitar la bandera: el flag se
-         * conserva en todo el rango soportado sin depender de una API de SDK 27.
+         * el literal de Linux en lugar de quitar la bandera: el flag se conserva en todo el rango
+         * soportado sin depender de una API de SDK 27.
          *
          * `O_CLOEXEC` vale `02000000` en el `asm-generic/fcntl.h` que siguen todas las ABI de
          * Android (arm, arm64, x86, x86_64, riscv64): no es un valor que cambie por ABI. El núcleo
@@ -282,3 +287,7 @@ class AndroidAngleImageFileIo : AngleImageFileIo {
         const val O_CLOEXEC: Int = 0x80000
     }
 }
+
+/** Pure ABI lookup for Linux `O_DIRECTORY` so JVM tests can verify ARM/ARM64 vs x86/generic values. */
+internal fun linuxODirectoryFlag(primaryAbi: String?): Int =
+    if (primaryAbi?.startsWith("arm", ignoreCase = true) == true) 0x4000 else 0x10000

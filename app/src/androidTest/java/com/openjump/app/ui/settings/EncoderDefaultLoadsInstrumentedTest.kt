@@ -66,10 +66,14 @@ class EncoderDefaultLoadsInstrumentedTest {
         compose.waitForIdle()
     }
 
-    private fun open(exercise: EncoderExercise = EncoderExercise.BENCH_PRESS) {
+    private fun open(exercise: EncoderExercise = EncoderExercise.BENCH_PRESS, manual: Boolean = true) {
         compose.onNodeWithTag("default-loads-list").performScrollToNode(hasTestTag("default-load-row-${exercise.name}"))
         compose.onNodeWithTag("default-load-row-${exercise.name}").performClick()
-        compose.onNodeWithTag("default-load-input").assertIsDisplayed()
+        compose.onNodeWithTag("weight-ruler-sheet").assertIsDisplayed()
+        if (manual) {
+            compose.onNodeWithTag("weight-ruler-toggle-mode").performClick()
+            compose.onNodeWithTag("default-load-input").assertIsDisplayed()
+        }
     }
 
     private fun replace(value: String) {

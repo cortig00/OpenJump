@@ -70,6 +70,24 @@ class PlateObliqueConfirmPolicyTest {
     }
 
     @Test
+    fun `genuine oblique arc ellipse can be confirmed untouched with warning`() {
+        val arcOblique = obliqueDetection().copy(source = PlateDetectionSource.ARC_ELLIPSE)
+        val proposal = proposalFor(
+            detection = arcOblique,
+            provenance = PlateDetectionSource.ARC_ELLIPSE.name,
+            requiresAdjustment = true,
+            adjusted = false,
+        )
+        assertTrue(isObliquePlateOverrideEligible(proposal))
+        assertTrue(
+            PlateDetectionUiState(
+                phase = PlateDetectionPhase.REVIEW,
+                proposal = proposal,
+            ).canConfirm,
+        )
+    }
+
+    @Test
     fun `accepted untouched detector proposal stays confirmable`() {
         val accepted = obliqueDetection().copy(perspectiveRatio = 0.9, autoCalibrationAccepted = true)
         val proposal = proposalFor(
@@ -253,5 +271,19 @@ class PlateObliqueConfirmPolicyTest {
         )
         assertFalse(isObliquePlateOverrideEligible(proposal))
         assertTrue(committedPlateDetectionForConfirm(proposal) === proposal.originalDetection)
+    }
+
+    @Test
+    fun `oblique perspective degrees reports meaningful tilt only for calibrated oblique range`() {
+        // Near-perpendicular (< ~16 deg) stays quiet
+        assertTrue(obliquePerspectiveDegrees(1.0) == null)
+        assertTrue(obliquePerspectiveDegrees(0.98) == null)
+        // ~30 deg yaw (cos 30° ≈ 0.866)
+        assertTrue(obliquePerspectiveDegrees(0.866) == 30)
+        // ~45 deg tilt (cos 45° ≈ 0.707)
+        assertTrue(obliquePerspectiveDegrees(0.707) == 45)
+        // Degenerate / non-finite / gradient zero
+        assertTrue(obliquePerspectiveDegrees(0.0) == null)
+        assertTrue(obliquePerspectiveDegrees(Double.NaN) == null)
     }
 }

@@ -5,8 +5,8 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -44,14 +44,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -238,12 +240,43 @@ internal fun abEditorVideoToView(view: AbEditorView, point: ImagePoint): ImagePo
     )
 }
 
+/** Touch in viewport px -> clamped presentation coordinates so dragging a point smoothly stays inside the frame. */
+internal fun abEditorClampedViewToVideo(view: AbEditorView, x: Double, y: Double): ImagePoint? {
+    if (!view.zoom.isFinite() || view.zoom < MIN_AB_ZOOM || view.zoom > MAX_AB_ZOOM ||
+        !x.isFinite() || !y.isFinite()
+    ) return null
+    val scale = abEditorFitScale(view)
+    if (scale <= 0.0) return null
+    val centerX = view.viewportWidth / 2.0
+    val centerY = view.viewportHeight / 2.0
+    val fitX = centerX + (x - view.panX - centerX) / view.zoom
+    val fitY = centerY + (y - view.panY - centerY) / view.zoom
+    val (contentWidth, contentHeight) = abEditorContentSize(view)
+    val left = (view.viewportWidth - contentWidth) / 2.0
+    val top = (view.viewportHeight - contentHeight) / 2.0
+    val bitmapX = ((fitX - left) / scale).coerceIn(0.0, view.bitmapWidth.toDouble())
+    val bitmapY = ((fitY - top) / scale).coerceIn(0.0, view.bitmapHeight.toDouble())
+    return ImagePoint(
+        x = bitmapX / view.bitmapWidth * (view.videoWidth - 1.0),
+        y = bitmapY / view.bitmapHeight * (view.videoHeight - 1.0),
+    )
+}
+
 /** Clamps panning so the zoomed frame keeps covering the viewport. */
 internal fun clampAbPan(view: AbEditorView, panX: Double, panY: Double): Pair<Double, Double> {
     val (contentWidth, contentHeight) = abEditorContentSize(view)
     val overflowX = ((contentWidth * view.zoom - view.viewportWidth) / 2.0).coerceAtLeast(0.0)
     val overflowY = ((contentHeight * view.zoom - view.viewportHeight) / 2.0).coerceAtLeast(0.0)
     return panX.coerceIn(-overflowX, overflowX) to panY.coerceIn(-overflowY, overflowY)
+}
+
+/** Pan that centers [target] inside [view] at its current zoom, clamped to image bounds. */
+internal fun abEditorFocusPan(view: AbEditorView, target: ImagePoint): Pair<Double, Double> {
+    val zeroPan = view.copy(panX = 0.0, panY = 0.0)
+    val atZero = abEditorVideoToView(zeroPan, target)
+    val desiredPanX = view.viewportWidth / 2.0 - atZero.x
+    val desiredPanY = view.viewportHeight / 2.0 - atZero.y
+    return clampAbPan(zeroPan, desiredPanX, desiredPanY)
 }
 
 /**
@@ -263,6 +296,7 @@ internal fun EncoderAbPrecisionEditor(
 ) {
     var localA by remember(anchor) { mutableStateOf(initialA) }
     var localB by remember(anchor) { mutableStateOf(initialB) }
+    var draggingPointA by remember(anchor) { mutableStateOf<Boolean?>(null) }
     var zoom by remember(anchor) { mutableStateOf(MIN_AB_ZOOM) }
     val panState = remember(anchor) { mutableStateOf(0.0 to 0.0) }
     var pan by panState
@@ -270,6 +304,8 @@ internal fun EncoderAbPrecisionEditor(
     val image = remember(bitmap) { bitmap.asImageBitmap() }
     val emphasis = OpenJumpTheme.colors.positive
     val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val hitRadiusPx = with(density) { 28.dp.toPx() }
     val labelTextSize = with(density) { 14.sp.toPx() }
     val labelFill = remember(labelTextSize) {
         Paint().apply {
@@ -349,6 +385,13 @@ internal fun EncoderAbPrecisionEditor(
                                 else -> stringResource(R.string.selector_enter_reference_length)
                             }
                             Text(status, style = MaterialTheme.typography.bodySmall)
+                            if (localA != null || localB != null) {
+                                Text(
+                                    stringResource(R.string.encoder_reference_ab_drag_hint),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                         Spacer(Modifier.height(Spacing.md))
                         Button(
@@ -380,7 +423,26 @@ internal fun EncoderAbPrecisionEditor(
                                 FilledTonalIconButton(
                                     modifier = Modifier.size(48.dp).semantics { contentDescription = zoomOutDescription },
                                     colors = encoderToolIconColors(), enabled = zoom > MIN_AB_ZOOM,
-                                    onClick = { zoom = (zoom / 1.5).coerceAtLeast(MIN_AB_ZOOM) },
+                                    onClick = {
+                                        val prevZoom = zoom
+                                        val nextZoom = (zoom / 1.5).coerceAtLeast(MIN_AB_ZOOM)
+                                        if (viewport.width > 0 && viewport.height > 0 && prevZoom > 0.0) {
+                                            val scaleRatio = nextZoom / prevZoom
+                                            val nextView = AbEditorView(
+                                                viewportWidth = viewport.width.toDouble(),
+                                                viewportHeight = viewport.height.toDouble(),
+                                                bitmapWidth = bitmap.width,
+                                                bitmapHeight = bitmap.height,
+                                                videoWidth = anchor.videoWidth,
+                                                videoHeight = anchor.videoHeight,
+                                                zoom = nextZoom,
+                                                panX = 0.0,
+                                                panY = 0.0,
+                                            )
+                                            pan = clampAbPan(nextView, pan.first * scaleRatio, pan.second * scaleRatio)
+                                        }
+                                        zoom = nextZoom
+                                    },
                                 ) { StepSign(false) }
                                 Text(
                                     stringResource(R.string.encoder_reference_zoom_value, zoom),
@@ -390,7 +452,39 @@ internal fun EncoderAbPrecisionEditor(
                                 FilledTonalIconButton(
                                     modifier = Modifier.size(48.dp).semantics { contentDescription = zoomInDescription },
                                     colors = encoderToolIconColors(), enabled = zoom < MAX_AB_ZOOM,
-                                    onClick = { zoom = (zoom * 1.5).coerceAtMost(MAX_AB_ZOOM) },
+                                    onClick = {
+                                        val prevZoom = zoom
+                                        val nextZoom = (zoom * 1.5).coerceAtMost(MAX_AB_ZOOM)
+                                        if (viewport.width > 0 && viewport.height > 0 && prevZoom > 0.0) {
+                                            val nextView = AbEditorView(
+                                                viewportWidth = viewport.width.toDouble(),
+                                                viewportHeight = viewport.height.toDouble(),
+                                                bitmapWidth = bitmap.width,
+                                                bitmapHeight = bitmap.height,
+                                                videoWidth = anchor.videoWidth,
+                                                videoHeight = anchor.videoHeight,
+                                                zoom = nextZoom,
+                                                panX = 0.0,
+                                                panY = 0.0,
+                                            )
+                                            val focus = when {
+                                                localA != null && localB != null -> ImagePoint(
+                                                    (localA!!.x + localB!!.x) / 2.0,
+                                                    (localA!!.y + localB!!.y) / 2.0,
+                                                )
+                                                localA != null -> localA
+                                                localB != null -> localB
+                                                else -> null
+                                            }
+                                            pan = if (prevZoom <= MIN_AB_ZOOM + 1e-6 && focus != null) {
+                                                abEditorFocusPan(nextView, focus)
+                                            } else {
+                                                val scaleRatio = nextZoom / prevZoom
+                                                clampAbPan(nextView, pan.first * scaleRatio, pan.second * scaleRatio)
+                                            }
+                                        }
+                                        zoom = nextZoom
+                                    },
                                 ) { StepSign(true) }
                             }
                         }
@@ -440,9 +534,10 @@ internal fun EncoderAbPrecisionEditor(
                                 Modifier.fillMaxSize()
                                     .pointerInput(viewport.width, viewport.height, bitmap.width, bitmap.height, anchor.videoWidth, anchor.videoHeight, zoom) {
                                         if (viewport.width <= 0 || viewport.height <= 0) return@pointerInput
-                                        detectTapGestures { offset ->
-                                            val curPan = latestPanState.value
-                                            val tapView = AbEditorView(
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(requireUnconsumed = true)
+                                            val curPanAtDown = latestPanState.value
+                                            val downView = AbEditorView(
                                                 viewportWidth = viewport.width.toDouble(),
                                                 viewportHeight = viewport.height.toDouble(),
                                                 bitmapWidth = bitmap.width,
@@ -450,52 +545,88 @@ internal fun EncoderAbPrecisionEditor(
                                                 videoWidth = anchor.videoWidth,
                                                 videoHeight = anchor.videoHeight,
                                                 zoom = zoom,
-                                                panX = curPan.first,
-                                                panY = curPan.second,
+                                                panX = curPanAtDown.first,
+                                                panY = curPanAtDown.second,
                                             )
-                                            abEditorViewToVideo(tapView, offset.x.toDouble(), offset.y.toDouble())
-                                                ?.let { tapped ->
-                                                    val curA = latestLocalAState.value
-                                                    val curB = latestLocalBState.value
-                                                    when {
-                                                        curA == null -> localA = tapped
-                                                        curB == null -> localB = tapped
-                                                        else -> {
-                                                            val distA = hypot(tapped.x - curA.x, tapped.y - curA.y)
-                                                            val distB = hypot(tapped.x - curB.x, tapped.y - curB.y)
-                                                            if (distA <= distB) localA = tapped else localB = tapped
+                                            val aView = latestLocalAState.value?.let { abEditorVideoToView(downView, it) }
+                                            val bView = latestLocalBState.value?.let { abEditorVideoToView(downView, it) }
+                                            val distA = aView?.let { hypot(down.position.x - it.x, down.position.y - it.y) }
+                                            val distB = bView?.let { hypot(down.position.x - it.x, down.position.y - it.y) }
+                                            val grabbedIsA: Boolean? = when {
+                                                distA != null && distA <= hitRadiusPx && (distB == null || distA <= distB) -> true
+                                                distB != null && distB <= hitRadiusPx -> false
+                                                else -> null
+                                            }
+                                            var dragged = false
+                                            var prevPosition = down.position
+                                            while (true) {
+                                                val event = awaitPointerEvent()
+                                                if (event.changes.count { it.pressed } > 1) {
+                                                    draggingPointA = null
+                                                    return@awaitEachGesture
+                                                }
+                                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                                if (!change.pressed) {
+                                                    if (!dragged) {
+                                                        val curPan = latestPanState.value
+                                                        val tapView = downView.copy(panX = curPan.first, panY = curPan.second)
+                                                        abEditorViewToVideo(tapView, down.position.x.toDouble(), down.position.y.toDouble())
+                                                            ?.let { tapped ->
+                                                                val curA = latestLocalAState.value
+                                                                val curB = latestLocalBState.value
+                                                                when {
+                                                                    curA == null -> localA = tapped
+                                                                    curB == null -> localB = tapped
+                                                                    else -> {
+                                                                        val dA = hypot(tapped.x - curA.x, tapped.y - curA.y)
+                                                                        val dB = hypot(tapped.x - curB.x, tapped.y - curB.y)
+                                                                        if (dA <= dB) localA = tapped else localB = tapped
+                                                                    }
+                                                                }
+                                                            }
+                                                    }
+                                                    draggingPointA = null
+                                                    return@awaitEachGesture
+                                                }
+                                                if (!dragged) {
+                                                    val fromDown = change.position - down.position
+                                                    val dist = fromDown.getDistance()
+                                                    if (dist >= viewConfiguration.touchSlop) {
+                                                        dragged = true
+                                                        change.consume()
+                                                        val curPan = latestPanState.value
+                                                        val activeView = downView.copy(panX = curPan.first, panY = curPan.second)
+                                                        if (grabbedIsA != null) {
+                                                            draggingPointA = grabbedIsA
+                                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            abEditorClampedViewToVideo(activeView, change.position.x.toDouble(), change.position.y.toDouble())
+                                                                ?.let { moved -> if (grabbedIsA) localA = moved else localB = moved }
+                                                        } else if (dist > 0f) {
+                                                            val overSlop = fromDown * ((dist - viewConfiguration.touchSlop) / dist)
+                                                            pan = clampAbPan(activeView, curPan.first + overSlop.x, curPan.second + overSlop.y)
                                                         }
+                                                        prevPosition = change.position
+                                                    }
+                                                } else {
+                                                    val delta = change.position - prevPosition
+                                                    prevPosition = change.position
+                                                    change.consume()
+                                                    val curPan = latestPanState.value
+                                                    val activeView = downView.copy(panX = curPan.first, panY = curPan.second)
+                                                    if (grabbedIsA != null) {
+                                                        abEditorClampedViewToVideo(activeView, change.position.x.toDouble(), change.position.y.toDouble())
+                                                            ?.let { moved -> if (grabbedIsA) localA = moved else localB = moved }
+                                                    } else if (delta != Offset.Zero) {
+                                                        pan = clampAbPan(activeView, curPan.first + delta.x, curPan.second + delta.y)
                                                     }
                                                 }
-                                        }
-                                    }
-                                    .pointerInput(viewport.width, viewport.height, bitmap.width, bitmap.height, anchor.videoWidth, anchor.videoHeight, zoom) {
-                                        if (viewport.width <= 0 || viewport.height <= 0) return@pointerInput
-                                        detectDragGestures { change, dragAmount ->
-                                            change.consume()
-                                            val cur = latestPanState.value
-                                            val dragView = AbEditorView(
-                                                viewportWidth = viewport.width.toDouble(),
-                                                viewportHeight = viewport.height.toDouble(),
-                                                bitmapWidth = bitmap.width,
-                                                bitmapHeight = bitmap.height,
-                                                videoWidth = anchor.videoWidth,
-                                                videoHeight = anchor.videoHeight,
-                                                zoom = zoom,
-                                                panX = cur.first,
-                                                panY = cur.second,
-                                            )
-                                            pan = clampAbPan(
-                                                dragView,
-                                                cur.first + dragAmount.x,
-                                                cur.second + dragAmount.y,
-                                            )
+                                            }
+                                            draggingPointA = null
                                         }
                                     },
                             ) {
                                 if (viewState != null) {
                                     val (contentWidth, contentHeight) = abEditorContentSize(viewState)
-                                    val scale = abEditorFitScale(viewState)
                                     val left = (viewState.viewportWidth - contentWidth) / 2.0
                                     val top = (viewState.viewportHeight - contentHeight) / 2.0
                                     val centerX = viewState.viewportWidth / 2.0
@@ -510,31 +641,26 @@ internal fun EncoderAbPrecisionEditor(
                                             (contentHeight * viewState.zoom).toInt(),
                                         ),
                                     )
-                                    // Green A/B mirrors the Encoder overlay; labels carry a
-                                    // halo so they stay legible over bright frames.
-                                    // The shared FIT mapper ignores zoom by design, so this
-                                    // local affine transform stays the only zoom path here.
-                                    // Full-frame green connector between the local pair.
+                                    // Hollow precision A/B reticles mirror the Encoder overlay so
+                                    // the exact anatomical/object pixel stays unobstructed under the finger.
                                     val aViewPoint = localA?.let { abEditorVideoToView(viewState, it) }
                                     val bViewPoint = localB?.let { abEditorVideoToView(viewState, it) }
                                     if (aViewPoint != null && bViewPoint != null) {
-                                        drawLine(
-                                            emphasis,
-                                            Offset(aViewPoint.x.toFloat(), aViewPoint.y.toFloat()),
-                                            Offset(bViewPoint.x.toFloat(), bViewPoint.y.toFloat()),
-                                            strokeWidth = 4f,
-                                        )
+                                        val aOff = Offset(aViewPoint.x.toFloat(), aViewPoint.y.toFloat())
+                                        val bOff = Offset(bViewPoint.x.toFloat(), bViewPoint.y.toFloat())
+                                        drawLine(Color.Black.copy(alpha = 0.55f), aOff, bOff, strokeWidth = 6f, cap = StrokeCap.Round)
+                                        drawLine(emphasis, aOff, bOff, strokeWidth = 3.5f, cap = StrokeCap.Round)
                                     }
                                     listOfNotNull(
-                                        localA?.let { it to "A" },
-                                        localB?.let { it to "B" },
-                                    ).forEach { (source, label) ->
+                                        localA?.let { Triple(true, it, "A") },
+                                        localB?.let { Triple(false, it, "B") },
+                                    ).forEach { (isA, source, label) ->
                                         val viewPoint = abEditorVideoToView(viewState, source)
                                         val center = Offset(viewPoint.x.toFloat(), viewPoint.y.toFloat())
-                                        drawCircle(Color.Black.copy(alpha = 0.75f), 14f, center)
-                                        drawCircle(emphasis, 10f, center)
-                                        drawCircle(Color.White, 10f, center, style = Stroke(2f))
-                                        val labelAt = Offset(center.x, center.y - 30f)
+                                        val activeDrag = draggingPointA == isA
+                                        drawHollowPrecisionReticle(center = center, color = emphasis, activeDrag = activeDrag)
+                                        val labelLift = if (activeDrag) 52f else 34f
+                                        val labelAt = Offset(center.x, center.y - labelLift)
                                         drawContext.canvas.nativeCanvas.drawText(label, labelAt.x, labelAt.y, labelHalo)
                                         drawContext.canvas.nativeCanvas.drawText(label, labelAt.x, labelAt.y, labelFill)
                                     }

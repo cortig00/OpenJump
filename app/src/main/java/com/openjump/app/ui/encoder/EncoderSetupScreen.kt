@@ -4,7 +4,9 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -15,20 +17,19 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -48,15 +49,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
 import com.openjump.app.encoder.EncoderExercise
@@ -69,10 +73,15 @@ import com.openjump.app.ui.UnitAwareNumericInputState
 import com.openjump.app.ui.components.AthleteSelector
 import com.openjump.app.ui.currentAppLocale
 import com.openjump.app.ui.components.OpenJumpTopAppBar
+import com.openjump.app.ui.components.WeightPickerField
+import com.openjump.app.ui.components.WeightRulerPreset
+import com.openjump.app.ui.components.WeightRulerSheet
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
 import com.openjump.app.ui.titleResource
+
+private enum class EncoderHubTab { MEASURE, LVP }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -85,19 +94,30 @@ fun EncoderSetupScreen(
     onAthleteSelected: (Long) -> Unit,
     onImport: (Uri, EncoderSetup, Long) -> Unit,
     onRecord: (EncoderSetup, Long) -> Unit,
+    onLive: ((EncoderSetup, Long) -> Unit)? = null,
     onTryDemoEncoder: ((Long) -> Unit)? = null,
+    onEncoderSessionSelected: ((Long) -> Unit)? = null,
+    initialExercise: EncoderExercise? = null,
     initialDefaultLoadsKg: Map<EncoderExercise, Double>? = null,
 ) {
     val context = LocalContext.current
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
     // Read once for this setup visit, never overwrite a user's session edit on recomposition.
-    val defaultsKg = remember(context, initialDefaultLoadsKg) {
-        initialDefaultLoadsKg ?: EncoderSettings(context).let { settings ->
-            EncoderExercise.entries.associateWith(settings::defaultLoadKg)
+    val encoderSettings = remember(context) { EncoderSettings(context) }
+    val defaultsKg = remember(encoderSettings, initialDefaultLoadsKg) {
+        initialDefaultLoadsKg ?: EncoderExercise.entries.associateWith(encoderSettings::defaultLoadKg)
+    }
+    val resolvedInitialExercise = remember(encoderSettings, initialExercise) {
+        initialExercise ?: encoderSettings.lastExercise
+    }
+    var exerciseName by rememberSaveable { mutableStateOf(resolvedInitialExercise.name) }
+    fun selectExercise(picked: EncoderExercise) {
+        exerciseName = picked.name
+        if (initialExercise == null) {
+            encoderSettings.lastExercise = picked
         }
     }
-    var exerciseName by rememberSaveable { mutableStateOf(EncoderExercise.BENCH_PRESS.name) }
     var loadDrafts by rememberSaveable(stateSaver = EncoderLoadDrafts.Saver) {
         mutableStateOf(EncoderLoadDrafts.initial(defaultsKg, unitSystem, locale))
     }
@@ -194,6 +214,11 @@ fun EncoderSetupScreen(
 
     var showExercisePicker by rememberSaveable { mutableStateOf(false) }
     var showScaleReference by rememberSaveable { mutableStateOf(false) }
+    var showLoadRuler by rememberSaveable { mutableStateOf(false) }
+    var showLvpMethodology by rememberSaveable { mutableStateOf(false) }
+    var activeTabName by rememberSaveable { mutableStateOf(EncoderHubTab.MEASURE.name) }
+    val showLvpTab = onEncoderSessionSelected != null
+    val activeTab = if (showLvpTab) EncoderHubTab.valueOf(activeTabName) else EncoderHubTab.MEASURE
 
     Scaffold(
         topBar = {
@@ -206,55 +231,130 @@ fun EncoderSetupScreen(
                 },
                 navigationContentDescription = stringResource(R.string.common_back),
                 actions = {
-                    TextButton(onClick = {
-                        importViewModel.abandonPendingImport()
-                        startDispatched = false
-                        onHowItWorks()
-                    }) {
-                        Text(stringResource(R.string.encoder_how_it_works))
+                    if (activeTab == EncoderHubTab.LVP) {
+                        IconButton(
+                            onClick = { showLvpMethodology = true },
+                            modifier = Modifier.testTag("lvp-info"),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_info),
+                                contentDescription = stringResource(R.string.lvp_methodology_title),
+                            )
+                        }
+                    } else {
+                        TextButton(onClick = {
+                            importViewModel.abandonPendingImport()
+                            startDispatched = false
+                            onHowItWorks()
+                        }) {
+                            Text(stringResource(R.string.encoder_how_it_works))
+                        }
                     }
                 },
             )
         },
         bottomBar = {
-            Surface(
-                modifier = Modifier.fillMaxWidth().imePadding().navigationBarsPadding()
-                    .testTag("encoder-setup-footer"),
-                color = MaterialTheme.colorScheme.surface,
-            ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+            if (activeTab == EncoderHubTab.MEASURE) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth().imePadding().navigationBarsPadding()
+                        .testTag("encoder-setup-footer"),
+                    color = MaterialTheme.colorScheme.surface,
                 ) {
-                    Button(
-                        onClick = {
-                            setup?.let { setupValue -> setupAthleteId?.let {
-                                startDispatched = true
-                                onRecord(setupValue, it)
-                            } }
-                        },
-                        enabled = canStart,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("encoder-setup-record"),
-                    ) { Text(stringResource(R.string.common_record_camera)) }
-                    OutlinedButton(
-                        onClick = {
-                            val importSetup = setup
-                            val importAthleteId = setupAthleteId
-                            if (!startDispatched && athleteSelected && importSetup != null && importAthleteId != null) {
-                                // Save only primitive request inputs so picker return cannot redirect an
-                                // import to setup values edited while the external activity was open.
-                                nextRequestId += 1L
-                                pickedRequestId = nextRequestId
-                                pickedExerciseName = importSetup.exercise.name
-                                pickedLoadKg = importSetup.loadKg
-                                pickedAthleteId = importAthleteId
-                                startDispatched = true
-                                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                    Column(
+                        modifier = Modifier.padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
+                        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                    ) {
+                        Button(
+                            onClick = {
+                                setup?.let { setupValue -> setupAthleteId?.let {
+                                    startDispatched = true
+                                    onRecord(setupValue, it)
+                                } }
+                            },
+                            enabled = canStart,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("encoder-setup-record"),
+                        ) { Text(stringResource(R.string.common_record_camera)) }
+                        if (onLive != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                            ) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        setup?.let { setupValue -> setupAthleteId?.let {
+                                            startDispatched = true
+                                            onLive(setupValue, it)
+                                        } }
+                                    },
+                                    enabled = canStart,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 52.dp)
+                                        .testTag("encoder-setup-live"),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_live_sensors),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.encoder_live_action),
+                                        modifier = Modifier.padding(start = 6.dp),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        val importSetup = setup
+                                        val importAthleteId = setupAthleteId
+                                        if (!startDispatched && athleteSelected && importSetup != null && importAthleteId != null) {
+                                            // Save only primitive request inputs so picker return cannot redirect an
+                                            // import to setup values edited while the external activity was open.
+                                            nextRequestId += 1L
+                                            pickedRequestId = nextRequestId
+                                            pickedExerciseName = importSetup.exercise.name
+                                            pickedLoadKg = importSetup.loadKg
+                                            pickedAthleteId = importAthleteId
+                                            startDispatched = true
+                                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                                        }
+                                    },
+                                    enabled = canStart,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 52.dp)
+                                        .testTag("encoder-setup-import"),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.common_import_video),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
-                        },
-                        enabled = canStart,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("encoder-setup-import"),
-                    ) { Text(stringResource(R.string.common_import_video)) }
+                        } else {
+                            OutlinedButton(
+                                onClick = {
+                                    val importSetup = setup
+                                    val importAthleteId = setupAthleteId
+                                    if (!startDispatched && athleteSelected && importSetup != null && importAthleteId != null) {
+                                        // Save only primitive request inputs so picker return cannot redirect an
+                                        // import to setup values edited while the external activity was open.
+                                        nextRequestId += 1L
+                                        pickedRequestId = nextRequestId
+                                        pickedExerciseName = importSetup.exercise.name
+                                        pickedLoadKg = importSetup.loadKg
+                                        pickedAthleteId = importAthleteId
+                                        startDispatched = true
+                                        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                                    }
+                                },
+                                enabled = canStart,
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("encoder-setup-import"),
+                            ) { Text(stringResource(R.string.common_import_video)) }
+                        }
+                    }
                 }
             }
         },
@@ -262,149 +362,208 @@ fun EncoderSetupScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .testTag("encoder-setup-content")
-                .padding(horizontal = Spacing.screenHorizontal)
-                .padding(top = Spacing.md, bottom = Spacing.xl),
-            verticalArrangement = Arrangement.spacedBy(Spacing.lg),
+                .padding(padding),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                Text(
-                    stringResource(R.string.encoder_setup_heading),
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.semantics { heading() },
-                )
-                Text(
-                    stringResource(R.string.encoder_setup_intro),
-                    style = OpenJumpTypes.Secondary,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+            if (showLvpTab) {
+                EncoderHubTabSelector(
+                    selected = activeTab,
+                    onSelected = { activeTabName = it.name },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = Spacing.screenHorizontal)
+                        .padding(top = Spacing.sm, bottom = Spacing.xs),
                 )
             }
-            EncoderInfoNote(
-                title = stringResource(R.string.labs_live_warning_title),
-                body = stringResource(R.string.labs_live_warning_body),
-                warning = false,
-            )
-            AthleteSelector(
-                athletes = activeAthletes,
-                selectedAthleteId = setupAthleteId,
-                loading = athletesLoading,
-                compact = true,
-                softSurface = true,
-                modifier = Modifier.testTag("encoder-setup-athlete"),
-                onAthleteSelected = {
-                    setupAthleteId = it
-                    onAthleteSelected(it)
-                },
-            )
-            Surface(
-                onClick = { showExercisePicker = true },
-                modifier = Modifier.fillMaxWidth().testTag("encoder-setup-exercise"),
-                shape = ShapeTokens.medium,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-            ) {
-                Row(
-                    modifier = Modifier.heightIn(min = 64.dp).padding(Spacing.md),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+            if (activeTab == EncoderHubTab.MEASURE) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .testTag("encoder-setup-content")
+                        .padding(horizontal = Spacing.screenHorizontal)
+                        .padding(top = Spacing.md, bottom = Spacing.xl),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.md),
                 ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                        Text(stringResource(R.string.encoder_exercise), style = OpenJumpTypes.Label,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(stringResource(exercise.titleResource()), style = MaterialTheme.typography.titleMedium)
+                    AthleteSelector(
+                        athletes = activeAthletes,
+                        selectedAthleteId = setupAthleteId,
+                        loading = athletesLoading,
+                        compact = true,
+                        softSurface = true,
+                        modifier = Modifier.testTag("encoder-setup-athlete"),
+                        onAthleteSelected = {
+                            setupAthleteId = it
+                            onAthleteSelected(it)
+                        },
+                    )
+                    Surface(
+                        onClick = { showExercisePicker = true },
+                        modifier = Modifier.fillMaxWidth().testTag("encoder-setup-exercise"),
+                        shape = ShapeTokens.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ) {
+                        Row(
+                            modifier = Modifier.heightIn(min = 64.dp).padding(Spacing.md),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                                Text(stringResource(R.string.encoder_exercise), style = OpenJumpTypes.Label,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(stringResource(exercise.titleResource()), style = MaterialTheme.typography.titleMedium)
+                            }
+                            Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
-                    Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-            TextField(
-                value = loadText,
-                onValueChange = { loadDrafts = loadDrafts.edited(exercise, it, unitSystem, locale) },
-                label = {
-                    Text(stringResource(R.string.encoder_total_load))
-                },
-                trailingIcon = {
-                    Text(loadUnit.symbol, style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(end = Spacing.md))
-                },
-                supportingText = {
-                    Text(
-                        when {
+                    WeightPickerField(
+                        label = stringResource(R.string.encoder_total_load),
+                        valueText = loadText,
+                        unitSymbol = loadUnit.symbol,
+                        onClick = { showLoadRuler = true },
+                        supportingText = when {
                             loadInput.requiresReview -> stringResource(R.string.unit_input_review_required)
                             loadInvalid -> stringResource(R.string.unit_input_invalid)
                             exercise == EncoderExercise.PULL_UP -> stringResource(
-                            R.string.encoder_load_help,
-                            MeasurementFormatting.format(0.0, loadQuantity, unitSystem, locale),
-                        )
+                                R.string.encoder_load_help,
+                                MeasurementFormatting.format(0.0, loadQuantity, unitSystem, locale),
+                            )
                             else -> stringResource(R.string.encoder_load_help_loaded)
-                        }
+                        },
+                        isError = loadInput.requiresReview || (loadText.isNotBlank() && !valid),
+                        modifier = Modifier.testTag("encoder-setup-load"),
                     )
-                },
-                isError = loadInput.requiresReview || loadText.isNotBlank() && !valid,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                singleLine = true,
-                shape = ShapeTokens.medium,
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
-                ),
-                modifier = Modifier.fillMaxWidth().testTag("encoder-setup-load"),
-            )
-            Surface(
-                onClick = { showScaleReference = true },
-                modifier = Modifier.fillMaxWidth().testTag("encoder-setup-scale-reference"),
-                shape = ShapeTokens.medium,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-            ) {
-                Row(
-                    modifier = Modifier.heightIn(min = 56.dp).padding(Spacing.md),
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.md),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Icon(painterResource(R.drawable.ic_units), contentDescription = null,
-                        modifier = Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(stringResource(R.string.encoder_scale_reference_title), Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleMedium)
-                    Icon(painterResource(R.drawable.ic_info), contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Surface(
+                        onClick = { showScaleReference = true },
+                        modifier = Modifier.fillMaxWidth().testTag("encoder-setup-scale-reference"),
+                        shape = ShapeTokens.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ) {
+                        Row(
+                            modifier = Modifier.heightIn(min = 56.dp).padding(Spacing.md),
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(painterResource(R.drawable.ic_units), contentDescription = null,
+                                modifier = Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(stringResource(R.string.encoder_scale_reference_title), Modifier.weight(1f),
+                                style = MaterialTheme.typography.titleMedium)
+                            Icon(painterResource(R.drawable.ic_info), contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    if (onTryDemoEncoder != null) {
+                        OutlinedButton(
+                            onClick = {
+                                setupAthleteId?.let { athleteId ->
+                                    if (!startDispatched) {
+                                        onTryDemoEncoder(athleteId)
+                                    }
+                                }
+                            },
+                            enabled = athleteSelected && !startDispatched,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("encoder-setup-demo"),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_encoder),
+                                contentDescription = null,
+                            )
+                            Text(
+                                stringResource(R.string.encoder_try_sample_video),
+                                modifier = Modifier.padding(start = Spacing.sm),
+                            )
+                        }
+                    }
+                    EncoderInfoNote(
+                        title = stringResource(R.string.labs_live_warning_title),
+                        body = stringResource(R.string.labs_live_warning_body),
+                        warning = false,
+                    )
                 }
-            }
-            if (onTryDemoEncoder != null) {
-                OutlinedButton(
-                    onClick = {
-                        setupAthleteId?.let { athleteId ->
-                            if (!startDispatched) {
-                                startDispatched = true
-                                onTryDemoEncoder(athleteId)
+            } else {
+                val activeId = setupAthleteId?.takeIf { athleteSelected }
+                if (activeId != null && onEncoderSessionSelected != null) {
+                    LoadVelocityProfileContent(
+                        athleteId = activeId,
+                        exercise = exercise,
+                        onExerciseSelected = { selectExercise(it) },
+                        onEncoderSessionSelected = onEncoderSessionSelected,
+                        onRecordNewLoad = { picked ->
+                            selectExercise(picked)
+                            activeTabName = EncoderHubTab.MEASURE.name
+                        },
+                        showAthleteHeader = activeAthletes.size <= 1,
+                        topSlot = if (activeAthletes.size > 1) {
+                            {
+                                AthleteSelector(
+                                    athletes = activeAthletes,
+                                    selectedAthleteId = setupAthleteId,
+                                    loading = athletesLoading,
+                                    compact = true,
+                                    softSurface = true,
+                                    onAthleteSelected = {
+                                        setupAthleteId = it
+                                        onAthleteSelected(it)
+                                    },
+                                )
                             }
-                        }
-                    },
-                    enabled = athleteSelected && !startDispatched,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 48.dp)
-                        .testTag("encoder-setup-demo"),
-                ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_encoder),
-                        contentDescription = null,
+                        } else null,
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
                     )
-                    Text(
-                        stringResource(R.string.encoder_try_sample_video),
-                        modifier = Modifier.padding(start = Spacing.sm),
-                    )
+                } else {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.md),
+                        verticalArrangement = Arrangement.spacedBy(Spacing.md),
+                    ) {
+                        AthleteSelector(
+                            athletes = activeAthletes,
+                            selectedAthleteId = setupAthleteId,
+                            loading = athletesLoading,
+                            compact = true,
+                            softSurface = true,
+                            onAthleteSelected = {
+                                setupAthleteId = it
+                                onAthleteSelected(it)
+                            },
+                        )
+                    }
                 }
             }
         }
+    }
+    if (showLvpMethodology) {
+        LvpMethodologyDialog(
+            exercise = exercise,
+            unitProfile = unitSystem,
+            locale = locale,
+            onDismiss = { showLvpMethodology = false },
+        )
     }
     if (showExercisePicker) {
         EncoderExercisePicker(
             exercise = exercise,
             onDismiss = { showExercisePicker = false },
-            onSelected = { exerciseName = it.name; showExercisePicker = false },
+            onSelected = { selectExercise(it); showExercisePicker = false },
+        )
+    }
+    if (showLoadRuler) {
+        WeightRulerSheet(
+            title = stringResource(R.string.encoder_total_load),
+            initialCanonicalKg = load,
+            unitProfile = unitSystem,
+            preset = WeightRulerPreset.BARBELL_LOAD,
+            onDismiss = { showLoadRuler = false },
+            onConfirmCanonicalKg = { canonicalKg ->
+                loadDrafts = loadDrafts.setCanonical(exercise, canonicalKg, unitSystem, locale)
+                showLoadRuler = false
+            },
         )
     }
     if (showScaleReference) {
@@ -420,6 +579,65 @@ fun EncoderSetupScreen(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun EncoderHubTabSelector(
+    selected: EncoderHubTab,
+    onSelected: (EncoderHubTab) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = ShapeTokens.small,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            EncoderHubTab.entries.forEach { tab ->
+                val isSelected = tab == selected
+                val label = stringResource(
+                    if (tab == EncoderHubTab.MEASURE) R.string.encoder_tab_measure else R.string.encoder_tab_lvp,
+                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .clip(ShapeTokens.small)
+                        .background(
+                            if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                        )
+                        .selectable(
+                            selected = isSelected,
+                            role = Role.Tab,
+                            onClick = { onSelected(tab) },
+                        )
+                        .testTag("encoder-hub-tab-${tab.name.lowercase()}")
+                        .padding(horizontal = Spacing.sm),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.onPrimary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
     }
 }
 

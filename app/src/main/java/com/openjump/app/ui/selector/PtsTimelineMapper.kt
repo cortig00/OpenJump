@@ -23,6 +23,8 @@ class PtsTimelineMapper(frameTimesUs: LongArray) {
 
     val frameCount: Int get() = timesUs.size
 
+    fun ptsAtIndex(index: Int): Long = timesUs[index.coerceIn(timesUs.indices)]
+
     fun fractionAtIndex(index: Int): Float = fractionAtPts(timesUs[index.coerceIn(timesUs.indices)])
 
     fun fractionAtPts(ptsUs: Long): Float {

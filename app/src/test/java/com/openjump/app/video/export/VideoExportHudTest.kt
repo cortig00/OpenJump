@@ -1,12 +1,31 @@
 package com.openjump.app.video.export
 
+import com.openjump.app.encoder.EncoderAnalysis
+import com.openjump.app.encoder.EncoderExercise
+import com.openjump.app.encoder.EncoderMetric
+import com.openjump.app.encoder.EncoderMetricKey
+import com.openjump.app.encoder.EncoderMetricUnit
+import com.openjump.app.encoder.EncoderRepetition
 import com.openjump.app.encoder.EncoderSample
+import com.openjump.app.encoder.EncoderSetup
+import com.openjump.app.encoder.MetricCalibrator
+import com.openjump.app.encoder.MetricPoint
+import com.openjump.app.encoder.MetricValidity
+import com.openjump.app.encoder.MovementDirection
+import com.openjump.app.encoder.MovementPhase
 import com.openjump.app.encoder.ObservationKind
+import com.openjump.app.encoder.RepetitionQuality
+import com.openjump.app.encoder.VideoTimingDecision
+import com.openjump.app.encoder.VideoTimingMode
+import com.openjump.app.settings.UnitProfile
 import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.tracking.TrackingStatus
 import com.openjump.app.tracking.VideoPresentationGeometry
+import com.openjump.app.ui.result.JumpResultShareCardData
+import com.openjump.app.ui.result.buildEncoderVideoExportSource
 import com.openjump.app.ui.result.computePreviewTrajectoryScale
 import com.openjump.app.video.VideoFrameIndex
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -165,6 +184,27 @@ class VideoExportHudTest {
         assertEquals(3, rep3.activeRepNumber)
         assertEquals("0.58 m", rep3.secondaryMetrics.last().value)
         assertEquals(summaryMetrics.map { it.label }, rep3.secondaryMetrics.map { it.label })
+    }
+
+    @Test
+    fun `ancla el badge de repeticion al inicio del recorte`() {
+        val spec = VideoHudSpec(
+            title = "Sentadilla",
+            subtitle = "MCV",
+            primaryLabel = "MCV",
+            primaryValue = "0.70 m/s",
+            encoderReps = listOf(
+                VideoHudEncoderRepSegment(2, 5_000_000L, 6_200_000L, "0.81 m/s", mcvMps = 0.81),
+            ),
+            repPrefix = "REP",
+            totalReps = 3,
+        )
+
+        // El primer frame exportado corresponde a 4.7 s del origen (300 ms antes de la repetición).
+        val atClipStart = resolveVideoHudFrameState(spec, presentationTimeUs = 400_000L, firstSourcePtsUs = 4_700_000L)
+        assertEquals("REP 2/3", atClipStart.statusBadge)
+        assertEquals(2, atClipStart.activeRepNumber)
+        assertEquals("0.81 m/s", atClipStart.primaryValue)
     }
 
     @Test
@@ -392,6 +432,94 @@ class VideoExportHudTest {
         // Modo claro debe contrastar contra el fondo blanco del grafico
         assertTrue(LightVideoHudPalette.chartDotHalo != LightVideoHudPalette.chartBg)
         assertTrue(DarkVideoHudPalette.chartDotHalo != DarkVideoHudPalette.chartBg)
+    }
+
+    @Test
+    fun `buildEncoderVideoExportSource informa unidades reales y centra preview y escala de peso muerto en la subida`() {
+        val cal = MetricCalibrator.create(0, ImagePoint(0.0, 0.0), ImagePoint(100.0, 0.0), 0.5)
+        // Deadlift: subida lenta (+0.50 m/s, 0..1s) seguida de bajada rápida (-2.20 m/s, 1.2..1.5s)
+        val samples = listOf(
+            EncoderSample(0, 0, 0L, 0L, ImagePoint(100.0, 500.0), MetricPoint(0.0, 0.0), MetricPoint(0.0, 0.0), 0.0, 0.2, 1.0, TrackingStatus.TRACKING, ObservationKind.MEASURED, 0.0, null),
+            EncoderSample(1, 1, 500_000L, 500_000L, ImagePoint(100.0, 450.0), MetricPoint(0.0, 0.25), MetricPoint(0.0, 0.25), 0.0, 0.55, 1.0, TrackingStatus.TRACKING, ObservationKind.MEASURED, 0.0, 500_000L),
+            EncoderSample(2, 2, 1_000_000L, 1_000_000L, ImagePoint(100.0, 400.0), MetricPoint(0.0, 0.50), MetricPoint(0.0, 0.50), 0.0, 0.1, 1.0, TrackingStatus.TRACKING, ObservationKind.MEASURED, 0.0, 500_000L),
+            EncoderSample(3, 3, 1_300_000L, 1_300_000L, ImagePoint(100.0, 460.0), MetricPoint(0.0, 0.20), MetricPoint(0.0, 0.20), 0.0, -2.2, 1.0, TrackingStatus.TRACKING, ObservationKind.MEASURED, 0.0, 300_000L),
+            EncoderSample(4, 4, 1_500_000L, 1_500_000L, ImagePoint(100.0, 500.0), MetricPoint(0.0, 0.0), MetricPoint(0.0, 0.0), 0.0, -0.1, 1.0, TrackingStatus.TRACKING, ObservationKind.MEASURED, 0.0, 200_000L),
+        )
+        val deadliftRep = EncoderRepetition(
+            ordinal = 0,
+            startSample = 0,
+            endSample = 4,
+            concentricPhase = MovementPhase(MovementDirection.UP, 0, 2),
+            eccentricPhase = MovementPhase(MovementDirection.DOWN, 3, 4),
+            quality = RepetitionQuality.VALID,
+            reasons = emptySet(),
+            metrics = listOf(
+                EncoderMetric(EncoderMetricKey.MCV, 0.50, EncoderMetricUnit.METER_PER_SECOND, MetricValidity.VALID),
+                EncoderMetric(EncoderMetricKey.PEAK_VELOCITY, 0.55, EncoderMetricUnit.METER_PER_SECOND, MetricValidity.VALID),
+                EncoderMetric(EncoderMetricKey.ROM, 0.50, EncoderMetricUnit.METER, MetricValidity.VALID),
+            ),
+        )
+        val analysis = EncoderAnalysis(
+            setup = EncoderSetup(EncoderExercise.DEADLIFT, 140.0),
+            timingDecision = VideoTimingDecision(VideoTimingMode.REAL_TIME),
+            calibration = cal,
+            samples = samples,
+            repetitions = listOf(deadliftRep),
+            effectiveFps = 120.0,
+            smoothingWindowSamples = 3,
+            velocityEnterMps = 0.04,
+            velocityExitMps = 0.02,
+            warnings = emptyList(),
+        )
+        val card = JumpResultShareCardData(
+            protocolTitle = "Peso muerto",
+            methodLabel = "140 kg",
+            primaryLabel = "VMC",
+            primaryValue = "0.50 m/s",
+            secondaryMetrics = emptyList(),
+            athleteName = null,
+            dateLabel = "2026-12-01",
+            footerLabel = "OpenJump",
+        )
+
+        val metricSource = buildEncoderVideoExportSource(
+            videoUri = "file:///tmp/deadlift.mp4",
+            videoIndex = null,
+            cardData = card,
+            analysis = analysis,
+            unitSystem = UnitProfile.METRIC,
+            locale = Locale.US,
+            repPrefix = "REP",
+            peakVelocityLabel = "PV",
+            velocityLossLabel = "Pérdida",
+            romLabel = "ROM",
+        )!!
+
+        assertEquals("m/s", metricSource.hudSpec.chartVelUnit)
+        assertEquals("m", metricSource.hudSpec.chartPosUnit)
+        assertEquals("0.500 m", metricSource.hudSpec.chartPosRangeLabel)
+        assertEquals("0.55", metricSource.hudSpec.chartBestPeakVelLabel)
+        assertNotNull(metricSource.hudSpec.chartMaxVelLabel)
+        // La caída a -2.2 m/s no debe aplastar la fase concéntrica positiva (+0.55 m/s)
+        assertTrue(metricSource.hudSpec.chartMinVelMps > -0.60)
+        // El fotograma de preview cae dentro de la subida concéntrica (0..1.0 s), no en la bajada
+        assertTrue(metricSource.previewTimeUs!! in 0L..1_000_000L)
+
+        val usSource = buildEncoderVideoExportSource(
+            videoUri = "file:///tmp/deadlift.mp4",
+            videoIndex = null,
+            cardData = card,
+            analysis = analysis,
+            unitSystem = UnitProfile.UNITED_STATES,
+            locale = Locale.US,
+            repPrefix = "REP",
+            peakVelocityLabel = "PV",
+            velocityLossLabel = "Loss",
+            romLabel = "ROM",
+        )!!
+        assertEquals("ft/s", usSource.hudSpec.chartVelUnit)
+        assertEquals("in", usSource.hudSpec.chartPosUnit)
+        assertTrue(usSource.hudSpec.chartPosRangeLabel!!.endsWith("in"))
     }
 
     private fun encoderSample(

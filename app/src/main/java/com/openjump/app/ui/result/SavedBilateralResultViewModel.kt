@@ -46,6 +46,8 @@ class SavedBilateralResultViewModel(private val id: Long, private val repository
                         _noteState.value = ResultNotesState.fromSaved(it.model.note)
                     }
                 }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 SavedBilateralState.Error
             }
@@ -67,6 +69,8 @@ class SavedBilateralResultViewModel(private val id: Long, private val repository
                 _noteState.value = ResultNotesReducer.saveSucceeded(_noteState.value, request)
                 _state.value = content.copy(model = content.model.copy(note = request), noteState = _noteState.value)
                 onSaved()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 _noteState.value = ResultNotesReducer.saveFailed(_noteState.value, error.message ?: "Unable to save note.")
             }
@@ -84,6 +88,8 @@ class SavedBilateralResultViewModel(private val id: Long, private val repository
                     _state.value = content.copy(model = content.model.copy(note = null), noteState = _noteState.value)
                 }
                 onDeleted()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
             } catch (error: Exception) {
                 _noteState.value = ResultNotesReducer.deleteFailed(_noteState.value, error.message ?: "Unable to delete note.")
             }
@@ -105,7 +111,7 @@ class SavedBilateralResultViewModel(private val id: Long, private val repository
         viewModelScope.launch {
             val deleted = runCatching {
                 withContext(Dispatchers.IO) { repository.deleteMeasurement(id) }
-            }.getOrDefault(false)
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(false)
             _deleting.value = false
             if (deleted) onDeleted() else _deleteFailed.value = true
         }

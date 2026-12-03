@@ -2,18 +2,22 @@ package com.openjump.app.ui.selector
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -23,6 +27,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -30,8 +35,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -40,14 +48,16 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
 import com.openjump.app.protocol.HorizontalJumpDraft
-import com.openjump.app.protocol.MeasurementValidationIssue
+import com.openjump.app.protocol.HorizontalJumpStage
+import com.openjump.app.settings.HorizontalDistanceUnit
+import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.ui.LocalUnitSystem
 import com.openjump.app.ui.MeasurementFormatting
 import com.openjump.app.ui.MeasurementQuantity
 import com.openjump.app.ui.UnitAwareNumericInputState
+import com.openjump.app.ui.components.InfoBanner
 import com.openjump.app.ui.currentAppLocale
-import com.openjump.app.protocol.HorizontalJumpStage
-import com.openjump.app.tracking.ImagePoint
+import kotlin.math.abs
 import kotlin.math.hypot
 
 @Composable
@@ -57,10 +67,15 @@ fun HorizontalJumpOverlay(
     enabled: Boolean,
     onPoint: (ImagePoint) -> Unit,
     modifier: Modifier = Modifier,
+    onMoveStart: ((ImagePoint) -> Unit)? = null,
+    onMoveLanding: ((ImagePoint) -> Unit)? = null,
 ) {
     val distance = remember(draft) { runCatching(draft::distanceMeters).getOrNull() }
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
+    val density = LocalDensity.current
+    val haptic = LocalHapticFeedback.current
+    val hitRadiusPx = with(density) { 36.dp.toPx() }
     val formattedDistance = distance?.let {
         MeasurementFormatting.format(it, MeasurementQuantity.DISTANCE_M, unitSystem, locale)
     }
@@ -70,15 +85,78 @@ fun HorizontalJumpOverlay(
             (if (draft.landingHeel != null) stringResource(R.string.horizontal_heel_marked) else "") +
             (formattedDistance?.let { stringResource(R.string.horizontal_distance_description, it) } ?: ""),
     )
+
+    // 0 = takeoff start, 1 = landing heel
+    var draggingHandle by remember { mutableStateOf<Int?>(null) }
+    val latestMapper by rememberUpdatedState(mapper)
+    val latestDraft by rememberUpdatedState(draft)
+    val latestEnabled by rememberUpdatedState(enabled)
+    val latestOnPoint by rememberUpdatedState(onPoint)
+    val latestOnMoveStart by rememberUpdatedState(onMoveStart)
+    val latestOnMoveLanding by rememberUpdatedState(onMoveLanding)
+
     Box(modifier.semantics { contentDescription = description }) {
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(mapper, enabled, draft.stage) {
-                    if (enabled && draft.stage in setOf(HorizontalJumpStage.START_POINT, HorizontalJumpStage.LANDING_HEEL)) {
-                        detectTapGestures { offset ->
-                            mapper.viewToVideo(ImagePoint(offset.x.toDouble(), offset.y.toDouble()))?.let(onPoint)
+                .pointerInput(enabled) {
+                    if (!enabled) return@pointerInput
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = true)
+                        if (!latestEnabled) return@awaitEachGesture
+                        val cur = latestDraft
+                        val startView = cur.startPoint?.point?.let(latestMapper::videoToView)
+                        val heelView = cur.landingHeel?.point?.let(latestMapper::videoToView)
+                        val distStart = if (latestOnMoveStart != null && startView != null) {
+                            hypot(down.position.x - startView.x, down.position.y - startView.y)
+                        } else null
+                        val distHeel = if (latestOnMoveLanding != null && heelView != null) {
+                            hypot(down.position.x - heelView.x, down.position.y - heelView.y)
+                        } else null
+                        val grabbedHandle = when {
+                            distHeel != null && distHeel <= hitRadiusPx && (distStart == null || distHeel <= distStart) -> 1
+                            distStart != null && distStart <= hitRadiusPx -> 0
+                            else -> null
                         }
+
+                        var dragged = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (event.changes.any { it.isConsumed } || event.changes.count { it.pressed } > 1) {
+                                draggingHandle = null
+                                return@awaitEachGesture
+                            }
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                if (!dragged &&
+                                    latestDraft.stage in setOf(
+                                        HorizontalJumpStage.START_POINT,
+                                        HorizontalJumpStage.LANDING_HEEL,
+                                    )
+                                ) {
+                                    latestMapper.viewToVideo(
+                                        ImagePoint(down.position.x.toDouble(), down.position.y.toDouble()),
+                                    )?.let(latestOnPoint)
+                                }
+                                draggingHandle = null
+                                return@awaitEachGesture
+                            }
+                            if (grabbedHandle != null) {
+                                if (!dragged && (change.position - down.position).getDistance() >= viewConfiguration.touchSlop) {
+                                    dragged = true
+                                    draggingHandle = grabbedHandle
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                if (dragged) {
+                                    change.consume()
+                                    latestMapper.clampedViewToVideo(change.position)?.let { videoPt ->
+                                        if (grabbedHandle == 0) latestOnMoveStart?.invoke(videoPt)
+                                        else latestOnMoveLanding?.invoke(videoPt)
+                                    }
+                                }
+                            }
+                        }
+                        draggingHandle = null
                     }
                 },
         ) {
@@ -86,7 +164,7 @@ fun HorizontalJumpOverlay(
             val a = mapper.videoToView(calibration.pointA).toOffset()
             val b = mapper.videoToView(calibration.pointB).toOffset()
             drawLine(
-                color = Color(0xFF64B5F6).copy(alpha = 0.8f),
+                color = Color(0xFF64B5F6).copy(alpha = 0.78f),
                 start = a,
                 end = b,
                 strokeWidth = 3f,
@@ -97,8 +175,6 @@ fun HorizontalJumpOverlay(
             val heelVideo = draft.landingHeel?.point
             val start = startVideo?.let(mapper::videoToView)?.toOffset()
             val heel = heelVideo?.let(mapper::videoToView)?.toOffset()
-            if (start != null) marker(start, Color(0xFFFFB74D))
-            if (heel != null) marker(heel, Color(0xFF81C784))
 
             if (startVideo != null && heelVideo != null && start != null && heel != null) {
                 val axisX = calibration.pointB.x - calibration.pointA.x
@@ -114,8 +190,9 @@ fun HorizontalJumpOverlay(
                         startVideo.y + projectionPixels * unitY,
                     )
                     val projected = mapper.videoToView(projectedVideo).toOffset()
-                    drawLine(Color.White.copy(alpha = 0.65f), start, heel, strokeWidth = 2f)
-                    drawLine(Color(0xFFFFD54F), start, projected, strokeWidth = 6f)
+                    drawLine(Color.White.copy(alpha = 0.55f), start, heel, strokeWidth = 2f)
+                    drawLine(Color.Black.copy(alpha = 0.55f), start, projected, strokeWidth = 8f, cap = StrokeCap.Round)
+                    drawLine(Color(0xFFFFD54F), start, projected, strokeWidth = 4.5f, cap = StrokeCap.Round)
                     drawLine(
                         Color.White.copy(alpha = 0.8f),
                         heel,
@@ -123,15 +200,31 @@ fun HorizontalJumpOverlay(
                         strokeWidth = 2f,
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f)),
                     )
-                    marker(projected, Color(0xFFFFD54F), radius = 7f)
+                    drawCircle(Color.Black.copy(alpha = 0.7f), 7f, projected)
+                    drawCircle(Color(0xFFFFD54F), 4.5f, projected)
                 }
+            }
+
+            if (start != null) {
+                drawHollowPrecisionReticle(
+                    center = start,
+                    color = Color(com.openjump.app.tracking.TrackingVisualStyle.uncertainArgb()),
+                    activeDrag = draggingHandle == 0,
+                )
+            }
+            if (heel != null) {
+                drawHollowPrecisionReticle(
+                    center = heel,
+                    color = Color(com.openjump.app.tracking.TrackingVisualStyle.trackingArgb()),
+                    activeDrag = draggingHandle == 1,
+                )
             }
         }
         formattedDistance?.let {
             Text(
                 text = it,
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
+                    .align(Alignment.TopEnd)
                     .padding(12.dp)
                     .background(Color.Black.copy(alpha = 0.78f), MaterialTheme.shapes.small)
                     .padding(horizontal = 12.dp, vertical = 6.dp),
@@ -143,6 +236,7 @@ fun HorizontalJumpOverlay(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun HorizontalJumpControls(
     draft: HorizontalJumpDraft,
@@ -152,9 +246,11 @@ internal fun HorizontalJumpControls(
     onRecalibrate: () -> Unit,
     onClearStart: () -> Unit,
     onClearLanding: () -> Unit,
+    onJumpToStart: () -> Unit,
     onJumpToLanding: () -> Unit,
     onCompute: () -> Unit,
     modifier: Modifier = Modifier,
+    showInlineComputeButton: Boolean = true,
 ) {
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
@@ -184,8 +280,19 @@ internal fun HorizontalJumpControls(
         HorizontalJumpStage.START_POINT -> 2
         HorizontalJumpStage.LANDING_HEEL, HorizontalJumpStage.COMPLETE -> 3
     }
+    val referencePresetsM = remember(unitSystem) {
+        if (unitSystem.horizontalDistance == HorizontalDistanceUnit.FOOT) {
+            listOf(3.0 * 0.3048, 6.0 * 0.3048, 10.0 * 0.3048)
+        } else {
+            listOf(1.0, 2.0, 3.0)
+        }
+    }
 
-    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = modifier) {
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shape = com.openjump.app.ui.theme.ShapeTokens.large,
+        modifier = modifier.fillMaxWidth(),
+    ) {
         Column(
             Modifier.fillMaxWidth().padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -200,11 +307,49 @@ internal fun HorizontalJumpControls(
                             else -> stringResource(R.string.horizontal_enter_length)
                         },
                         style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        referencePresetsM.forEach { presetM ->
+                            val selected = length != null && abs(length - presetM) < 0.015
+                            val chipLabel = MeasurementFormatting.format(
+                                presetM,
+                                quantity,
+                                unitSystem,
+                                locale,
+                                decimals = 0,
+                            )
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    val formatted = MeasurementFormatting.formatInputValue(
+                                        presetM,
+                                        quantity,
+                                        unitSystem,
+                                        locale,
+                                    )
+                                    lengthInput = UnitAwareNumericInputState.initial(formatted, unitSystem, presetM)
+                                    calibrationError = null
+                                },
+                                label = { Text(chipLabel) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary,
+                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = lengthText,
-                            onValueChange = { lengthInput = UnitAwareNumericInputState.edited(it, unitSystem, quantity, locale); calibrationError = null },
+                            onValueChange = {
+                                lengthInput = UnitAwareNumericInputState.edited(it, unitSystem, quantity, locale)
+                                calibrationError = null
+                            },
                             label = { Text(stringResource(R.string.horizontal_reference)) },
                             suffix = { Text(displayUnit.symbol) },
                             singleLine = true,
@@ -235,18 +380,29 @@ internal fun HorizontalJumpControls(
                 }
 
                 HorizontalJumpStage.START_POINT -> {
-                    Text(stringResource(R.string.horizontal_touch_start))
-                    Text(stringResource(R.string.horizontal_fixed_camera), style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = onRecalibrate) { Text(stringResource(R.string.horizontal_recalibrate)) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            stringResource(R.string.horizontal_touch_start),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = onRecalibrate) { Text(stringResource(R.string.horizontal_recalibrate)) }
+                    }
                 }
 
                 HorizontalJumpStage.LANDING_HEEL -> {
-                    Text(stringResource(R.string.horizontal_touch_heel))
                     Text(
-                        stringResource(R.string.horizontal_closest_contact),
-                        style = MaterialTheme.typography.bodySmall,
+                        stringResource(R.string.horizontal_touch_heel),
+                        style = MaterialTheme.typography.bodyMedium,
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
                         TextButton(onClick = onClearStart) { Text(stringResource(R.string.horizontal_change_start)) }
                         TextButton(onClick = onRecalibrate) { Text(stringResource(R.string.horizontal_recalibrate)) }
                     }
@@ -254,6 +410,8 @@ internal fun HorizontalJumpControls(
 
                 HorizontalJumpStage.COMPLETE -> {
                     val distance = runCatching(draft::distanceMeters).getOrNull()
+                    val flightMs = draft.flightTimeMsOrNull()
+                    val meanVel = draft.meanHorizontalVelocityMpsOrNull()
                     Text(
                         distance?.let {
                             stringResource(
@@ -265,37 +423,75 @@ internal fun HorizontalJumpControls(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )
-                    draft.landingHeel?.let {
+                    if (flightMs != null && meanVel != null) {
+                        val flightText = MeasurementFormatting.format(
+                            flightMs,
+                            MeasurementQuantity.DURATION_MS,
+                            unitSystem,
+                            locale,
+                            decimals = 0,
+                        )
+                        val velText = MeasurementFormatting.format(
+                            meanVel,
+                            MeasurementQuantity.SPEED_MPS,
+                            unitSystem,
+                            locale,
+                            decimals = 2,
+                        )
                         Text(
-                            stringResource(R.string.horizontal_landing_frame, it.frameIndex + 1),
-                            style = MaterialTheme.typography.bodySmall,
+                            stringResource(R.string.horizontal_kinematics_preview, flightText, velText),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Medium,
                         )
                     }
-                    Button(
-                        onClick = onCompute,
-                        enabled = validationIssue == null,
+                    if (draft.isReferenceShortWarning()) {
+                        InfoBanner(
+                            title = stringResource(R.string.horizontal_short_reference_title),
+                            body = stringResource(R.string.horizontal_short_reference_body),
+                            warning = true,
+                        )
+                    }
+                    if (showInlineComputeButton) {
+                        Button(
+                            onClick = onCompute,
+                            enabled = validationIssue == null,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                stringResource(
+                                    seriesPresentation.computeResource,
+                                    *seriesPresentation.computeArgs.toTypedArray(),
+                                ),
+                            )
+                        }
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = false,
+                            onClick = onJumpToStart,
+                            label = { Text(stringResource(R.string.horizontal_go_start)) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        FilterChip(
+                            selected = false,
+                            onClick = onJumpToLanding,
+                            label = { Text(stringResource(R.string.horizontal_go_landing)) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Text(
-                            stringResource(
-                                seriesPresentation.computeResource,
-                                *seriesPresentation.computeArgs.toTypedArray(),
-                            ),
-                        )
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        TextButton(onClick = onJumpToLanding, modifier = Modifier.weight(1f)) {
-                            Text(stringResource(R.string.horizontal_go_landing))
-                        }
-                        TextButton(onClick = onClearLanding, modifier = Modifier.weight(1f)) {
-                            Text(stringResource(R.string.horizontal_change_heel))
-                        }
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(onClick = onClearStart, modifier = Modifier.weight(1f)) {
+                        TextButton(onClick = onClearStart) {
                             Text(stringResource(R.string.horizontal_change_start))
                         }
-                        OutlinedButton(onClick = onRecalibrate, modifier = Modifier.weight(1f)) {
+                        TextButton(onClick = onClearLanding) {
+                            Text(stringResource(R.string.horizontal_change_heel))
+                        }
+                        TextButton(onClick = onRecalibrate) {
                             Text(stringResource(R.string.horizontal_recalibrate))
                         }
                     }
@@ -306,13 +502,3 @@ internal fun HorizontalJumpControls(
 }
 
 private fun ImagePoint.toOffset(): Offset = Offset(x.toFloat(), y.toFloat())
-
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.marker(
-    center: Offset,
-    color: Color,
-    radius: Float = 10f,
-) {
-    drawCircle(Color.Black.copy(alpha = 0.75f), radius + 5f, center)
-    drawCircle(color, radius, center)
-    drawCircle(Color.White, radius, center, style = Stroke(2f))
-}

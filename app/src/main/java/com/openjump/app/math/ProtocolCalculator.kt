@@ -102,11 +102,29 @@ object ProtocolCalculator {
     }
 
     private fun computeHorizontalJump(draft: MeasurementDraft): ProtocolResult {
-        val distanceM = checkNotNull(draft.horizontalJump).distanceMeters()
+        if (draft.isManualHorizontalDistance) {
+            val distanceM = requireNotNull(draft.setup.distanceCm) / 100.0
+            return ProtocolResult(
+                protocolId = ProtocolId.HORIZONTAL,
+                primaryMetric = MetricValue(MetricKey.DISTANCE_M, distanceM, MetricUnit.METER),
+                secondaryMetrics = emptyList(),
+                method = com.openjump.app.protocol.MeasurementMethod.DIRECT_MANUAL_DISTANCE,
+            )
+        }
+        val horizontal = checkNotNull(draft.horizontalJump)
+        val distanceM = horizontal.distanceMeters()
+        val flightMs = horizontal.flightTimeMsOrNull()
+        val meanHorizVel = horizontal.meanHorizontalVelocityMpsOrNull()
+        val secondary = buildList {
+            if (flightMs != null && meanHorizVel != null) {
+                add(MetricValue(MetricKey.FLIGHT_TIME_MS, flightMs, MetricUnit.MILLISECOND))
+                add(MetricValue(MetricKey.MEAN_HORIZONTAL_VELOCITY_MPS, meanHorizVel, MetricUnit.METER_PER_SECOND))
+            }
+        }
         return ProtocolResult(
             protocolId = ProtocolId.HORIZONTAL,
             primaryMetric = MetricValue(MetricKey.DISTANCE_M, distanceM, MetricUnit.METER),
-            secondaryMetrics = emptyList(),
+            secondaryMetrics = secondary,
             method = com.openjump.app.protocol.MeasurementMethod.MANUAL_CALIBRATED_DISTANCE,
         )
     }

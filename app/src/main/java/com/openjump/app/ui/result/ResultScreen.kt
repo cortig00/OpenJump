@@ -1,19 +1,32 @@
 package com.openjump.app.ui.result
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -27,9 +40,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.openjump.app.R
@@ -38,10 +54,9 @@ import com.openjump.app.ui.Formatting
 import com.openjump.app.ui.LocalUnitSystem
 import com.openjump.app.ui.components.DiscardConfirmDialog
 import com.openjump.app.ui.components.InfoBanner
-import com.openjump.app.ui.components.JumpFlowProgress
-import com.openjump.app.ui.components.JumpFlowStep
 import com.openjump.app.ui.components.OpenJumpTopAppBar
 import com.openjump.app.ui.currentAppLocale
+import com.openjump.app.ui.theme.Spacing
 import com.openjump.app.ui.titleResource
 import com.openjump.app.video.AppSession
 import com.openjump.app.video.BilateralFeedbackKind
@@ -73,6 +88,7 @@ fun ResultScreen(
     val seriesAttempt by AppSession.seriesAttempt.collectAsStateWithLifecycle()
     val seriesTargetAttempts by AppSession.seriesTargetAttempts.collectAsStateWithLifecycle()
     val saveState by viewModel.saveState.collectAsStateWithLifecycle()
+    val benchmark by viewModel.benchmark.collectAsStateWithLifecycle()
     // Dismissing only clears this flag; the draft stays intact for Correct/Save.
     // Dialog intent must not reappear for a different draft after process death.
     var confirmDiscard by remember { mutableStateOf(false) }
@@ -126,6 +142,26 @@ fun ResultScreen(
         return
     }
 
+    LaunchedEffect(
+        draft?.athleteId,
+        presentation.result.protocolId,
+        draft?.setup?.side,
+        presentation.result.primaryMetric,
+        bilateral,
+    ) {
+        if (bilateral == null) {
+            val activeDraft = draft ?: return@LaunchedEffect
+            viewModel.loadBenchmark(
+                athleteId = activeDraft.athleteId,
+                protocolId = presentation.result.protocolId,
+                side = activeDraft.setup.side,
+                currentMetric = presentation.result.primaryMetric,
+            )
+        }
+    }
+
+    var showOverflowMenu by remember { mutableStateOf(false) }
+
     Scaffold(
         topBar = {
             OpenJumpTopAppBar(
@@ -145,29 +181,150 @@ fun ResultScreen(
                 navigationContentDescription = stringResource(R.string.result_correct),
                 actions = {
                     if (bilateral == null) {
-                        IconButton(
+                        val shareDescription = stringResource(R.string.result_share_action)
+                        FilledTonalButton(
                             onClick = {
                                 shareError = false
                                 showShareDialog = true
                             },
                             enabled = !sharingCard,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .heightIn(min = 40.dp)
+                                .semantics { contentDescription = shareDescription },
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_angle_share),
-                                contentDescription = stringResource(R.string.result_share_action),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                stringResource(R.string.common_share),
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                    }
+                    Box {
+                        val moreDescription = stringResource(R.string.encoder_reference_more_options)
+                        IconButton(
+                            onClick = { showOverflowMenu = true },
+                            enabled = discardEnabled,
+                        ) {
+                            ResultOverflowDotsIcon(contentDescription = moreDescription)
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        stringResource(R.string.common_discard),
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                },
+                                enabled = discardEnabled,
+                                onClick = {
+                                    showOverflowMenu = false
+                                    confirmDiscard = true
+                                },
                             )
                         }
                     }
                 },
             )
         },
+        bottomBar = {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                tonalElevation = 3.dp,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                ) {
+                    when (saveState) {
+                        is SaveState.Error -> InfoBanner(
+                            title = stringResource(R.string.result_save_error),
+                            body = stringResource(R.string.result_save_error_body),
+                            warning = true,
+                        )
+                        SaveState.Saved -> InfoBanner(
+                            stringResource(R.string.common_saved),
+                            stringResource(R.string.result_saved_body),
+                        )
+                        SaveState.Idle, SaveState.Saving -> Unit
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = onCorrect,
+                            modifier = Modifier.heightIn(min = 52.dp),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                        ) {
+                            Text(stringResource(R.string.result_correct))
+                        }
+                        Button(
+                            onClick = {
+                                val activeBilateral = AppSession.bilateral.value
+                                if (activeBilateral != null) {
+                                    if (!bilateralAcceptInFlight) {
+                                        bilateralAcceptInFlight = true
+                                        try {
+                                            val advance = AppSession.acceptBilateralAttempt(draft!!.sessionKey, presentation.result, detectedFps)
+                                            if (advance == com.openjump.app.video.BilateralAdvance.CONTINUE) onSaved?.invoke(emptyList())
+                                        } catch (error: Exception) {
+                                            bilateralAcceptInFlight = false
+                                            throw error
+                                        }
+                                    }
+                                } else {
+                                    if (saveState is SaveState.Error) viewModel.clearError()
+                                    viewModel.save(draft!!, presentation.result, detectedFps, frameIndex = frameIndex) { records ->
+                                        if (onSaved != null) onSaved(records) else {
+                                            AppSession.reset()
+                                            onHome()
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = resultAcceptEnabled(
+                                bilateralActive = bilateral != null,
+                                bilateralAcceptInFlight = bilateralAcceptInFlight,
+                                saveState = saveState,
+                            ),
+                            modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                        ) {
+                            Text(
+                                if (saveState == SaveState.Saving) {
+                                    stringResource(R.string.common_saving)
+                                } else if (bilateral != null) {
+                                    if (bilateral!!.attempts.size + 1 == bilateral!!.targetAttempts * 2)
+                                        stringResource(R.string.bilateral_view_results)
+                                    else stringResource(R.string.bilateral_accept_continue)
+                                } else if (seriesAttempt < seriesTargetAttempts) {
+                                    stringResource(R.string.result_save_and_mark_jump, seriesAttempt + 1)
+                                } else {
+                                    stringResource(R.string.result_save_measurement)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        },
     ) { padding ->
         ResultContent(
             model = presentation.uiModel,
             modifier = Modifier.fillMaxSize().padding(padding),
-            flowProgress = {
-                JumpFlowProgress(currentStep = JumpFlowStep.RESULT)
-            },
+            benchmark = if (bilateral == null) benchmark else null,
             onNoteChange = if (showMeasurementNotesForResult(bilateral != null)) {
                 {
                     AppSession.updateMeasurementNote(it)
@@ -176,78 +333,6 @@ fun ResultScreen(
             } else null,
             noteEnabled = bilateral == null && saveState != SaveState.Saving && saveState != SaveState.Saved,
             showNotes = showMeasurementNotesForResult(bilateral != null),
-            actions = {
-                when (val state = saveState) {
-                    is SaveState.Error -> InfoBanner(
-                        title = stringResource(R.string.result_save_error),
-                        body = stringResource(R.string.result_save_error_body),
-                        warning = true,
-                    )
-                    SaveState.Saved -> InfoBanner(
-                        stringResource(R.string.common_saved),
-                        stringResource(R.string.result_saved_body),
-                    )
-                    SaveState.Idle, SaveState.Saving -> Unit
-                }
-                Button(
-                    onClick = {
-                        val activeBilateral = AppSession.bilateral.value
-                        if (activeBilateral != null) {
-                            if (!bilateralAcceptInFlight) {
-                                bilateralAcceptInFlight = true
-                                try {
-                                    val advance = AppSession.acceptBilateralAttempt(draft!!.sessionKey, presentation.result, detectedFps)
-                                    if (advance == com.openjump.app.video.BilateralAdvance.CONTINUE) onSaved?.invoke(emptyList())
-                                } catch (error: Exception) {
-                                    bilateralAcceptInFlight = false
-                                    throw error
-                                }
-                            }
-                        } else {
-                            if (saveState is SaveState.Error) viewModel.clearError()
-                            viewModel.save(draft!!, presentation.result, detectedFps, frameIndex = frameIndex) { records ->
-                                if (onSaved != null) onSaved(records) else {
-                                    AppSession.reset()
-                                    onHome()
-                                }
-                            }
-                        }
-                    },
-                    enabled = resultAcceptEnabled(
-                        bilateralActive = bilateral != null,
-                        bilateralAcceptInFlight = bilateralAcceptInFlight,
-                        saveState = saveState,
-                    ),
-                    modifier = Modifier.fillMaxWidth().height(54.dp),
-                ) {
-                    Text(
-                        if (saveState == SaveState.Saving) {
-                            stringResource(R.string.common_saving)
-                        } else if (bilateral != null) {
-                            if (bilateral!!.attempts.size + 1 == bilateral!!.targetAttempts * 2)
-                                stringResource(R.string.bilateral_view_results)
-                            else stringResource(R.string.bilateral_accept_continue)
-                        } else if (seriesAttempt < seriesTargetAttempts) {
-                            stringResource(R.string.result_save_and_mark_jump, seriesAttempt + 1)
-                        } else {
-                            stringResource(R.string.result_save_measurement)
-                        },
-                    )
-                }
-                OutlinedButton(
-                    onClick = onCorrect,
-                    modifier = Modifier.fillMaxWidth().height(52.dp),
-                ) {
-                    Text(stringResource(R.string.result_correct_markers))
-                }
-                TextButton(
-                    onClick = { confirmDiscard = true },
-                    enabled = discardEnabled,
-                    modifier = Modifier.fillMaxWidth().height(52.dp),
-                ) {
-                    Text(stringResource(R.string.common_discard))
-                }
-            },
         )
     }
     if (showShareDialog && bilateral == null) {
@@ -312,12 +397,16 @@ fun ResultScreen(
             val marks = draft?.orderedMarks().orEmpty()
             val takeoffPts = marks.firstOrNull { it.key.type == com.openjump.app.protocol.EventType.TAKEOFF }?.ptsUs
             val landingPts = marks.lastOrNull { it.key.type == com.openjump.app.protocol.EventType.LANDING }?.ptsUs
+            val firstEventPts = marks.minOfOrNull { it.ptsUs } ?: takeoffPts
+            val lastEventPts = marks.maxOfOrNull { it.ptsUs } ?: landingPts ?: takeoffPts
             buildJumpVideoExportSource(
                 videoUri = draft?.videoUri,
                 videoIndex = frameIndex,
                 cardData = baseCardData,
                 takeoffPtsUs = takeoffPts,
                 landingPtsUs = landingPts,
+                firstEventPtsUs = firstEventPts,
+                lastEventPtsUs = lastEventPts,
                 readyLabel = readyLabel,
                 inFlightLabel = inFlightLabel,
                 landedLabel = landedLabel,
@@ -335,7 +424,7 @@ fun ResultScreen(
                 shareScope.launch {
                     val launched = runCatching {
                         JumpResultShareStager.share(context, baseCardData, chooserTitle, options, photos)
-                    }.getOrDefault(false)
+                    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(false)
                     sharingCard = false
                     if (launched) showShareDialog = false else shareError = true
                 }
@@ -404,5 +493,21 @@ private fun InvalidResultScreen(
         TextButton(onClick = onHome, modifier = Modifier.fillMaxWidth()) {
             Text(stringResource(R.string.result_back_home))
         }
+    }
+}
+
+@Composable
+internal fun ResultOverflowDotsIcon(contentDescription: String) {
+    val tint = LocalContentColor.current
+    Canvas(
+        modifier = Modifier
+            .size(24.dp)
+            .semantics { this.contentDescription = contentDescription },
+    ) {
+        val r = size.minDimension * 0.09f
+        val cx = size.width / 2f
+        drawCircle(tint, radius = r, center = Offset(cx, size.height * 0.25f))
+        drawCircle(tint, radius = r, center = Offset(cx, size.height * 0.50f))
+        drawCircle(tint, radius = r, center = Offset(cx, size.height * 0.75f))
     }
 }

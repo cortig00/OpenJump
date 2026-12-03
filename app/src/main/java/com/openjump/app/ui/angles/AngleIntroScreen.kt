@@ -14,13 +14,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,11 +96,15 @@ fun AngleIntroScreen(
                 onNavigationClick = onBack,
                 navigationContentDescription = stringResource(R.string.common_back),
                 actions = {
-                    TextButton(
+                    IconButton(
                         onClick = onHowItWorks,
                         modifier = Modifier.testTag("angle-intro-help"),
                     ) {
-                        Text(stringResource(R.string.encoder_how_it_works))
+                        Icon(
+                            painter = painterResource(R.drawable.ic_info),
+                            contentDescription = stringResource(R.string.encoder_how_it_works),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 },
             )
@@ -110,36 +115,39 @@ fun AngleIntroScreen(
                     .testTag("angle-intro-footer"),
                 color = MaterialTheme.colorScheme.surface,
             ) {
-                Column(
-                    modifier = Modifier.padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
-                ) {
-                    if (blockedReason != null) {
-                        Text(
-                            blockedReason,
-                            modifier = Modifier.fillMaxWidth().testTag("angle-intro-pending-reason"),
-                            style = OpenJumpTypes.Secondary,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Button(
-                        // Best-effort UI guard only. The authoritative start guard is the caller's
-                        // single-flight `begin` in the entry ViewModel: a lambda captured from an
-                        // older composition cannot start a second attempt.
-                        onClick = { if (canStart) onRecord() },
-                        enabled = canStart,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                            .testTag("angle-intro-record"),
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Column(
+                        modifier = Modifier.padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
+                        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
                     ) {
-                        Text(stringResource(R.string.angle_intro_record))
-                    }
-                    OutlinedButton(
-                        onClick = { if (canStart) onImport() },
-                        enabled = canStart,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                            .testTag("angle-intro-import"),
-                    ) {
-                        Text(stringResource(R.string.common_import_video))
+                        if (blockedReason != null) {
+                            Text(
+                                blockedReason,
+                                modifier = Modifier.fillMaxWidth().testTag("angle-intro-pending-reason"),
+                                style = OpenJumpTypes.Secondary,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Button(
+                            // Best-effort UI guard only. The authoritative start guard is the caller's
+                            // single-flight `begin` in the entry ViewModel: a lambda captured from an
+                            // older composition cannot start a second attempt.
+                            onClick = { if (canStart) onRecord() },
+                            enabled = canStart,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                                .testTag("angle-intro-record"),
+                        ) {
+                            Text(stringResource(R.string.common_record_camera))
+                        }
+                        OutlinedButton(
+                            onClick = { if (canStart) onImport() },
+                            enabled = canStart,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                                .testTag("angle-intro-import"),
+                        ) {
+                            Text(stringResource(R.string.common_import_video))
+                        }
                     }
                 }
             }
@@ -153,31 +161,8 @@ fun AngleIntroScreen(
                 .testTag("angle-intro-content")
                 .padding(horizontal = Spacing.screenHorizontal)
                 .padding(top = Spacing.md, bottom = Spacing.xl),
-            verticalArrangement = Arrangement.spacedBy(Spacing.lg),
+            verticalArrangement = Arrangement.spacedBy(Spacing.md),
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                Text(
-                    stringResource(R.string.angle_intro_heading),
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.semantics { heading() },
-                )
-                Text(
-                    // With the multi-frame gate OFF this analysis is the legacy single-video one,
-                    // so the short Home description is the truthful overview; nothing here enables
-                    // the gate or hides the introduction.
-                    stringResource(
-                        if (multiFrameEnabled) R.string.angle_intro_overview
-                        else R.string.home_angles_description,
-                    ),
-                    style = OpenJumpTypes.Secondary,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            AngleIntroNote(
-                title = stringResource(R.string.angle_intro_limit_title),
-                body = stringResource(R.string.angle_intro_limit_body),
-                modifier = Modifier.testTag("angle-intro-limit"),
-            )
             AthleteSelector(
                 athletes = activeAthletes,
                 selectedAthleteId = selectedAthleteId,
@@ -199,34 +184,32 @@ fun AngleIntroScreen(
             }
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = ShapeTokens.medium,
+                shape = ShapeTokens.large,
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
             ) {
                 Column(
                     modifier = Modifier.padding(Spacing.md),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.md),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
                 ) {
-                    AngleIntroStep(
-                        "1",
-                        R.string.angle_intro_step_pick_title,
-                        angleIntroPickBody(multiFrameEnabled),
+                    Text(
+                        stringResource(R.string.angle_intro_heading),
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
                     )
-                    AngleIntroStep(
-                        "2",
-                        R.string.angle_intro_step_capture_title,
-                        stringResource(R.string.angle_intro_step_capture_body),
-                    )
-                    AngleIntroStep(
-                        "3",
-                        R.string.angle_intro_step_save_title,
-                        angleIntroSaveBody(multiFrameEnabled),
+                    Text(
+                        stringResource(
+                            if (multiFrameEnabled) R.string.angle_intro_overview
+                            else R.string.home_angles_description,
+                        ),
+                        style = OpenJumpTypes.Secondary,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
-            Text(
-                stringResource(R.string.angle_intro_tips),
-                style = OpenJumpTypes.Secondary,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            AngleIntroNote(
+                title = stringResource(R.string.angle_intro_limit_title),
+                body = stringResource(R.string.angle_intro_limit_body),
+                modifier = Modifier.testTag("angle-intro-limit"),
             )
         }
     }

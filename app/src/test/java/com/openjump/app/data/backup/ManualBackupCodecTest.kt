@@ -353,6 +353,15 @@ class ManualBackupCodecTest {
         )
         assertThrows(IllegalArgumentException::class.java) { ManualBackupCodec.encode(badLanding) }
 
+        val directManualHorizontal = horizontal.copy(
+            tables = horizontal.tables.copy(
+                attempts = horizontal.tables.attempts.map { it.copy(distanceCm = 245.0, detectedFps = 0) },
+                attemptCalibrations = emptyList(),
+                attemptSpatialMarks = emptyList(),
+            ),
+        )
+        ManualBackupCodec.encode(directManualHorizontal)
+
         val badPhysicalTime = document.copy(
             tables = document.tables.copy(
                 encoderSamples = document.tables.encoderSamples.mapIndexed { index, row ->

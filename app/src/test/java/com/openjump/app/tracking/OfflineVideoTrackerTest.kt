@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class OfflineVideoTrackerTest {
@@ -145,6 +146,36 @@ class OfflineVideoTrackerTest {
         assertEquals(listOf(0, 1, 4, 5, 6), merged.map { it.frameIndex })
         assertTrue(merged.all { it.result.sample.status == TrackingStatus.TRACKING })
         assertEquals(listOf(5, 6), resumedSource.decodedAfterSeed)
+    }
+
+    @Test
+    fun `default end processes every frame after a later seed through the last frame`() = kotlinx.coroutines.runBlocking {
+        val source = FakeFrameSource(frameCount = 6)
+        val runner = OfflineVideoTracker(source, FakeMotionTracker(lostAtTimestampUs = Long.MAX_VALUE))
+
+        runner.initialize(frameIndex = 2, seedInPresentation = ImagePoint(30.0, 30.0))
+        val progressPairs = mutableListOf<Pair<Int, Int>>()
+        val results = runner.trackRemaining { _, processed, total ->
+            progressPairs += processed to total
+        }
+
+        assertEquals(listOf(2, 3, 4, 5), results.map { it.frameIndex })
+        assertEquals(listOf(3, 4, 5), source.decodedAfterSeed)
+        assertEquals(listOf(1 to 3, 2 to 3, 3 to 3), progressPairs)
+    }
+
+    @Test
+    fun `an end equal to the seed decodes nothing and keeps only the seed`() = kotlinx.coroutines.runBlocking {
+        val source = FakeFrameSource(frameCount = 6)
+        val runner = OfflineVideoTracker(source, FakeMotionTracker(lostAtTimestampUs = Long.MAX_VALUE))
+
+        runner.initialize(frameIndex = 2, seedInPresentation = ImagePoint(30.0, 30.0))
+        val results = runner.trackRemaining(endFrameIndex = 2) { _, _, _ ->
+            fail("An empty range must not decode or publish any frame")
+        }
+
+        assertEquals(listOf(2), results.map { it.frameIndex })
+        assertTrue(source.decodedAfterSeed.isEmpty())
     }
 
     private class FakeRun(

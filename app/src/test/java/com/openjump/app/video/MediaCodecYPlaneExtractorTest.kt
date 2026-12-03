@@ -166,4 +166,53 @@ class MediaCodecYPlaneExtractorTest {
         // Already-matching size returns same instance without reallocation
         assertEquals(normalized, MediaCodecYPlaneExtractor.normalizeSize(normalized, 6, 4))
     }
+
+    @Test
+    fun `extracts MSB byte for 10-bit little-endian YCBCR_P010 without reading LSB noise`() {
+        // Simulate 2x2 P010 luma plane: each 16-bit LE pixel has 2-bit LSB noise in byte 0
+        // and the real 8-bit MSB luma in byte 1.
+        val rawP010 = byteArrayOf(
+            0xC0.toByte(), 40,   // (0,0): LSB=0xC0 noise, MSB=40
+            0x40.toByte(), 120,  // (1,0): LSB=0x40 noise, MSB=120
+            0x80.toByte(), 200.toByte(), // (0,1): LSB=0x80 noise, MSB=200
+            0x00.toByte(), 250.toByte(), // (1,1): LSB=0x00 noise, MSB=250
+        )
+        val offset = MediaCodecYPlaneExtractor.lumaSampleByteOffset(
+            imageFormat = MediaCodecYPlaneExtractor.IMAGE_FORMAT_YCBCR_P010,
+            pixelStride = 2,
+            isHdr10Bit = true,
+        )
+        assertEquals(1, offset)
+        // Normal 8-bit SDR keeps offset 0 even with pixelStride=2
+        assertEquals(0, MediaCodecYPlaneExtractor.lumaSampleByteOffset(imageFormat = 35, pixelStride = 1, isHdr10Bit = false))
+        assertEquals(0, MediaCodecYPlaneExtractor.lumaSampleByteOffset(imageFormat = 35, pixelStride = 2, isHdr10Bit = false))
+
+        val fromBuf = MediaCodecYPlaneExtractor.extractFromByteBuffer(
+            buffer = ByteBuffer.wrap(rawP010),
+            rowStride = 4,
+            pixelStride = 2,
+            cropLeft = 0,
+            cropTop = 0,
+            cropWidth = 2,
+            cropHeight = 2,
+            rotationDegrees = 0,
+            maximumDimension = 100,
+            sampleByteOffset = offset,
+        )
+        val fromArr = MediaCodecYPlaneExtractor.extractFromByteArray(
+            yBytes = rawP010,
+            rowStride = 4,
+            pixelStride = 2,
+            cropLeft = 0,
+            cropTop = 0,
+            cropWidth = 2,
+            cropHeight = 2,
+            rotationDegrees = 0,
+            maximumDimension = 100,
+            sampleByteOffset = offset,
+        )
+        val expected = byteArrayOf(40, 120, 200.toByte(), 250.toByte())
+        assertArrayEquals(expected, fromBuf.pixels)
+        assertArrayEquals(expected, fromArr.pixels)
+    }
 }

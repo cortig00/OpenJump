@@ -104,4 +104,24 @@ class EncoderAbEditorTransformTest {
         assertNotNull(formerBar)
         assertEquals(21.0375, formerBar!!.y, 0.001)
     }
+
+    @Test fun `focus pan centers target point in zoomed viewport within pan clamps`() {
+        val v = view(zoom = 2.0)
+        val target = ImagePoint(140.0, 60.0)
+        val (panX, panY) = abEditorFocusPan(v, target)
+        val focusedView = v.copy(panX = panX, panY = panY)
+        val projected = abEditorVideoToView(focusedView, target)
+        assertEquals(v.viewportWidth / 2.0, projected.x, 1e-3)
+        assertEquals(v.viewportHeight / 2.0, projected.y, 1e-3)
+    }
+
+    @Test fun `clamped drag mapping stays inside image bounds when finger leaves frame`() {
+        val v = view()
+        val topLeftClamp = abEditorClampedViewToVideo(v, -50.0, -50.0)!!
+        assertEquals(0.0, topLeftClamp.x, 1e-6)
+        assertEquals(0.0, topLeftClamp.y, 1e-6)
+        val bottomRightClamp = abEditorClampedViewToVideo(v, 999.0, 999.0)!!
+        assertEquals(199.0, bottomRightClamp.x, 1e-6)
+        assertEquals(99.0, bottomRightClamp.y, 1e-6)
+    }
 }

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -20,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.ListItem
@@ -169,7 +171,16 @@ private fun SelectionContent(
 @Composable
 private fun LoadingState(padding: PaddingValues) {
     Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
-        Text(stringResource(R.string.comparison_roster_loading))
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+        ) {
+            CircularProgressIndicator()
+            Text(
+                stringResource(R.string.comparison_roster_loading),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
@@ -242,7 +253,16 @@ private fun ResultsContent(
         }
         item {
             when {
-                state.optionsLoading -> Text(stringResource(R.string.comparison_series_loading))
+                state.optionsLoading -> Row(
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Text(
+                        stringResource(R.string.comparison_series_loading),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 state.optionsError -> Column {
                     Text(stringResource(R.string.comparison_series_error), color = MaterialTheme.colorScheme.error)
                     TextButton(onClick = { viewModel.prepareResults(force = true) }) { Text(stringResource(R.string.common_retry)) }
@@ -254,7 +274,18 @@ private fun ResultsContent(
                 else -> SeriesSelector(state, viewModel, encoderLoadLabels)
             }
         }
-        if (state.valuesLoading) item { Text(stringResource(R.string.comparison_values_loading)) }
+        if (state.valuesLoading) item {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                Text(
+                    stringResource(R.string.comparison_values_loading),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
         if (state.valuesError) item {
             Column {
                 Text(stringResource(R.string.comparison_values_error), color = MaterialTheme.colorScheme.error)

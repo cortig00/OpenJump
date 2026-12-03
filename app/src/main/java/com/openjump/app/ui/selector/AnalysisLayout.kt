@@ -88,6 +88,7 @@ internal fun AnalysisPaneLayout(
     header: @Composable () -> Unit,
     video: @Composable (Modifier) -> Unit,
     controls: @Composable () -> Unit,
+    fixedPortraitVideo: Boolean = false,
 ) {
     if (mode == AnalysisLayoutMode.LANDSCAPE) {
         // Landscape: side-by-side video (left, fit-within) + scrollable
@@ -116,6 +117,34 @@ internal fun AnalysisPaneLayout(
                     .testTag(AnalysisLayout.CONTROLS_PANE_TAG),
             ) {
                 header()
+                controls()
+            }
+        }
+    } else if (fixedPortraitVideo) {
+        // Fixed portrait layout for temporal jumps: large video pinned on top (always visible,
+        // so feet stay in view on 9:16 portrait clips) + compact controls below without global scroll.
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = Spacing.md, vertical = Spacing.xs),
+        ) {
+            header()
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center,
+            ) {
+                video(
+                    Modifier.aspectRatio(aspectRatio),
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = Spacing.xs)
+                    .testTag(AnalysisLayout.CONTROLS_PANE_TAG),
+            ) {
                 controls()
             }
         }

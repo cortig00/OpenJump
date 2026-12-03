@@ -6,6 +6,7 @@ import com.openjump.app.encoder.EncoderRepetition
 import com.openjump.app.encoder.EncoderSample
 import com.openjump.app.encoder.MetricPoint
 import com.openjump.app.encoder.MovementPhase
+import com.openjump.app.measurement.PlanePerspectiveModel
 import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.tracking.ImageRegion
 import com.openjump.app.tracking.TrackingDiagnostics
@@ -294,6 +295,14 @@ object EncoderPerformanceSupport {
         )
     } ?: JsonNull
 
+    private fun perspectiveElement(perspective: PlanePerspectiveModel?): JsonElement = perspective?.let {
+        obj(
+            "major_axis_px" to doubleBits(it.majorAxisPx),
+            "minor_axis_px" to doubleBits(it.minorAxisPx),
+            "angle_radians" to doubleBits(it.angleRadians),
+        )
+    } ?: JsonNull
+
     private fun analysisElement(analysis: EncoderAnalysis): JsonObject = obj(
         "setup" to obj(
             "exercise" to JsonPrimitive(analysis.setup.exercise.name),
@@ -309,6 +318,7 @@ object EncoderPerformanceSupport {
             "point_b" to pointElement(analysis.calibration.pointB),
             "reference_length_m" to doubleBits(analysis.calibration.referenceLengthM),
             "meters_per_pixel" to doubleBits(analysis.calibration.metersPerPixel),
+            "perspective" to perspectiveElement(analysis.calibration.perspective),
         ),
         "samples" to JsonArray(analysis.samples.map { sampleElement(it) }),
         "repetitions" to JsonArray(analysis.repetitions.map { repetitionElement(it) }),

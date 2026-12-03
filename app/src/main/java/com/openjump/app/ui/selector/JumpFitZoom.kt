@@ -27,23 +27,18 @@ internal const val JUMP_FIT_ZOOM_OVERLAY_TAG = "jump-fit-zoom-overlay"
 internal const val JUMP_FIT_ZOOM_STEP: Double = 0.5
 
 /**
- * Política del zoom FIT del selector temporal de Saltos (1.3).
+ * Política del zoom FIT del selector de vídeo (Saltos temporales, Salto horizontal y Encoder).
  *
- * Decisión aislada y comprobable: solo un borrador **temporal** explícito de Saltos adopta el zoom
- * local sobre la imagen completa. Sin borrador, sin eventos temporales, en Horizontal y en Encoder
- * (referencia/revisión/A-B) se conserva el flujo heredado FIT/CROP con sus controles, guardas y
- * revisión de placa sin ningún cambio. [temporalMarkingEventCount] son los eventos de marcado
- * temporales del borrador vigente; `null`/0 significa que no hay nada que marcar y por tanto no se
- * habilita el zoom.
+ * Habilita el zoom local 1x–4x sobre la imagen completa (pinza de dos dedos + botones − / + / ↺)
+ * para cualquier flujo con borrador activo. Sin borrador o sin eventos temporales (salvo Horizontal
+ * y Encoder) permanece desactivado.
  */
 internal fun isJumpFitZoomEligible(
     protocolId: ProtocolId?,
     temporalMarkingEventCount: Int,
     encoderDraftPresent: Boolean,
-): Boolean = protocolId != null &&
-    protocolId != ProtocolId.HORIZONTAL &&
-    !encoderDraftPresent &&
-    temporalMarkingEventCount > 0
+): Boolean = encoderDraftPresent ||
+    (protocolId != null && (protocolId == ProtocolId.HORIZONTAL || temporalMarkingEventCount > 0))
 
 /**
  * Mapper vigente para el estado visual [state], reconstruido con la geometría y el viewport

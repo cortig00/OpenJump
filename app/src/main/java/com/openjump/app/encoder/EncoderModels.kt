@@ -8,15 +8,54 @@ import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.tracking.TrackingFrameResult
 import com.openjump.app.tracking.TrackingStatus
 
+enum class EncoderMovementPattern {
+    /** Descent first, then ascent (Bench press, Squat). */
+    ECCENTRIC_FIRST,
+    /** Ascent first, then descent (Deadlift, Pull-up). */
+    CONCENTRIC_FIRST,
+    /** Explosive upward pull followed by catch dip, recovery, and drop (Clean, Snatch). */
+    OLYMPIC_PULL,
+}
+
 enum class EncoderExercise(
     val displayName: String,
-    val eccentricFirst: Boolean,
+    val movementPattern: EncoderMovementPattern,
     private val localizedAliases: Set<String>,
 ) {
-    BENCH_PRESS("Press banca", true, setOf("Bench press", "Press banca", "Développé couché", "Bankdrücken")),
-    SQUAT("Sentadilla", true, setOf("Squat", "Sentadilla", "Kniebeugen")),
-    DEADLIFT("Peso muerto", false, setOf("Deadlift", "Peso muerto", "Soulevé de terre", "Kreuzheben")),
-    PULL_UP("Dominada", false, setOf("Pull-up", "Pull up", "Dominada", "Traction", "Klimmzug"));
+    BENCH_PRESS(
+        "Press banca",
+        EncoderMovementPattern.ECCENTRIC_FIRST,
+        setOf("Bench press", "Press banca", "Développé couché", "Bankdrücken"),
+    ),
+    SQUAT(
+        "Sentadilla",
+        EncoderMovementPattern.ECCENTRIC_FIRST,
+        setOf("Squat", "Sentadilla", "Kniebeugen"),
+    ),
+    DEADLIFT(
+        "Peso muerto",
+        EncoderMovementPattern.CONCENTRIC_FIRST,
+        setOf("Deadlift", "Peso muerto", "Soulevé de terre", "Kreuzheben"),
+    ),
+    PULL_UP(
+        "Dominada",
+        EncoderMovementPattern.CONCENTRIC_FIRST,
+        setOf("Pull-up", "Pull up", "Dominada", "Traction", "Klimmzug"),
+    ),
+    CLEAN(
+        "Cargada",
+        EncoderMovementPattern.OLYMPIC_PULL,
+        setOf("Clean", "Power clean", "Hang clean", "Cargada", "Épaulé", "Umsetzen", "Girata", "Arremesso"),
+    ),
+    SNATCH(
+        "Arrancada",
+        EncoderMovementPattern.OLYMPIC_PULL,
+        setOf("Snatch", "Power snatch", "Hang snatch", "Arrancada", "Arranque", "Arraché", "Reißen", "Strappo"),
+    );
+
+    /** `true` only for eccentric-first strength lifts; concentric-first & olympic pulls measure ascent first. */
+    val eccentricFirst: Boolean
+        get() = movementPattern == EncoderMovementPattern.ECCENTRIC_FIRST
 
     /**
      * Converts a visible exercise name back to the enum stored by Room. The history DAO only
@@ -224,6 +263,8 @@ data class StoredEncoderSession(
     val videoUri: String?,
     val analysis: EncoderAnalysis,
     val notes: String? = null,
+    /** Immutable testing context; when present the protocol fixes the load and edits are disabled. */
+    val testingSessionId: Long? = null,
 )
 
 /** Stable, derivable session warnings. They intentionally remain display-neutral Spanish keys

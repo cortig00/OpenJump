@@ -63,8 +63,10 @@ class EncoderDefaultLoadsImeInstrumentedTest {
         compose.onNodeWithTag("default-loads-sheet").assertIsDisplayed()
         capture("01-list.png")
         compose.onNodeWithTag("default-load-row-BENCH_PRESS").performClick()
+        compose.onNodeWithTag("weight-ruler-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("weight-ruler-toggle-mode").performClick()
         val editor = compose.onNodeWithTag("default-load-input")
-        editor.assertIsDisplayed().performClick()
+        editor.assertIsDisplayed()
         val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
         val originalFlags = automation.serviceInfo.flags
         automation.serviceInfo = automation.serviceInfo.apply { flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS }

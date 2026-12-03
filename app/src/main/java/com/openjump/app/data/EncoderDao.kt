@@ -27,6 +27,68 @@ interface EncoderDao {
     @Query("UPDATE encoder_sessions SET notes = :notes WHERE id = :sessionId")
     suspend fun updateNotes(sessionId: Long, notes: String?): Int
 
+    /**
+     * Load-only correction of a persisted session. `testingSessionId IS NULL` keeps protocol-linked
+     * sessions immutable: their load is fixed by the testing session and by manual-backup validation.
+     */
+    @Query("UPDATE encoder_sessions SET loadKg = :loadKg WHERE id = :sessionId AND testingSessionId IS NULL")
+    suspend fun updateLoadKg(sessionId: Long, loadKg: Double): Int
+
+    @Query("SELECT weightKg FROM athletes WHERE id = :athleteId LIMIT 1")
+    suspend fun athleteBodyWeightKg(athleteId: Long): Double?
+
+    @Query("SELECT id FROM encoder_sessions WHERE id = :sessionId LIMIT 1")
+    suspend fun encoderSessionId(sessionId: Long): Long?
+
+    /** Metrics disappear through the foreign-key cascade, exactly like a session delete. */
+    @Query("DELETE FROM encoder_repetitions WHERE sessionId = :sessionId")
+    suspend fun deleteRepetitionsForSession(sessionId: Long): Int
+
+    @Query(
+        """
+        UPDATE encoder_sessions
+        SET totalRepetitions = :totalRepetitions, validRepetitions = :validRepetitions,
+            bestMcv = :bestMcv, setVelocityLoss = :setVelocityLoss
+        WHERE id = :sessionId
+        """,
+    )
+    suspend fun updateRepetitionSummary(
+        sessionId: Long,
+        totalRepetitions: Int,
+        validRepetitions: Int,
+        bestMcv: Double?,
+        setVelocityLoss: Double?,
+    ): Int
+
+    /**
+     * Replaces the repetition tree of a persisted session after a repetition removal.
+     *
+     * The canonical ids are regenerated because `(sessionId, ordinal)` is unique: rewriting the
+     * surviving ordinals in place would collide with the row that still holds the new value. Only
+     * repetition/metric rows and the derived summary columns are written; load, notes, athlete,
+     * media, samples, timing and the protocol link keep their identity. Removing every repetition
+     * persists an empty result instead of deleting the session.
+     */
+    @Transaction
+    suspend fun replaceRepetitions(
+        sessionId: Long,
+        repetitions: List<PersistableEncoderRepetition>,
+        totalRepetitions: Int,
+        validRepetitions: Int,
+        bestMcv: Double?,
+        setVelocityLoss: Double?,
+    ): Boolean {
+        if (encoderSessionId(sessionId) == null) return false
+        deleteRepetitionsForSession(sessionId)
+        repetitions.forEach { child ->
+            val repetitionId = insertRepetition(child.repetition.copy(id = 0, sessionId = sessionId))
+            if (child.metrics.isNotEmpty()) {
+                insertMetrics(child.metrics.map { it.copy(repetitionId = repetitionId) })
+            }
+        }
+        return updateRepetitionSummary(sessionId, totalRepetitions, validRepetitions, bestMcv, setVelocityLoss) == 1
+    }
+
     @Query("SELECT athleteId, testingSessionId FROM encoder_sessions WHERE sessionKey = :sessionKey LIMIT 1")
     suspend fun ownershipForKey(sessionKey: String): AssessmentOwnership?
 

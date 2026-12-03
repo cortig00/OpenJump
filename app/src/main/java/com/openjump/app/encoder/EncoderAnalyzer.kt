@@ -6,9 +6,14 @@ import com.openjump.app.tracking.TrackingStatus
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 object EncoderAnalyzer {
+    private const val MAX_BRIDGED_GAP_US = 72_000L
+    private const val MAX_BRIDGED_TURNAROUND_GAP_US = 45_000L
+    private const val MAX_BRIDGED_MISSING_FRACTION = 0.12
+    private const val TURNAROUND_UNCERTAIN_RESIDUAL_M = 0.005
     /**
      * Removes one detected repetition from an active analysis without touching the source samples.
      * Quality and set metrics are derived again because removing a repetition can change the ROM
@@ -47,7 +52,15 @@ object EncoderAnalyzer {
         calibration: MetricCalibration,
         tracking: List<TrackingFrameResult>,
         config: EncoderAnalysisConfig = EncoderAnalysisConfig(),
+        /**
+         * Consecutive unmeasured frames (~1–2 drops at 60 fps) that are treated as recovered
+         * instead of invalidating the repetition. Defaults to 0 so offline video analysis keeps
+         * treating every missing frame as a real tracking loss; live capture opts in with the
+         * same bounded budget its online state machine uses.
+         */
+        maximumBridgedMissingFrames: Int = 0,
     ): EncoderAnalysis {
+        require(maximumBridgedMissingFrames in 0..8)
         require(tracking.isNotEmpty()) { "El tracking no contiene muestras." }
         val ordered = tracking.sortedBy { it.frameIndex }
         val pts = ordered.map { it.result.sample.timestampUs }
@@ -67,7 +80,14 @@ object EncoderAnalyzer {
             val point = rawMetric[ordinal]
             if (ordinal > 0 && medianDelta != null) {
                 val gap = timeline.gapsBeforeUs[ordinal]
-                if (gap != null && gap * 2L > 3L * medianDelta) block += 1
+                // Live capture bridges a bounded number of unmeasured/undelivered frames; the default
+                // offline path keeps the original strict comparison untouched.
+                val splitsBlock = if (maximumBridgedMissingFrames == 0) {
+                    gap != null && gap * 2L > 3L * medianDelta
+                } else {
+                    gap != null && impliedMissingFrames(gap, medianDelta) > maximumBridgedMissingFrames
+                }
+                if (splitsBlock) block += 1
             }
             if (time != null && point != null) {
                 validOrdinals += ordinal
@@ -118,8 +138,23 @@ object EncoderAnalyzer {
         }
 
         val segmentation = RepetitionSegmenter.segment(setup.exercise, samples, config)
+        val unrecoveredMissing = if (maximumBridgedMissingFrames == 0) {
+            emptySet()
+        } else {
+            unrecoveredMissingOrdinals(samples, maximumBridgedMissingFrames, timeline.medianDeltaUs)
+        }
         var repetitions = segmentation.repetitions.mapIndexed { index, (eccentric, concentric) ->
-            buildRepetition(index, eccentric, concentric, samples, timeline.medianDeltaUs, config)
+            buildRepetition(
+                index,
+                setup.exercise,
+                eccentric,
+                concentric,
+                samples,
+                timeline.medianDeltaUs,
+                config,
+                unrecoveredMissing,
+                maximumBridgedMissingFrames,
+            )
         }
         repetitions = applyRomQuality(repetitions, config)
         repetitions = applyVelocityLoss(repetitions)
@@ -141,52 +176,137 @@ object EncoderAnalyzer {
 
     private fun buildRepetition(
         ordinal: Int,
+        exercise: EncoderExercise,
         eccentric: MovementPhase,
         concentric: MovementPhase,
         samples: List<EncoderSample>,
         medianDeltaUs: Long?,
         config: EncoderAnalysisConfig,
+        unrecoveredMissing: Set<Int>,
+        maximumBridgedMissingFrames: Int,
     ): EncoderRepetition {
         val start = min(eccentric.startSample, concentric.startSample)
         val end = max(eccentric.endSample, concentric.endSample)
         val reasons = linkedSetOf<QualityReason>()
         val slice = samples.subList(start, end + 1)
-        if (slice.any { it.trackingStatus == TrackingStatus.LOST || it.rawMetricPoint == null } ||
-            samples.getOrNull(end + 1)?.trackingStatus == TrackingStatus.LOST) {
-            reasons += QualityReason.TRACKING_LOST
+        val concentricSlice = samples.subList(concentric.startSample, concentric.endSample + 1)
+        val eccentricSlice = samples.subList(eccentric.startSample, eccentric.endSample + 1)
+        // Eccentric-first lifts (Bench Press, Squat) keep the full-rep quality audit unchanged.
+        // Concentric-first lifts (Deadlift, Pull-up) complete the effort phase before the descent,
+        // so a fast bar drop or bounce during descent must not invalidate a clean concentric pull.
+        val qualitySlice = if (exercise.eccentricFirst) slice else concentricSlice
+        val qualityEnd = if (exercise.eccentricFirst) end else concentric.endSample
+        // A bounded, recovered hole inside the rep is bridged (the polynomial fit spans it); an
+        // unrecovered loss, a sustained timestamp hole, or the legacy offline path keeps the
+        // original severe TRACKING_LOST treatment.
+        val sustainedUndeliveredGap = maximumBridgedMissingFrames > 0 && medianDeltaUs != null &&
+            (1..qualitySlice.lastIndex).any { index ->
+                // Gaps strictly inside the rep: a hole that ends right before the rep starts does not
+                // break the continuity of the samples this repetition is measured from.
+                val gap = qualitySlice[index].gapBeforeUs ?: return@any false
+                impliedMissingFrames(gap, medianDeltaUs) > maximumBridgedMissingFrames
+            }
+        val trackingLost = if (maximumBridgedMissingFrames == 0) {
+            qualitySlice.any { it.trackingStatus == TrackingStatus.LOST || it.rawMetricPoint == null } ||
+                (exercise.eccentricFirst && samples.getOrNull(qualityEnd + 1)?.trackingStatus == TrackingStatus.LOST)
+        } else {
+            qualitySlice.any { it.ordinal in unrecoveredMissing } ||
+                (exercise.eccentricFirst && samples.getOrNull(qualityEnd + 1)?.let { it.ordinal in unrecoveredMissing } == true) ||
+                sustainedUndeliveredGap
         }
+        val eccentricTrackingLost = !exercise.eccentricFirst && if (maximumBridgedMissingFrames == 0) {
+            eccentricSlice.any { it.trackingStatus == TrackingStatus.LOST || it.rawMetricPoint == null }
+        } else {
+            eccentricSlice.any { it.ordinal in unrecoveredMissing }
+        }
+        if (trackingLost) reasons += QualityReason.TRACKING_LOST
         val severeGap = medianDeltaUs?.let { median -> max(3L * median, 100_000L) }
         val moderateGap = medianDeltaUs?.let { (it * 3L) / 2L }
         val transitionStart = max(eccentric.startSample, concentric.startSample)
         val transitionEnd = min(eccentric.endSample, concentric.endSample)
-        slice.forEach { sample ->
-            val gap = sample.gapBeforeUs ?: return@forEach
+        var bridgedExplicitInRep = 0
+        var bridgedUndeliveredInRep = 0
+        qualitySlice.forEachIndexed { sliceIndex, sample ->
+            if (maximumBridgedMissingFrames > 0 &&
+                (sample.trackingStatus == TrackingStatus.LOST || sample.rawMetricPoint == null) &&
+                sample.ordinal !in unrecoveredMissing
+            ) {
+                bridgedExplicitInRep += 1
+            }
+            val gap = sample.gapBeforeUs ?: return@forEachIndexed
+            val isTurnaround = exercise.eccentricFirst && sample.ordinal in (transitionEnd - 1)..(transitionStart + 1)
+            // The default offline path keeps the original loop untouched (no extra work per sample).
+            if (maximumBridgedMissingFrames > 0 && medianDeltaUs != null) {
+                val impliedMissing = impliedMissingFrames(gap, medianDeltaUs)
+                if (sliceIndex > 0 && impliedMissing > 0) {
+                    bridgedUndeliveredInRep += impliedMissing
+                }
+                val withinMidPhaseBudget =
+                    impliedMissing <= maximumBridgedMissingFrames && gap <= MAX_BRIDGED_GAP_US
+                val withinTurnaroundBudget =
+                    impliedMissing <= min(1, maximumBridgedMissingFrames) && gap <= MAX_BRIDGED_TURNAROUND_GAP_US
+                if (if (isTurnaround) withinTurnaroundBudget else withinMidPhaseBudget) {
+                    return@forEachIndexed
+                }
+                // A 2-frame turnaround drop (~50 ms at 60 fps) or 1-frame turnaround drop at 30 fps
+                // (~67 ms) stays within the mid-phase budget: downgrade to UNCERTAIN (PTS_GAP)
+                // rather than INVALID, reserving TURNAROUND_GAP for larger cuts.
+                if (isTurnaround && withinMidPhaseBudget) {
+                    reasons += QualityReason.PTS_GAP
+                    return@forEachIndexed
+                }
+            }
             if (severeGap != null && gap > severeGap) reasons += QualityReason.PTS_GAP
             else if (moderateGap != null && gap > moderateGap) reasons += QualityReason.PTS_GAP
-            if (sample.ordinal in (transitionEnd - 1)..(transitionStart + 1) && moderateGap != null && gap > moderateGap) {
+            if (isTurnaround && moderateGap != null && gap > moderateGap) {
                 reasons += QualityReason.TURNAROUND_GAP
             }
         }
-        val uncertainFraction = slice.count { it.trackingStatus == TrackingStatus.UNCERTAIN }.toDouble() / slice.size
-        if (uncertainFraction > config.maximumUncertainFraction ||
-            slice.any { it.trackingStatus == TrackingStatus.UNCERTAIN &&
-                abs(it.ordinal - transitionStart) <= 1 }) {
+        val totalBridgedMissing = bridgedExplicitInRep + bridgedUndeliveredInRep
+        if (maximumBridgedMissingFrames > 0 && totalBridgedMissing > 0) {
+            val totalExpectedFrames = qualitySlice.size + bridgedUndeliveredInRep
+            if (totalBridgedMissing.toDouble() / totalExpectedFrames > MAX_BRIDGED_MISSING_FRACTION) {
+                reasons += QualityReason.PTS_GAP
+            }
+        }
+        val uncertainFraction = qualitySlice.count { it.trackingStatus == TrackingStatus.UNCERTAIN }.toDouble() / qualitySlice.size
+        val turnaroundUncertainSamples = if (exercise.eccentricFirst) {
+            qualitySlice.filter {
+                it.trackingStatus == TrackingStatus.UNCERTAIN &&
+                    abs(it.ordinal - transitionStart) <= 1
+            }
+        } else {
+            emptyList()
+        }
+        // Require either sustained turnaround uncertainty (>= 2 frames) or a single frame that
+        // actually deviates from the fitted trajectory (> 5 mm) or has low confidence; a lone
+        // 1-frame flicker whose position stays tightly on the curve does not degrade the rep.
+        val meaningfulTurnaroundUncertainty = turnaroundUncertainSamples.size >= 2 ||
+            turnaroundUncertainSamples.any { sample ->
+                val residual = sample.fitResidualM
+                residual == null ||
+                    residual > TURNAROUND_UNCERTAIN_RESIDUAL_M ||
+                    sample.confidence < config.minimumMedianConfidence
+            }
+        if (uncertainFraction > config.maximumUncertainFraction || meaningfulTurnaroundUncertainty) {
             reasons += QualityReason.UNCERTAIN_TRACKING
         }
-        if (median(slice.map { it.confidence }) < config.minimumMedianConfidence) reasons += QualityReason.LOW_CONFIDENCE
-        val residuals = slice.mapNotNull { it.fitResidualM }
+        if (median(qualitySlice.map { it.confidence }) < config.minimumMedianConfidence) reasons += QualityReason.LOW_CONFIDENCE
+        val residuals = qualitySlice.mapNotNull { it.fitResidualM }
         if (residuals.isNotEmpty()) {
             val threshold = max(0.01, 6.0 * median(residuals))
             if (residuals.any { it > threshold }) reasons += QualityReason.DISCONTINUITY
         }
         val severe = QualityReason.TRACKING_LOST in reasons || QualityReason.TURNAROUND_GAP in reasons ||
-            (severeGap != null && slice.any { (it.gapBeforeUs ?: 0L) > severeGap })
+            (severeGap != null && qualitySlice.any { (it.gapBeforeUs ?: 0L) > severeGap })
         val quality = when {
             severe -> RepetitionQuality.INVALID
             reasons.isNotEmpty() -> RepetitionQuality.UNCERTAIN
             else -> RepetitionQuality.VALID
         }
         val metricValidity = if (quality == RepetitionQuality.INVALID) MetricValidity.INVALID else MetricValidity.VALID
+        val eccentricMetricValidity = if (eccentricTrackingLost) MetricValidity.INVALID else metricValidity
+        val eccentricReason = if (eccentricTrackingLost) QualityReason.TRACKING_LOST else reasons.firstOrNull()
         val reason = reasons.firstOrNull()
         val concentricTime = durationSeconds(concentric, samples)
         val eccentricTime = durationSeconds(eccentric, samples)
@@ -200,7 +320,8 @@ object EncoderAnalyzer {
         val mev = if (eccentricTime > 0.0 && eccentricStart != null && eccentricEnd != null) {
             (eccentricEnd - eccentricStart) / eccentricTime
         } else null
-        val positions = slice.mapNotNull { it.verticalPositionM }
+        val positions = (if (exercise.eccentricFirst) slice else concentricSlice).mapNotNull { it.verticalPositionM }
+            .ifEmpty { slice.mapNotNull { it.verticalPositionM } }
         val rom = if (positions.isNotEmpty()) positions.max() - positions.min() else null
         val peak = samples.subList(concentric.startSample, concentric.endSample + 1)
             .mapNotNull { it.verticalVelocityMps }.maxOrNull()
@@ -227,8 +348,8 @@ object EncoderAnalyzer {
             ))
             add(metric(EncoderMetricKey.ROM, rom, EncoderMetricUnit.METER, if (rom == null) MetricValidity.INVALID else metricValidity, reason))
             add(metric(EncoderMetricKey.CONCENTRIC_TIME, concentricTime.takeIf { it > 0.0 }, EncoderMetricUnit.SECOND, metricValidity, reason))
-            add(metric(EncoderMetricKey.ECCENTRIC_TIME, eccentricTime.takeIf { it > 0.0 }, EncoderMetricUnit.SECOND, metricValidity, reason))
-            add(metric(EncoderMetricKey.MEAN_ECCENTRIC_VELOCITY, mev, EncoderMetricUnit.METER_PER_SECOND, metricValidity, reason))
+            add(metric(EncoderMetricKey.ECCENTRIC_TIME, eccentricTime.takeIf { it > 0.0 }, EncoderMetricUnit.SECOND, eccentricMetricValidity, eccentricReason))
+            add(metric(EncoderMetricKey.MEAN_ECCENTRIC_VELOCITY, mev, EncoderMetricUnit.METER_PER_SECOND, eccentricMetricValidity, eccentricReason))
             if (pauseSeconds * 1_000_000.0 >= config.pauseDurationUs) {
                 add(metric(EncoderMetricKey.PAUSE_TIME, pauseSeconds, EncoderMetricUnit.SECOND, metricValidity, reason))
             }
@@ -318,6 +439,78 @@ object EncoderAnalyzer {
         if (times.size < 2) return null
         val medianDelta = medianLong(times.zipWithNext { a, b -> b - a }) ?: return null
         return if (medianDelta > 0L) 1_000_000.0 / medianDelta else null
+    }
+
+    /**
+     * Ordinals of unmeasured samples (explicit LOST or absent position) whose loss is not a bounded,
+     * recovered hole: the run exceeds [maximumBridgedMissingFrames] once the frames implied by the
+     * physical timestamps of the bounding measured samples are counted, or tracking never resumes.
+     */
+    private fun unrecoveredMissingOrdinals(
+        samples: List<EncoderSample>,
+        maximumBridgedMissingFrames: Int,
+        medianDeltaUs: Long?,
+    ): Set<Int> {
+        val missing = samples.indices.filter { index ->
+            val sample = samples[index]
+            sample.trackingStatus == TrackingStatus.LOST || sample.rawMetricPoint == null
+        }
+        if (missing.isEmpty()) return emptySet()
+        val unrecovered = HashSet<Int>()
+        var runStart = 0
+        while (runStart < missing.size) {
+            var runEnd = runStart
+            while (runEnd + 1 < missing.size && missing[runEnd + 1] == missing[runEnd] + 1) runEnd++
+            val firstMissing = missing[runStart]
+            val lastMissing = missing[runEnd]
+            val totalMissing = missingFramesAcrossRun(samples, firstMissing, lastMissing, medianDeltaUs)
+            val spanUs = runSpanUs(samples, firstMissing, lastMissing)
+            if (totalMissing == null ||
+                totalMissing > maximumBridgedMissingFrames ||
+                (spanUs != null && spanUs > MAX_BRIDGED_GAP_US)
+            ) {
+                for (index in runStart..runEnd) unrecovered += missing[index]
+            }
+            runStart = runEnd + 1
+        }
+        return unrecovered
+    }
+
+    private fun runSpanUs(
+        samples: List<EncoderSample>,
+        firstMissingOrdinal: Int,
+        lastMissingOrdinal: Int,
+    ): Long? {
+        val previousTime = samples.getOrNull(firstMissingOrdinal - 1)?.physicalTimeUs ?: return null
+        val nextTime = samples.getOrNull(lastMissingOrdinal + 1)?.physicalTimeUs ?: return null
+        return (nextTime - previousTime).takeIf { it > 0L }
+    }
+
+    /**
+     * Explicit missing samples in the run plus the camera frames that were never delivered, derived
+     * from the physical timestamps of the measured samples bounding the run. `null` means tracking
+     * never resumed after the loss.
+     */
+    private fun missingFramesAcrossRun(
+        samples: List<EncoderSample>,
+        firstMissingOrdinal: Int,
+        lastMissingOrdinal: Int,
+        medianDeltaUs: Long?,
+    ): Int? {
+        val runLength = lastMissingOrdinal - firstMissingOrdinal + 1
+        val previous = samples.getOrNull(firstMissingOrdinal - 1) ?: return runLength
+        // The run is maximal, so the adjacent sample is measured when it exists at all.
+        val next = samples.getOrNull(lastMissingOrdinal + 1) ?: return null
+        val previousTime = previous.physicalTimeUs ?: return runLength
+        val nextTime = next.physicalTimeUs ?: return runLength
+        if (medianDeltaUs == null || medianDeltaUs <= 0L || nextTime <= previousTime) return runLength
+        val intervals = ((nextTime - previousTime).toDouble() / medianDeltaUs).roundToInt()
+        return max(runLength, intervals - 1)
+    }
+
+    private fun impliedMissingFrames(gapUs: Long, frameIntervalUs: Long): Int {
+        if (frameIntervalUs <= 0L) return 0
+        return ((gapUs.toDouble() / frameIntervalUs).roundToInt() - 1).coerceAtLeast(0)
     }
 
     private fun median(values: List<Double>): Double {

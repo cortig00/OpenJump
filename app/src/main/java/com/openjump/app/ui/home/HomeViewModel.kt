@@ -61,7 +61,7 @@ class HomeViewModel(
                 withContext(Dispatchers.IO) {
                     angleRecentReader?.invoke() ?: loadRecentAngles(repository)
                 }
-            }.getOrNull() ?: return@launch
+            }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull() ?: return@launch
             recentAngles.value = loaded
         }
     }

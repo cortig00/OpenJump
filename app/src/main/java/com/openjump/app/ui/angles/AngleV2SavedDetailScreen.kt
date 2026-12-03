@@ -6,27 +6,36 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
@@ -50,6 +59,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -108,6 +118,10 @@ fun AngleV2SavedDetailScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val shareAllBusy by viewModel.shareAllBusy.collectAsStateWithLifecycle()
+    val deleting by viewModel.deleting.collectAsStateWithLifecycle()
+    val deleteFailed by viewModel.deleteFailed.collectAsStateWithLifecycle()
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var confirmDelete by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     // Un solo vuelo compartido entre las dos acciones: mientras una prepara, la otra no arranca.
     val frameShareBusy = remember { mutableStateOf(false) }
@@ -116,6 +130,9 @@ fun AngleV2SavedDetailScreen(
     LaunchedEffect(rootId) { viewModel.load(rootId) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.refresh() }
 
+    val loadedContent = (state as? AngleV2SavedDetailState.Loaded)?.content?.takeIf { it.rootId == rootId }
+    val singleFrame = loadedContent?.frames?.singleOrNull()
+
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -123,16 +140,80 @@ fun AngleV2SavedDetailScreen(
                 title = stringResource(R.string.angle_list_title),
                 onNavigationClick = onBack,
                 navigationContentDescription = stringResource(R.string.common_back),
+                actions = {
+                    if (loadedContent != null && loadedContent.frames.isNotEmpty()) {
+                        FilledTonalButton(
+                            onClick = {
+                                if (singleFrame != null) shareFrame(singleFrame) else shareAll()
+                            },
+                            enabled = !frameShareBusy.value && !shareAllBusy && !deleting,
+                            contentPadding = PaddingValues(horizontal = Spacing.md, vertical = 0.dp),
+                            modifier = Modifier.heightIn(min = 40.dp),
+                        ) {
+                            if (shareAllBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                                Spacer(Modifier.width(Spacing.xs))
+                            } else {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_angle_share),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(Spacing.xs))
+                            }
+                            Text(stringResource(R.string.result_share_action))
+                        }
+                    }
+                    if (loadedContent != null && viewModel.canDelete) {
+                        Box {
+                            val moreDescription = stringResource(R.string.encoder_reference_more_options)
+                            IconButton(
+                                onClick = { showOverflowMenu = true },
+                                enabled = !deleting && !shareAllBusy,
+                                modifier = Modifier.semantics { contentDescription = moreDescription },
+                            ) {
+                                AngleDetailOverflowDotsIcon()
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            stringResource(R.string.result_delete_action),
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
+                                    enabled = !deleting,
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        confirmDelete = true
+                                    },
+                                )
+                            }
+                        }
+                    }
+                },
             )
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
         when (val current = state) {
             AngleV2SavedDetailState.Loading -> DetailColumn(padding) {
-                Text(
-                    stringResource(R.string.angle_saved_loading),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                    Text(
+                        stringResource(R.string.angle_saved_loading),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
 
             AngleV2SavedDetailState.Missing -> DetailColumn(padding) {
@@ -162,23 +243,79 @@ fun AngleV2SavedDetailScreen(
             // cabecera) para no mostrar datos de un análisis bajo el id de otro.
             is AngleV2SavedDetailState.Loaded -> if (current.content.rootId != rootId) {
                 DetailColumn(padding) {
-                    Text(
-                        stringResource(R.string.angle_saved_loading),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Text(
+                            stringResource(R.string.angle_saved_loading),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             } else {
                 AngleV2SavedDetailContentHost(
                     content = current.content,
                     imageLoader = viewModel::image,
-                    shareEnabled = !frameShareBusy.value,
+                    shareEnabled = !frameShareBusy.value && !deleting,
                     shareAllBusy = shareAllBusy,
                     onShare = shareFrame,
                     onShareAll = shareAll,
                     padding = padding,
+                    showHeaderShareButton = false,
                 )
             }
         }
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text(stringResource(R.string.result_delete_title)) },
+            text = { Text(stringResource(R.string.result_delete_body)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDelete = false
+                        viewModel.delete(onDeleted = onBack)
+                    },
+                ) {
+                    Text(
+                        stringResource(R.string.result_delete_action),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = false }) {
+                    Text(stringResource(R.string.common_cancel))
+                }
+            },
+        )
+    }
+
+    if (deleteFailed) {
+        AlertDialog(
+            onDismissRequest = viewModel::acknowledgeDeleteFailure,
+            title = { Text(stringResource(R.string.result_delete_title)) },
+            text = { Text(stringResource(R.string.result_delete_error)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.acknowledgeDeleteFailure()
+                        viewModel.delete(onDeleted = onBack)
+                    },
+                ) {
+                    Text(stringResource(R.string.common_retry))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::acknowledgeDeleteFailure) {
+                    Text(stringResource(R.string.common_cancel))
+                }
+            },
+        )
     }
 }
 
@@ -215,6 +352,7 @@ internal fun AngleV2SavedDetailContentHost(
     onShareAll: () -> Unit,
     padding: PaddingValues,
     modifier: Modifier = Modifier,
+    showHeaderShareButton: Boolean = true,
 ) {
     val frames = content.frames
     var uiState by rememberSaveable(
@@ -256,6 +394,7 @@ internal fun AngleV2SavedDetailContentHost(
             shareEnabled = shareEnabled,
             onShare = onShare,
             onShareAll = onShareAll,
+            showShareButton = showHeaderShareButton,
         )
         AngleV2DetailTabs(
             state = state,
@@ -490,6 +629,7 @@ private fun AngleV2DetailHeader(
     shareEnabled: Boolean,
     onShare: (AngleV2SavedDetailFrame) -> Unit,
     onShareAll: () -> Unit,
+    showShareButton: Boolean = true,
 ) {
     val framesCount = content.frames.size
     val locale = currentAppLocale()
@@ -564,7 +704,7 @@ private fun AngleV2DetailHeader(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (content.frames.isNotEmpty()) {
+            if (showShareButton && content.frames.isNotEmpty()) {
                 IconButton(
                     onClick = {
                         if (singleFrame != null) onShare(singleFrame) else onShareAll()
@@ -714,28 +854,39 @@ private fun AngleV2FrameSelector(
                     R.string.angle_polish_open_in_analysis,
                     frame.displayFrameNumber,
                 )
-                TextButton(
+                FilterChip(
+                    selected = frame.frameId == selected.frameId,
                     onClick = { onSelect(frame.frameId) },
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .semantics { contentDescription = openLabel },
-                ) {
-                    Text(
-                        frame.displayFrameNumber.toString(),
-                        fontWeight = if (frame.frameId == selected.frameId) {
-                            FontWeight.SemiBold
-                        } else {
-                            FontWeight.Normal
-                        },
-                        color = if (frame.frameId == selected.frameId) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                }
+                    label = {
+                        Text(
+                            frame.displayFrameNumber.toString(),
+                            fontWeight = if (frame.frameId == selected.frameId) {
+                                FontWeight.SemiBold
+                            } else {
+                                FontWeight.Normal
+                            },
+                        )
+                    },
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun AngleDetailOverflowDotsIcon() {
+    val color = LocalContentColor.current
+    Canvas(modifier = Modifier.size(20.dp)) {
+        val radius = 2.dp.toPx()
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val step = 6.dp.toPx()
+        drawCircle(color = color, radius = radius, center = Offset(cx, cy - step))
+        drawCircle(color = color, radius = radius, center = Offset(cx, cy))
+        drawCircle(color = color, radius = radius, center = Offset(cx, cy + step))
     }
 }
 

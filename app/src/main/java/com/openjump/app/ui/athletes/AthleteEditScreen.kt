@@ -1,16 +1,29 @@
 package com.openjump.app.ui.athletes
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -25,7 +38,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -41,6 +57,9 @@ import com.openjump.app.ui.components.AthleteAvatar
 import com.openjump.app.ui.components.AthleteAvatarPickerDialog
 import com.openjump.app.ui.components.OpenJumpDateField
 import com.openjump.app.ui.components.OpenJumpTopAppBar
+import com.openjump.app.ui.components.WeightPickerField
+import com.openjump.app.ui.components.WeightRulerPreset
+import com.openjump.app.ui.components.WeightRulerSheet
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
@@ -86,6 +105,7 @@ fun AthleteEditScreen(
     var initialAvatarKey by rememberSaveable { mutableStateOf<String?>(null) }
     var initializedFor by rememberSaveable { mutableStateOf<Long?>(null) }
     var showAvatarPicker by rememberSaveable { mutableStateOf(false) }
+    var showWeightRuler by rememberSaveable { mutableStateOf(false) }
     var confirmPermanentDelete by rememberSaveable { mutableStateOf(false) }
     var deleting by remember { mutableStateOf(false) }
     var deleteFeedback by rememberSaveable { mutableStateOf<Int?>(null) }
@@ -147,6 +167,35 @@ fun AthleteEditScreen(
         )
     }
 
+    if (showWeightRuler) {
+        WeightRulerSheet(
+            title = stringResource(R.string.athlete_weight, massUnit.symbol),
+            initialCanonicalKg = parsedWeightKg,
+            unitProfile = unitSystem,
+            preset = WeightRulerPreset.BODY_WEIGHT,
+            onClear = {
+                weightInput = UnitAwareNumericInputState.initial("", unitSystem)
+                saveError = false
+                showWeightRuler = false
+            },
+            onDismiss = { showWeightRuler = false },
+            onConfirmCanonicalKg = { canonicalKg ->
+                val formatted = MeasurementFormatting.formatInputValue(
+                    canonicalKg,
+                    MeasurementQuantity.MASS_KG,
+                    unitSystem,
+                    locale,
+                    maximumDecimals = 2,
+                )
+                weightInput = UnitAwareNumericInputState.initial(formatted, unitSystem, canonicalKg)
+                saveError = false
+                showWeightRuler = false
+            },
+        )
+    }
+
+    var showOverflowMenu by remember { mutableStateOf(false) }
+
     Scaffold(
         topBar = {
             OpenJumpTopAppBar(
@@ -154,27 +203,105 @@ fun AthleteEditScreen(
                 onNavigationClick = onBack,
                 navigationContentDescription = stringResource(R.string.common_back),
                 actions = {
-                    TextButton(
-                        onClick = {
-                            saving = true
-                            saveError = false
-                            viewModel.update(
-                                name,
-                                parsedDate,
-                                sex,
-                                notes,
-                                avatarKey,
-                                parsedWeightKg,
-                                parsedHeightCm,
-                            ) { success ->
-                                saving = false
-                                if (success) onBack() else saveError = true
+                    if (athlete != null) {
+                        Box {
+                            val moreDescription = stringResource(R.string.encoder_reference_more_options)
+                            IconButton(
+                                onClick = { showOverflowMenu = true },
+                                enabled = !deleting && !saving,
+                                modifier = Modifier.semantics { contentDescription = moreDescription },
+                            ) {
+                                AthletesOverflowDotsIcon()
                             }
-                        },
-                        enabled = dirty && valid && !saving,
-                    ) { Text(stringResource(R.string.athlete_save)) }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false },
+                            ) {
+                                if (!personalMode) {
+                                    if (athlete!!.archivedAt == null) {
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.athlete_archive)) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                viewModel.archive()
+                                            },
+                                        )
+                                    } else {
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.athlete_restore)) },
+                                            onClick = {
+                                                showOverflowMenu = false
+                                                viewModel.restore()
+                                            },
+                                        )
+                                    }
+                                }
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            stringResource(R.string.athlete_delete_permanently),
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
+                                    enabled = !deleting,
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        confirmPermanentDelete = true
+                                    },
+                                )
+                            }
+                        }
+                    }
                 },
             )
+        },
+        bottomBar = {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                tonalElevation = 3.dp,
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .imePadding()
+                            .navigationBarsPadding()
+                            .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
+                    ) {
+                        Button(
+                            onClick = {
+                                saving = true
+                                saveError = false
+                                viewModel.update(
+                                    name,
+                                    parsedDate,
+                                    sex,
+                                    notes,
+                                    avatarKey,
+                                    parsedWeightKg,
+                                    parsedHeightCm,
+                                ) { success ->
+                                    saving = false
+                                    if (success) onBack() else saveError = true
+                                }
+                            },
+                            enabled = dirty && valid && !saving,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                        ) {
+                            if (saving) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                                Spacer(Modifier.width(Spacing.sm))
+                            }
+                            Text(stringResource(R.string.athlete_save))
+                        }
+                    }
+                }
+            }
         },
     ) { padding ->
         Column(
@@ -221,10 +348,11 @@ fun AthleteEditScreen(
                 onValueChange = { sex = it; saveError = false },
                 label = stringResource(R.string.athlete_sex_category),
             )
-            EditField(
-                value = weight,
-                onValueChange = { weightInput = UnitAwareNumericInputState.edited(it, unitSystem, MeasurementQuantity.MASS_KG, locale); saveError = false },
+            WeightPickerField(
                 label = stringResource(R.string.athlete_weight, massUnit.symbol),
+                valueText = weight,
+                unitSymbol = massUnit.symbol,
+                onClick = { showWeightRuler = true },
                 supportingText = when {
                     weightReview -> stringResource(R.string.unit_input_review_required)
                     weightInvalid -> stringResource(R.string.unit_input_invalid)
@@ -232,7 +360,7 @@ fun AthleteEditScreen(
                     else -> null
                 },
                 isError = weightError,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                modifier = Modifier.testTag("athlete-edit-weight"),
             )
             EditField(
                 value = height,
@@ -253,31 +381,6 @@ fun AthleteEditScreen(
                 label = stringResource(R.string.athlete_notes),
                 minLines = 4,
             )
-            if (athlete != null) {
-                Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                    Text(stringResource(R.string.athlete_management_actions), style = OpenJumpTypes.SectionTitle)
-                    if (!personalMode) {
-                        if (athlete!!.archivedAt == null) {
-                            TextButton(onClick = viewModel::archive) {
-                                Text(stringResource(R.string.athlete_archive))
-                            }
-                        } else {
-                            TextButton(onClick = viewModel::restore) {
-                                Text(stringResource(R.string.athlete_restore))
-                            }
-                        }
-                    }
-                    TextButton(
-                        onClick = { confirmPermanentDelete = true },
-                        enabled = !deleting,
-                    ) {
-                        Text(
-                            stringResource(R.string.athlete_delete_permanently),
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
-            }
         }
     }
 

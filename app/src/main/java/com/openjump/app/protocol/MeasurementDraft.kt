@@ -49,8 +49,15 @@ data class MeasurementDraft(
     fun nextRequiredEvent(): EventType? =
         markingEvents.firstOrNull { EventKey(it) !in events }
 
+    /** True when a horizontal jump was entered directly from a tape measure/mat without video calibration. */
+    val isManualHorizontalDistance: Boolean
+        get() = protocolId == ProtocolId.HORIZONTAL &&
+            horizontalJump == null &&
+            setup.distanceCm?.let { it.isFinite() && it > 0.0 } == true
+
     fun isComplete(): Boolean = if (protocolId == ProtocolId.HORIZONTAL) {
-        horizontalJump?.stage == HorizontalJumpStage.COMPLETE && horizontalJump.validationError() == null
+        isManualHorizontalDistance ||
+            (horizontalJump?.stage == HorizontalJumpStage.COMPLETE && horizontalJump.validationError() == null)
     } else {
         definition.mandatoryEvents.all { EventKey(it) in events }
     }
@@ -63,6 +70,7 @@ data class MeasurementDraft(
             return MeasurementValidationIssue.SETUP
         }
         if (protocolId == ProtocolId.HORIZONTAL) {
+            if (isManualHorizontalDistance) return null
             val horizontal = horizontalJump ?: return MeasurementValidationIssue.HORIZONTAL_NOT_STARTED
             return horizontal.validationIssue()
         }

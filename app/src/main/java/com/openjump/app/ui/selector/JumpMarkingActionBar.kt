@@ -109,6 +109,7 @@ internal fun JumpMarkingActionBar(
     onMark: (EventType) -> Unit,
     onCompute: () -> Unit,
     contextText: String? = null,
+    previewLabel: String? = null,
 ) {
     if (action is JumpMarkingAction.Hidden) return
 
@@ -179,12 +180,16 @@ internal fun JumpMarkingActionBar(
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         contentPadding = PaddingValues(vertical = 10.dp),
                     ) {
-                        Text(
-                            stringResource(
-                                seriesPresentation.computeResource,
-                                *seriesPresentation.computeArgs.toTypedArray(),
-                            ),
+                        val baseLabel = stringResource(
+                            seriesPresentation.computeResource,
+                            *seriesPresentation.computeArgs.toTypedArray(),
                         )
+                        val buttonLabel = if (action.enabled && !previewLabel.isNullOrBlank()) {
+                            "$baseLabel · $previewLabel"
+                        } else {
+                            baseLabel
+                        }
+                        Text(buttonLabel)
                     }
                 }
 

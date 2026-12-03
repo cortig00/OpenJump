@@ -1,14 +1,23 @@
 package com.openjump.app.ui.result
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -28,6 +37,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.openjump.app.R
@@ -59,6 +70,7 @@ fun SavedResultScreen(
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
     val shareScope = rememberCoroutineScope()
+    var showOverflowMenu by remember { mutableStateOf(false) }
     val contentState = state as? SavedResultState.Content
     val contentModel = contentState?.model
     Scaffold(
@@ -73,26 +85,55 @@ fun SavedResultScreen(
                 navigationContentDescription = stringResource(R.string.common_back),
                 actions = {
                     if (contentModel != null) {
-                        IconButton(
+                        val shareDescription = stringResource(R.string.result_share_action)
+                        FilledTonalButton(
                             onClick = {
                                 shareError = false
                                 showShareDialog = true
                             },
                             enabled = !deleting && !noteState.saving && !sharingCard,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .heightIn(min = 40.dp)
+                                .semantics { contentDescription = shareDescription },
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_angle_share),
-                                contentDescription = stringResource(R.string.result_share_action),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                stringResource(R.string.common_share),
+                                style = MaterialTheme.typography.labelLarge,
                             )
                         }
-                        TextButton(
-                            onClick = { confirmDelete = true },
-                            enabled = !deleting && !noteState.saving,
-                        ) {
-                            Text(
-                                stringResource(R.string.result_delete_action),
-                                color = MaterialTheme.colorScheme.error,
-                            )
+                        Box {
+                            val moreDescription = stringResource(R.string.encoder_reference_more_options)
+                            IconButton(
+                                onClick = { showOverflowMenu = true },
+                                enabled = !deleting && !noteState.saving,
+                            ) {
+                                ResultOverflowDotsIcon(contentDescription = moreDescription)
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            stringResource(R.string.result_delete_action),
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
+                                    enabled = !deleting && !noteState.saving,
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        confirmDelete = true
+                                    },
+                                )
+                            }
                         }
                     }
                 },
@@ -186,12 +227,16 @@ fun SavedResultScreen(
             val events = contentState.shareEvents
             val takeoffPts = events.firstOrNull { it.type == com.openjump.app.protocol.EventType.TAKEOFF }?.ptsUs
             val landingPts = events.lastOrNull { it.type == com.openjump.app.protocol.EventType.LANDING }?.ptsUs
+            val firstEventPts = events.minOfOrNull { it.ptsUs } ?: takeoffPts
+            val lastEventPts = events.maxOfOrNull { it.ptsUs } ?: landingPts ?: takeoffPts
             buildJumpVideoExportSource(
                 videoUri = contentState.shareVideoUri,
                 videoIndex = null,
                 cardData = baseCardData,
                 takeoffPtsUs = takeoffPts,
                 landingPtsUs = landingPts,
+                firstEventPtsUs = firstEventPts,
+                lastEventPtsUs = lastEventPts,
                 readyLabel = readyLabel,
                 inFlightLabel = inFlightLabel,
                 landedLabel = landedLabel,
@@ -209,7 +254,7 @@ fun SavedResultScreen(
                 shareScope.launch {
                     val launched = runCatching {
                         JumpResultShareStager.share(context, baseCardData, chooserTitle, options, photos)
-                    }.getOrDefault(false)
+                    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(false)
                     sharingCard = false
                     if (launched) showShareDialog = false else shareError = true
                 }

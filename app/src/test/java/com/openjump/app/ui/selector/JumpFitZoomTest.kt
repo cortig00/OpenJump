@@ -67,9 +67,13 @@ class JumpFitZoomTest {
     }
 
     @Test
-    fun `Horizontal nunca habilita el zoom FIT`() {
-        assertFalse(
-            "Horizontal guarda coordenadas y calibración; conserva FIT/CROP",
+    fun `Horizontal tambien habilita el zoom FIT sin borrador Encoder`() {
+        assertTrue(
+            "Horizontal necesita zoom FIT para afinar los 4 puntos sobre el suelo",
+            isJumpFitZoomEligible(ProtocolId.HORIZONTAL, temporalMarkingEventCount = 0, encoderDraftPresent = false),
+        )
+        assertTrue(
+            "Horizontal también habilita zoom FIT aunque reciba eventos temporales",
             isJumpFitZoomEligible(ProtocolId.HORIZONTAL, temporalMarkingEventCount = 3, encoderDraftPresent = false),
         )
     }
@@ -93,10 +97,14 @@ class JumpFitZoomTest {
     }
 
     @Test
-    fun `Encoder nunca habilita el zoom FIT`() {
+    fun `Encoder tambien habilita el zoom FIT`() {
+        assertTrue(
+            "Encoder sin protocolo de salto habilita el zoom FIT 1x-4x",
+            isJumpFitZoomEligible(null, temporalMarkingEventCount = 0, encoderDraftPresent = true),
+        )
         for (protocol in temporalProtocols + ProtocolId.HORIZONTAL) {
-            assertFalse(
-                "$protocol con borrador Encoder conserva su referencia/revisión",
+            assertTrue(
+                "$protocol con borrador Encoder también habilita zoom FIT",
                 isJumpFitZoomEligible(protocol, temporalMarkingEventCount = 3, encoderDraftPresent = true),
             )
         }

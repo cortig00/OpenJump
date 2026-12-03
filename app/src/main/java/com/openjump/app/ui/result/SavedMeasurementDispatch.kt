@@ -26,7 +26,9 @@ fun SavedMeasurementDispatch(
     var protocol by remember(assessmentId) { mutableStateOf<ProtocolId?>(null) }
     var loaded by remember(assessmentId) { mutableStateOf(false) }
     LaunchedEffect(assessmentId) {
-        protocol = runCatching { app.repository.measurementById(assessmentId)?.protocolId }.getOrNull()
+        protocol = runCatching { app.repository.measurementById(assessmentId)?.protocolId }
+            .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
+            .getOrNull()
         loaded = true
     }
     when {

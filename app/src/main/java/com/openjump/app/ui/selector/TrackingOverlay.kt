@@ -8,12 +8,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
@@ -23,10 +26,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
 import com.openjump.app.encoder.PlateDetection
+import com.openjump.app.measurement.PlanePerspectiveModel
 import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.tracking.TrackingFrameResult
 import com.openjump.app.tracking.TrackingStatus
-import com.openjump.app.ui.theme.OpenJumpTheme
+import com.openjump.app.tracking.TrackingVisualStyle
 
 @Composable
 fun TrackingOverlay(
@@ -38,6 +42,7 @@ fun TrackingOverlay(
     selectionEnabled: Boolean,
     onTargetSelected: (ImagePoint) -> Unit,
     modifier: Modifier = Modifier,
+    trackedPerspective: PlanePerspectiveModel? = null,
 ) {
     val status = current?.result?.sample?.status
     // Phase-aware: READY (and other non-IDLE phases) must read as the phase,
@@ -67,23 +72,34 @@ fun TrackingOverlay(
             TrackingPhase.ERROR -> R.string.selector_tracking_status_error
         },
     )
+    val colorblind = com.openjump.app.ui.theme.OpenJumpTheme.colors.colorblindSafe
+    val trackingGreen = Color(TrackingVisualStyle.trackingArgb(colorblind))
+    val uncertainAmber = Color(TrackingVisualStyle.uncertainArgb(colorblind))
+    val lostRed = Color(TrackingVisualStyle.lostArgb(colorblind))
+    val neutralWhite = Color(TrackingVisualStyle.NEUTRAL_ARGB)
+    // High-contrast video-overlay palette (independent of Light/Dark UI theme) so the
+    // tracked plate, trajectory and status badge match the exported result video and stay
+    // crisp over dark gym footage.
     val color = when (trackingPhase) {
-        TrackingPhase.LOST, TrackingPhase.ERROR -> MaterialTheme.colorScheme.error
-        TrackingPhase.COMPLETED -> when (status) {
-            TrackingStatus.UNCERTAIN -> OpenJumpTheme.colors.warning
-            TrackingStatus.LOST -> MaterialTheme.colorScheme.error
-            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        TrackingPhase.LOST, TrackingPhase.ERROR -> lostRed
+        TrackingPhase.PROCESSING, TrackingPhase.COMPLETED -> when (status) {
+            TrackingStatus.UNCERTAIN -> uncertainAmber
+            TrackingStatus.LOST -> lostRed
+            else -> trackingGreen
         }
+        TrackingPhase.READY -> trackingGreen
+        TrackingPhase.INITIALIZING -> neutralWhite
         TrackingPhase.IDLE -> when (status) {
-            TrackingStatus.TRACKING -> OpenJumpTheme.colors.positive
-            TrackingStatus.UNCERTAIN -> OpenJumpTheme.colors.warning
-            TrackingStatus.LOST -> MaterialTheme.colorScheme.error
-            null -> MaterialTheme.colorScheme.onSurfaceVariant
+            TrackingStatus.TRACKING -> trackingGreen
+            TrackingStatus.UNCERTAIN -> uncertainAmber
+            TrackingStatus.LOST -> lostRed
+            null -> neutralWhite
         }
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    // Reference oval uses a neutral tone computed in @Composable context (Canvas is DrawScope).
-    val referenceColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.92f)
+    // Reference oval uses a clean neutral tone over video, separate from the active tracking color.
+    val referenceColor = neutralWhite.copy(alpha = 0.72f)
+    val latestMapper by rememberUpdatedState(mapper)
+    val latestOnTargetSelected by rememberUpdatedState(onTargetSelected)
     // F010/F037: main overlay stays plain (phase only). The graphical trajectory
     // path below remains visible; raw visible-point counts live in the collapsed
     // technical details (TechnicalDetailsDisclosure), not in this semantics.
@@ -92,11 +108,11 @@ fun TrackingOverlay(
             .semantics {
                 contentDescription = statusLabel
             }
-            .pointerInput(mapper, selectionEnabled) {
+            .pointerInput(selectionEnabled) {
                 if (selectionEnabled) {
                     detectTapGestures { offset ->
-                        mapper.viewToVideo(ImagePoint(offset.x.toDouble(), offset.y.toDouble()))
-                            ?.let(onTargetSelected)
+                        latestMapper.viewToVideo(ImagePoint(offset.x.toDouble(), offset.y.toDouble()))
+                            ?.let(latestOnTargetSelected)
                     }
                 }
             },
@@ -110,11 +126,13 @@ fun TrackingOverlay(
                     if (index == 0) path.moveTo(mapped.x.toFloat(), mapped.y.toFloat())
                     else path.lineTo(mapped.x.toFloat(), mapped.y.toFloat())
                 }
-                drawPath(path, color.copy(alpha = 0.65f), style = Stroke(width = 3f))
+                drawPath(path, Color.Black.copy(alpha = 0.45f), style = Stroke(width = 5f, cap = StrokeCap.Round))
+                drawPath(path, color.copy(alpha = 0.78f), style = Stroke(width = 3f, cap = StrokeCap.Round))
             }
-            validPoints.forEach { point ->
+            validPoints.forEachIndexed { idx, point ->
+                val frac = (idx + 1).toFloat() / validPoints.size.coerceAtLeast(1)
                 val mapped = mapper.videoToView(point)
-                drawCircle(color.copy(alpha = 0.55f), radius = 3f, center = mapped.offset())
+                drawCircle(color.copy(alpha = 0.18f + 0.42f * frac), radius = 2.5f, center = mapped.offset())
             }
 
             plateDetection?.let { plate ->
@@ -150,29 +168,76 @@ fun TrackingOverlay(
                 }
             }
 
-            // Real ROI rectangle stays prominent: the zone inside it is followed.
-            current?.result?.region?.let { region ->
-                val topLeft = mapper.videoToView(ImagePoint(region.left, region.top))
-                val bottomRight = mapper.videoToView(ImagePoint(region.right, region.bottom))
-                drawRect(
-                    color = color,
-                    topLeft = topLeft.offset(),
-                    size = Size(
-                        (bottomRight.x - topLeft.x).toFloat(),
-                        (bottomRight.y - topLeft.y).toFloat(),
+            val livePoint = current?.result?.sample?.point
+            if (trackedPerspective != null && livePoint != null) {
+                // Draw the real calibrated plate ellipse centered on the tracked barbell axle.
+                val center = mapper.videoToView(livePoint).offset()
+                val cosPhi = kotlin.math.cos(trackedPerspective.angleRadians)
+                val sinPhi = kotlin.math.sin(trackedPerspective.angleRadians)
+                val majorEdge = mapper.videoToView(
+                    ImagePoint(
+                        livePoint.x + cosPhi * trackedPerspective.semiMajorPx,
+                        livePoint.y + sinPhi * trackedPerspective.semiMajorPx,
                     ),
-                    style = Stroke(width = 5f),
-                )
+                ).offset()
+                val minorEdge = mapper.videoToView(
+                    ImagePoint(
+                        livePoint.x - sinPhi * trackedPerspective.semiMinorPx,
+                        livePoint.y + cosPhi * trackedPerspective.semiMinorPx,
+                    ),
+                ).offset()
+                val majorRadius = (majorEdge - center).getDistance()
+                val minorRadius = (minorEdge - center).getDistance()
+                val angleDegrees = kotlin.math.atan2(
+                    (majorEdge.y - center.y).toDouble(),
+                    (majorEdge.x - center.x).toDouble(),
+                ).toFloat() * 180f / kotlin.math.PI.toFloat()
+                rotate(angleDegrees, center) {
+                    val topLeft = Offset(center.x - majorRadius, center.y - minorRadius)
+                    val ovalSize = Size(majorRadius * 2f, minorRadius * 2f)
+                    drawOval(Color.Black.copy(alpha = 0.65f), topLeft, ovalSize, style = Stroke(width = 4.dp.toPx()))
+                    drawOval(color, topLeft, ovalSize, style = Stroke(width = 2.dp.toPx()))
+                }
+            } else {
+                // Non-plate ROI rectangle stays prominent for manual A–B / arbitrary zones.
+                current?.result?.region?.let { region ->
+                    val topLeft = mapper.videoToView(ImagePoint(region.left, region.top))
+                    val bottomRight = mapper.videoToView(ImagePoint(region.right, region.bottom))
+                    drawRect(
+                        color = color,
+                        topLeft = topLeft.offset(),
+                        size = Size(
+                            (bottomRight.x - topLeft.x).toFloat(),
+                            (bottomRight.y - topLeft.y).toFloat(),
+                        ),
+                        style = Stroke(width = 5f),
+                    )
+                }
             }
             // Micro-features subdued: diagnostic data retained in technical details.
             current?.result?.featurePoints?.forEach { feature ->
                 drawCircle(color.copy(alpha = 0.30f), radius = 2f, center = mapper.videoToView(feature).offset())
             }
-            current?.result?.sample?.point?.let { point ->
+            livePoint?.let { point ->
+                // Precision hollow center reticle so the actual barbell hub remains visible inside.
                 val mapped = mapper.videoToView(point).offset()
-                drawCircle(Color.Black.copy(alpha = 0.75f), radius = 13f, center = mapped)
-                drawCircle(color, radius = 9f, center = mapped)
-                drawCircle(Color.White, radius = 9f, center = mapped, style = Stroke(width = 2f))
+                val ringRadius = 5.dp.toPx()
+                val innerGap = 7.dp.toPx()
+                val outerTick = 12.dp.toPx()
+                val casing = 3.dp.toPx()
+                val stroke = 1.5.dp.toPx()
+                drawCircle(Color.Black.copy(alpha = 0.78f), radius = ringRadius, center = mapped, style = Stroke(width = casing))
+                drawCircle(color, radius = ringRadius, center = mapped, style = Stroke(width = stroke))
+                val ticks = listOf(
+                    Offset(mapped.x - outerTick, mapped.y) to Offset(mapped.x - innerGap, mapped.y),
+                    Offset(mapped.x + innerGap, mapped.y) to Offset(mapped.x + outerTick, mapped.y),
+                    Offset(mapped.x, mapped.y - outerTick) to Offset(mapped.x, mapped.y - innerGap),
+                    Offset(mapped.x, mapped.y + innerGap) to Offset(mapped.x, mapped.y + outerTick),
+                )
+                ticks.forEach { (start, end) ->
+                    drawLine(Color.Black.copy(alpha = 0.78f), start, end, strokeWidth = casing, cap = StrokeCap.Round)
+                    drawLine(Color.White, start, end, strokeWidth = stroke, cap = StrokeCap.Round)
+                }
             }
         }
 

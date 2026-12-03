@@ -86,6 +86,7 @@ data class DisplayPreferences(
     val unitProfile: UnitProfile = UnitProfile.METRIC,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = false,
+    val colorblindMode: Boolean = false,
 ) {
     /** Compatibility projection for callers not yet migrated. */
     val unitSystem: UnitSystem
@@ -105,8 +106,11 @@ object DisplayPreferencesCodec {
     const val KEY_LEGACY_SYSTEM = "display_unit_system"
     const val KEY_THEME = "display_theme_mode"
     const val KEY_DYNAMIC_COLOR = "display_dynamic_color"
+    const val KEY_COLORBLIND_MODE = "display_colorblind_mode"
 
     fun decodeDynamicColor(raw: String?): Boolean = raw == "true"
+
+    fun decodeColorblindMode(raw: String?): Boolean = raw == "true"
 
     data class Snapshot(val values: Map<String, String?>) {
         operator fun get(key: String): String? = values[key]
@@ -176,6 +180,12 @@ class DisplayPreferencesStore(context: Context) {
         _state.value = _state.value.copy(dynamicColor = enabled)
     }
 
+    fun setColorblindMode(enabled: Boolean) {
+        preferences.edit().putString(DisplayPreferencesCodec.KEY_COLORBLIND_MODE, enabled.toString()).apply()
+        com.openjump.app.tracking.TrackingVisualStyle.colorblindSafe = enabled
+        _state.value = _state.value.copy(colorblindMode = enabled)
+    }
+
     private fun read(): DisplayPreferences {
         val snapshot = DisplayPreferencesCodec.Snapshot(
             listOf(
@@ -189,12 +199,16 @@ class DisplayPreferencesStore(context: Context) {
                 DisplayPreferencesCodec.KEY_LEGACY_SYSTEM,
                 DisplayPreferencesCodec.KEY_THEME,
                 DisplayPreferencesCodec.KEY_DYNAMIC_COLOR,
+                DisplayPreferencesCodec.KEY_COLORBLIND_MODE,
             ).associateWith { preferences.getString(it, null) },
         )
+        val colorblind = DisplayPreferencesCodec.decodeColorblindMode(snapshot[DisplayPreferencesCodec.KEY_COLORBLIND_MODE])
+        com.openjump.app.tracking.TrackingVisualStyle.colorblindSafe = colorblind
         return DisplayPreferences(
             unitProfile = DisplayPreferencesCodec.decode(snapshot),
             themeMode = ThemeMode.decode(snapshot[DisplayPreferencesCodec.KEY_THEME]),
             dynamicColor = DisplayPreferencesCodec.decodeDynamicColor(snapshot[DisplayPreferencesCodec.KEY_DYNAMIC_COLOR]),
+            colorblindMode = colorblind,
         )
     }
 

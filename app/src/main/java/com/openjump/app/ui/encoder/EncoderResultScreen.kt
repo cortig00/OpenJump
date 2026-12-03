@@ -69,10 +69,12 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.openjump.app.R
 import com.openjump.app.encoder.EncoderAnalysis
 import com.openjump.app.encoder.EncoderAnalysisWarnings
+import com.openjump.app.encoder.EncoderExercise
 import com.openjump.app.encoder.EncoderMetric
 import com.openjump.app.encoder.EncoderMetricKey
 import com.openjump.app.encoder.EncoderMetricUnit
 import com.openjump.app.encoder.EncoderRepetition
+import com.openjump.app.encoder.EncoderResultDerivedMetrics
 import com.openjump.app.encoder.EncoderSeriesKind
 import com.openjump.app.encoder.MetricValidity
 import com.openjump.app.encoder.RepetitionQuality
@@ -84,12 +86,15 @@ import com.openjump.app.ui.MeasurementQuantity
 import com.openjump.app.ui.currentAppLocale
 import com.openjump.app.ui.components.OpenJumpTopAppBar
 import com.openjump.app.ui.components.StatusPill
+import com.openjump.app.ui.components.WeightRulerPreset
+import com.openjump.app.ui.components.WeightRulerSheet
 import com.openjump.app.ui.theme.OpenJumpTheme
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
 import com.openjump.app.video.VideoFrameIndex
 import com.openjump.app.video.EncoderPlaybackCoordinator
+import com.openjump.app.ui.explanationResource
 import com.openjump.app.ui.titleResource
 import com.openjump.app.ui.result.JumpResultShareCardData
 import com.openjump.app.ui.result.JumpResultShareMetric
@@ -166,6 +171,9 @@ fun EncoderResultScreen(
                 },
                 saving = current.saving,
                 saved = current.savedId != null,
+                derived = current.derived,
+                onLoadChange = viewModel::setLoad,
+                loadEditEnabled = current.canEditLoad(),
                 noteDraft = current.noteDraft,
                 onNoteChange = viewModel::editNote,
                 onRemoveRepetition = if (!current.saving && current.savedId == null) {
@@ -215,6 +223,10 @@ fun SavedEncoderResultScreen(
     val deleting by viewModel.deleting.collectAsStateWithLifecycle()
     val deleteFailed by viewModel.deleteFailed.collectAsStateWithLifecycle()
     val noteState by viewModel.noteState.collectAsStateWithLifecycle()
+    val derived by viewModel.derived.collectAsStateWithLifecycle()
+    val loadBusy by viewModel.loadBusy.collectAsStateWithLifecycle()
+    val repetitionsBusy by viewModel.repetitionsBusy.collectAsStateWithLifecycle()
+    val actionError by viewModel.actionError.collectAsStateWithLifecycle()
     var editNote by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
     var showShareStudio by rememberSaveable { mutableStateOf(false) }
@@ -227,7 +239,7 @@ fun SavedEncoderResultScreen(
         topBar = {
             OpenJumpTopAppBar(
                 title = stringResource(R.string.encoder_saved_title),
-                onNavigationClick = { if (!noteState.saving) onBack() },
+                onNavigationClick = { if (!noteState.saving && !repetitionsBusy) onBack() },
                 navigationContentDescription = stringResource(R.string.common_back),
                 actions = {
                     if (savedContent != null) {
@@ -236,7 +248,7 @@ fun SavedEncoderResultScreen(
                                 shareError = false
                                 showShareStudio = true
                             },
-                            enabled = !deleting && !noteState.saving && !sharingCard,
+                            enabled = !deleting && !noteState.saving && !sharingCard && !loadBusy && !repetitionsBusy,
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_angle_share),
@@ -245,7 +257,7 @@ fun SavedEncoderResultScreen(
                         }
                         TextButton(
                             onClick = { confirmDelete = true },
-                            enabled = !deleting && !noteState.saving,
+                            enabled = !deleting && !noteState.saving && !loadBusy && !repetitionsBusy,
                         ) {
                             Text(
                                 stringResource(R.string.result_delete_action),
@@ -279,7 +291,14 @@ fun SavedEncoderResultScreen(
                 ),
                 videoUri = current.stored.videoUri,
                 noteDraft = current.stored.notes,
-                noteEnabled = !deleting && !noteState.saving,
+                noteEnabled = !deleting && !noteState.saving && !loadBusy && !repetitionsBusy,
+                derived = derived,
+                onLoadChange = viewModel::editLoad,
+                loadEditEnabled = viewModel.canEditLoad(),
+                loadBusy = loadBusy,
+                onRemoveRepetition = if (viewModel.canEditRepetitions()) {
+                    { ordinal -> viewModel.removeRepetition(ordinal) }
+                } else null,
                 onNoteEdit = { editNote = true },
                 onNoteDelete = { editNote = true },
                 modifier = Modifier.padding(padding),
@@ -318,6 +337,23 @@ fun SavedEncoderResultScreen(
             onDelete = if ((state as? SavedEncoderState.Content)?.stored?.notes != null) {{ viewModel.deleteNote { editNote = false } }} else null,
             onRetry = viewModel::retryNote,
             onDismiss = { editNote = false },
+        )
+    }
+
+    if (actionError != null) {
+        AlertDialog(
+            onDismissRequest = viewModel::acknowledgeActionError,
+            title = { Text(stringResource(R.string.encoder_save_error_title)) },
+            text = { Text(stringResource(R.string.encoder_save_error_body)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.acknowledgeActionError()
+                    },
+                ) {
+                    Text(stringResource(R.string.video_source_close))
+                }
+            },
         )
     }
 
@@ -412,6 +448,8 @@ fun EncoderResultContent(
     onSave: (() -> Unit)? = null,
     saving: Boolean = false,
     saved: Boolean = false,
+    /** Instant power / estimated 1RM for the current load (never recomputed by the screen). */
+    derived: EncoderResultDerivedMetrics = EncoderResultDerivedMetrics(),
     onHome: (() -> Unit)? = null,
     videoUri: String? = null,
     videoIndex: VideoFrameIndex? = null,
@@ -421,6 +459,10 @@ fun EncoderResultContent(
     onNoteEdit: (() -> Unit)? = null,
     onNoteDelete: (() -> Unit)? = null,
     onRemoveRepetition: ((Int) -> Unit)? = null,
+    /** Load-only correction callback; shared by the fresh and the saved result screens. */
+    onLoadChange: ((Double) -> Unit)? = null,
+    loadEditEnabled: Boolean = false,
+    loadBusy: Boolean = false,
     onPlaybackPlayerLifecycleChanged: ((Boolean) -> Unit)? = null,
 ) {
     var uiState by rememberSaveable(stateSaver = EncoderResultUiState.StateSaver) {
@@ -439,6 +481,7 @@ fun EncoderResultContent(
     var technicalExpanded by rememberSaveable { mutableStateOf(false) }
     var contextExpanded by rememberSaveable { mutableStateOf(false) }
     var showSaveErrorDetails by remember { mutableStateOf(false) }
+    var showLoadRuler by remember { mutableStateOf(false) }
     var confirmation by remember { mutableStateOf<EncoderConfirmation?>(null) }
     var deleteConfirmation by remember { mutableStateOf<EncoderDeleteConfirmation?>(null) }
     val selected = uiState.selectedOrdinal?.let { ordinal ->
@@ -514,10 +557,14 @@ fun EncoderResultContent(
     }
 
     deleteConfirmation?.let { action ->
+        val deleteTitle = stringResource(R.string.encoder_delete_repetition_title, action.ordinal + 1)
+        val deleteMessage = stringResource(R.string.encoder_delete_repetition_message, action.ordinal + 1)
+        val deleteConfirmLabel = stringResource(R.string.encoder_delete_repetition_confirm)
+        val cancelLabel = stringResource(R.string.common_cancel)
         AlertDialog(
             onDismissRequest = { deleteConfirmation = null },
-            title = { Text(stringResource(R.string.encoder_delete_repetition_title, action.ordinal + 1)) },
-            text = { Text(stringResource(R.string.encoder_delete_repetition_message, action.ordinal + 1)) },
+            title = { Text(deleteTitle) },
+            text = { Text(deleteMessage) },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -526,44 +573,69 @@ fun EncoderResultContent(
                     },
                 ) {
                     Text(
-                        stringResource(R.string.encoder_delete_repetition_confirm),
+                        deleteConfirmLabel,
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
             },
             dismissButton = {
                 TextButton(onClick = { deleteConfirmation = null }) {
-                    Text(stringResource(R.string.common_cancel))
+                    Text(cancelLabel)
                 }
             },
         )
     }
     confirmation?.let { action ->
+        val confirmTitle = stringResource(action.title)
+        val confirmMessage = stringResource(action.message)
+        val confirmButtonLabel = stringResource(action.confirm)
+        val cancelLabel = stringResource(R.string.common_cancel)
         AlertDialog(
             onDismissRequest = { confirmation = null },
-            title = { Text(stringResource(action.title)) },
-            text = { Text(stringResource(action.message)) },
+            title = { Text(confirmTitle) },
+            text = { Text(confirmMessage) },
             confirmButton = {
                 TextButton(onClick = { confirmation = null; action.onConfirm() }) {
-                    Text(stringResource(action.confirm))
+                    Text(confirmButtonLabel)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { confirmation = null }) {
-                    Text(stringResource(R.string.common_cancel))
+                    Text(cancelLabel)
                 }
             },
         )
     }
     if (showMetricsHelp) EncoderMetricsHelpSheet(onDismiss = { showMetricsHelp = false })
+    if (showLoadRuler && onLoadChange != null) {
+        WeightRulerSheet(
+            title = stringResource(
+                if (analysis.setup.exercise == EncoderExercise.PULL_UP) {
+                    R.string.encoder_added_load
+                } else {
+                    R.string.encoder_total_load
+                },
+            ),
+            initialCanonicalKg = analysis.setup.loadKg,
+            unitProfile = LocalUnitSystem.current,
+            preset = WeightRulerPreset.BARBELL_LOAD,
+            onDismiss = { showLoadRuler = false },
+            onConfirmCanonicalKg = { canonicalKg ->
+                showLoadRuler = false
+                onLoadChange.invoke(canonicalKg)
+            },
+        )
+    }
     if (showSaveErrorDetails && saveError != null) {
+        val saveErrorTitle = stringResource(R.string.encoder_save_error_title)
+        val cancelLabel = stringResource(R.string.common_cancel)
         AlertDialog(
             onDismissRequest = { showSaveErrorDetails = false },
-            title = { Text(stringResource(R.string.encoder_save_error_title)) },
+            title = { Text(saveErrorTitle) },
             text = { Text(saveError) },
             confirmButton = {
                 TextButton(onClick = { showSaveErrorDetails = false }) {
-                    Text(stringResource(R.string.common_cancel))
+                    Text(cancelLabel)
                 }
             },
         )
@@ -632,9 +704,11 @@ fun EncoderResultContent(
                             analysis = analysis,
                             onHelp = { showMetricsHelp = true },
                             helpDescription = helpDescription,
+                            loadEditEnabled = loadEditEnabled && !loadBusy,
+                            onEditLoad = onLoadChange?.let { { showLoadRuler = true } },
                         )
                     }
-                    item { EncoderSetSummary(analysis) }
+                    item { EncoderSetSummary(analysis, derived) }
                     if (hasNoValidRepetitions) {
                         item {
                             EncoderInfoNote(
@@ -998,6 +1072,8 @@ private fun EncoderResultHeading(
     analysis: EncoderAnalysis,
     onHelp: () -> Unit,
     helpDescription: String,
+    loadEditEnabled: Boolean = false,
+    onEditLoad: (() -> Unit)? = null,
 ) {
     val load = MeasurementFormatting.format(
         analysis.setup.loadKg,
@@ -1022,11 +1098,34 @@ private fun EncoderResultHeading(
                 }.testTag("encoder-summary-help"),
             ) { Icon(painterResource(R.drawable.ic_info), contentDescription = null) }
         }
-        Text(
-            stringResource(R.string.encoder_result_load, load),
-            style = OpenJumpTypes.Secondary,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                stringResource(R.string.encoder_result_load, load),
+                modifier = Modifier.weight(1f),
+                style = OpenJumpTypes.Secondary,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (onEditLoad != null) {
+                val editDescription = stringResource(R.string.encoder_total_load)
+                IconButton(
+                    onClick = onEditLoad,
+                    enabled = loadEditEnabled,
+                    modifier = Modifier
+                        .widthIn(min = 48.dp)
+                        .heightIn(min = 48.dp)
+                        .semantics {
+                            contentDescription = editDescription
+                            stateDescription = load
+                        }
+                        .testTag("encoder-edit-load"),
+                ) {
+                    Icon(painterResource(R.drawable.ic_edit), contentDescription = null)
+                }
+            }
+        }
         Text(
             stringResource(R.string.encoder_help_metrics_intro),
             modifier = Modifier.testTag("encoder-summary-metrics-intro"),
@@ -1226,6 +1325,7 @@ private fun SelectedRepetitionAnalysisHeader(
                 style = OpenJumpTypes.Secondary,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            RepetitionQualityExplanation(repetition)
         }
         BoxWithConstraints(Modifier.fillMaxWidth().testTag("encoder-analysis-metrics")) {
             val useFlow = maxWidth < 340.dp || (LocalDensity.current.fontScale >= 1.3f && maxWidth < 440.dp)
@@ -1342,10 +1442,12 @@ private fun PersistedEncoderContextCard(context: PersistedEncoderContext) {
 }
 
 @Composable
-private fun EncoderSetSummary(analysis: EncoderAnalysis) {
+private fun EncoderSetSummary(analysis: EncoderAnalysis, derived: EncoderResultDerivedMetrics) {
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
     val speedUnit = MeasurementFormatting.unit(MeasurementQuantity.SPEED_MPS, unitSystem)
+    val powerUnit = MeasurementFormatting.unit(MeasurementQuantity.POWER_W, unitSystem)
+    val massUnit = MeasurementFormatting.unit(MeasurementQuantity.MASS_KG, unitSystem)
     val valid = analysis.repetitions.count { it.quality == RepetitionQuality.VALID }
     val uncertainNumbers = uncertainRepetitionNumbers(analysis.repetitions)
     val uncertain = uncertainNumbers.size
@@ -1385,6 +1487,28 @@ private fun EncoderSetSummary(analysis: EncoderAnalysis) {
                     hero = true,
                 )
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            // Power and 1RM are kinematic estimates from the declared load + measured velocity:
+            // they update instantly when the load is corrected, without retracking the video.
+            EncoderSummaryMetricRow(
+                label = stringResource(R.string.encoder_live_power_label),
+                value = derived.power?.meanPowerWatts?.let {
+                    MeasurementFormatting.formatValue(it, MeasurementQuantity.POWER_W, unitSystem, locale)
+                },
+                unit = derived.power?.let { powerUnit.symbol },
+                testTag = "encoder-summary-power",
+            )
+            EncoderSummaryMetricRow(
+                label = stringResource(
+                    if (analysis.setup.exercise == EncoderExercise.PULL_UP) R.string.lvp_estimated_1rm_pull_up
+                    else R.string.lvp_estimated_1rm,
+                ),
+                value = derived.estimated1RmKg?.let {
+                    MeasurementFormatting.formatValue(it, MeasurementQuantity.MASS_KG, unitSystem, locale)
+                },
+                unit = derived.estimated1RmKg?.let { massUnit.symbol },
+                testTag = "encoder-summary-estimated-1rm",
+            )
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1436,6 +1560,28 @@ private fun EncoderSetSummary(analysis: EncoderAnalysis) {
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun EncoderSummaryMetricRow(
+    label: String,
+    value: String?,
+    unit: String?,
+    testTag: String,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().testTag(testTag),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            modifier = Modifier.weight(1f),
+            style = OpenJumpTypes.MetricLabel,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        MetricValueWithUnit(value = value ?: "—", unit = value?.let { unit })
     }
 }
 
@@ -1584,6 +1730,13 @@ private fun RepetitionRow(
                 }
                 QualityPill(repetition.quality)
             }
+            if (repetition.quality != RepetitionQuality.VALID && repetition.reasons.isNotEmpty()) {
+                Text(
+                    repetition.reasons.map { stringResource(it.titleResource()) }.joinToString(" · "),
+                    style = OpenJumpTypes.Secondary,
+                    color = contentColor.copy(alpha = 0.80f),
+                )
+            }
             BoxWithConstraints(Modifier.fillMaxWidth().testTag("encoder-metric-layout-${repetition.ordinal + 1}")) {
                 val fontScale = LocalDensity.current.fontScale
                 val useFlow = maxWidth < 300.dp || (fontScale >= 1.3f && maxWidth < 400.dp)
@@ -1701,6 +1854,10 @@ private fun SelectedRepetitionDetails(repetition: EncoderRepetition) {
                     style = OpenJumpTypes.Secondary,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                RepetitionQualityExplanation(
+                    repetition = repetition,
+                    modifier = Modifier.padding(top = Spacing.xs),
+                )
             }
             repetition.metrics.forEachIndexed { index, metric ->
                 HorizontalDivider(
@@ -1765,6 +1922,52 @@ private fun MetricDetailRow(metric: EncoderMetric) {
                 Text(
                     it,
                     style = OpenJumpTypes.MetricUnit,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RepetitionQualityExplanation(
+    repetition: EncoderRepetition,
+    modifier: Modifier = Modifier,
+) {
+    if (repetition.reasons.isEmpty()) return
+    val colors = OpenJumpTheme.colors
+    val containerColor = when (repetition.quality) {
+        RepetitionQuality.UNCERTAIN -> colors.warningContainer.copy(alpha = 0.45f)
+        RepetitionQuality.INVALID -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+        RepetitionQuality.VALID -> MaterialTheme.colorScheme.surfaceContainerLow
+    }
+    val textColor = when (repetition.quality) {
+        RepetitionQuality.UNCERTAIN -> MaterialTheme.colorScheme.onSurface
+        RepetitionQuality.INVALID -> MaterialTheme.colorScheme.onErrorContainer
+        RepetitionQuality.VALID -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("encoder-repetition-explanation-${repetition.ordinal + 1}"),
+        shape = ShapeTokens.medium,
+        color = containerColor,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.sm),
+            verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+        ) {
+            repetition.reasons.forEach { reason ->
+                Text(
+                    stringResource(reason.explanationResource()),
+                    style = OpenJumpTypes.Secondary,
+                    color = textColor,
+                )
+            }
+            if (repetition.quality == RepetitionQuality.UNCERTAIN) {
+                Text(
+                    stringResource(R.string.encoder_uncertain_excluded_hint),
+                    style = OpenJumpTypes.Secondary,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }

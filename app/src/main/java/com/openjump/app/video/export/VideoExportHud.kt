@@ -6,6 +6,8 @@ import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
@@ -38,6 +40,13 @@ data class VideoExportOptions(
     val includeEstimatedPower: Boolean = true,
     val includeAthleteName: Boolean = false,
     val lightTheme: Boolean = false,
+    /**
+     * Repetition clipped as the exported scope. `null` means the full video (default), so a
+     * scope toggle invalidates any already validated export through options equality.
+     */
+    val repClipSelection: VideoExportRepClipSelection? = null,
+    /** When true on a jump export, clips the MP4 around the marked jump events (±1 s margin). */
+    val clipJumpToEvents: Boolean = false,
 ) {
     val hasAnyCanvasHud: Boolean get() = showLogo || showHud
 }
@@ -55,6 +64,10 @@ data class VideoHudJumpTimeline(
     val readyLabel: String,
     val inFlightLabel: String,
     val landedLabel: String,
+    /** Earliest marked event PTS (µs) for jump-only export clipping (includes DJ contact / start). */
+    val firstEventPtsUs: Long? = takeoffPtsUs,
+    /** Latest marked event PTS (µs) for jump-only export clipping. */
+    val lastEventPtsUs: Long? = landingPtsUs ?: takeoffPtsUs,
 )
 
 data class VideoHudRepTelemetryPoint(
@@ -78,6 +91,8 @@ data class VideoHudEncoderRepSegment(
     val secondaryMetrics: List<VideoHudMetric> = emptyList(),
     /** Optional per-repetition velocity & position curve points rendered live inside the HUD. */
     val telemetryPoints: List<VideoHudRepTelemetryPoint> = emptyList(),
+    /** Numeric MCV (m/s) of this VALID repetition, when available; drives the best-rep clip scope. */
+    val mcvMps: Double? = null,
 )
 
 data class VideoHudEncoderVelocitySample(
@@ -109,6 +124,16 @@ data class VideoHudSpec(
     val chartMaxVelMps: Double = 0.0,
     val chartMinVelMps: Double = 0.0,
     val chartBestPeakVelMps: Double = 0.0,
+    /** Unit suffix for the velocity curve in the live telemetry chart (e.g. "m/s" or "ft/s"). */
+    val chartVelUnit: String = "m/s",
+    /** Unit suffix for the position curve in the live telemetry chart (e.g. "cm" or "in"). */
+    val chartPosUnit: String = "cm",
+    /** Formatted set displacement span (e.g. "52 cm") shown on the right position axis. */
+    val chartPosRangeLabel: String? = null,
+    /** Formatted max velocity bound shown on the top-left of the velocity axis. */
+    val chartMaxVelLabel: String? = null,
+    /** Formatted best peak velocity shown on the reference dashed line. */
+    val chartBestPeakVelLabel: String? = null,
 ) {
     val hasLiveTelemetryChart: Boolean
         get() = encoderReps.any { it.telemetryPoints.size >= 2 } && chartMaxVelMps > chartMinVelMps
@@ -237,8 +262,49 @@ internal val LightVideoHudPalette = VideoHudPalette(
     chartDotHalo = 0xCC0D1D1A.toInt(),
 )
 
-internal fun videoHudPalette(lightTheme: Boolean): VideoHudPalette =
-    if (lightTheme) LightVideoHudPalette else DarkVideoHudPalette
+internal val ColorblindDarkVideoHudPalette = DarkVideoHudPalette.copy(
+    pillBorder = 0x6656B4E9.toInt(),
+    cardBorder = 0x6656B4E9.toInt(),
+    accent = 0xFF56B4E9.toInt(),
+    accentBg = 0x3356B4E9.toInt(),
+    activeDot = 0xFF56B4E9.toInt(),
+    repDotDone = 0xFF0072B2.toInt(),
+    repDotActive = 0xFF56B4E9.toInt(),
+    chartBorder = 0x6656B4E9.toInt(),
+    chartRefLine = 0xBBF0E442.toInt(),
+    chartVelLine = 0xFF56B4E9.toInt(),
+    chartVelFill = 0x3856B4E9.toInt(),
+    chartPosLine = 0xE6CC79A7.toInt(),
+)
+
+internal val ColorblindLightVideoHudPalette = LightVideoHudPalette.copy(
+    pillBorder = 0x660072B2.toInt(),
+    cardBorder = 0x660072B2.toInt(),
+    accent = 0xFF0072B2.toInt(),
+    accentBg = 0x220072B2.toInt(),
+    activeDot = 0xFF0072B2.toInt(),
+    divider = 0x240072B2.toInt(),
+    repDotIdle = 0x330072B2.toInt(),
+    repDotDone = 0xFF56B4E9.toInt(),
+    repDotActive = 0xFF0072B2.toInt(),
+    chartBorder = 0x550072B2.toInt(),
+    chartGrid = 0x1A0072B2.toInt(),
+    chartZeroLine = 0x660072B2.toInt(),
+    chartRefLine = 0xB89E6300.toInt(),
+    chartVelLine = 0xFF0072B2.toInt(),
+    chartVelFill = 0x300072B2.toInt(),
+    chartPosLine = 0xDC882255.toInt(),
+)
+
+internal fun videoHudPalette(
+    lightTheme: Boolean,
+    colorblindSafe: Boolean = com.openjump.app.tracking.TrackingVisualStyle.colorblindSafe,
+): VideoHudPalette = when {
+    colorblindSafe && lightTheme -> ColorblindLightVideoHudPalette
+    colorblindSafe -> ColorblindDarkVideoHudPalette
+    lightTheme -> LightVideoHudPalette
+    else -> DarkVideoHudPalette
+}
 
 /**
  * Computes collision-free logo and HUD overlay bounds in video presentation space.
@@ -546,7 +612,7 @@ object VideoHudCanvasRenderer {
         canvas.drawRoundRect(rf, radius, radius, borderPaint)
 
         val padX = 12f * scale
-        val iconSize = rf.height() * 0.64f
+        val iconSize = rf.height() * 0.68f
         val iconLeft = rf.left + padX
         val iconTop = rf.centerY() - iconSize / 2f
         val iconRect = RectF(iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize)
@@ -557,7 +623,11 @@ object VideoHudCanvasRenderer {
             }
             canvas.save()
             canvas.clipPath(clipPath)
-            val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            // ic_openjump_logo is a monochrome dark-emerald silhouette; tint with the active HUD
+            // accent so the frog keeps crisp contrast on both dark (#0A1412) and light pills.
+            val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                colorFilter = PorterDuffColorFilter(palette.accent, PorterDuff.Mode.SRC_IN)
+            }
             canvas.drawBitmap(
                 logoBitmap,
                 Rect(0, 0, logoBitmap.width, logoBitmap.height),
@@ -890,32 +960,35 @@ object VideoHudCanvasRenderer {
         val plotW = (plotRight - plotLeft).coerceAtLeast(24f)
         val plotH = (plotBottom - plotTop).coerceAtLeast(20f)
 
-        // Header legend: ● VEL  ● POS (left) and active REP X (right)
+        // Header legend: ● VEL (m/s)  ● POS (cm) (left) and active REP X (right)
         val dotR = 3.5f * scale
         val legendY = top + 12f * scale
         val legendPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = palette.textSecondary
-            textSize = 10.5f * scale
+            textSize = 10.0f * scale
             typeface = sansBold
         }
         val lfm = legendPaint.fontMetrics
         val legendBase = legendY - (lfm.ascent + lfm.descent) / 2f
         val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
+        val velLegend = if (spec.chartVelUnit.isNotBlank()) "VEL (${spec.chartVelUnit})" else "VEL"
+        val posLegend = if (spec.chartPosUnit.isNotBlank()) "POS (${spec.chartPosUnit})" else "POS"
+
         dotPaint.color = palette.chartVelLine
         canvas.drawCircle(plotLeft + dotR, legendY, dotR, dotPaint)
         val velTextX = plotLeft + dotR * 2f + 4f * scale
-        canvas.drawText("VEL", velTextX, legendBase, legendPaint)
+        canvas.drawText(velLegend, velTextX, legendBase, legendPaint)
 
-        val posDotX = velTextX + legendPaint.measureText("VEL") + 12f * scale + dotR
+        val posDotX = velTextX + legendPaint.measureText(velLegend) + 10f * scale + dotR
         dotPaint.color = palette.chartPosLine
         canvas.drawCircle(posDotX, legendY, dotR, dotPaint)
-        canvas.drawText("POS", posDotX + dotR + 4f * scale, legendBase, legendPaint)
+        canvas.drawText(posLegend, posDotX + dotR + 4f * scale, legendBase, legendPaint)
 
         frameState.chartRepNumber?.let { repNum ->
             val repPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = palette.textMuted
-                textSize = 10.5f * scale
+                textSize = 10.0f * scale
                 typeface = sansBold
                 textAlign = Paint.Align.RIGHT
             }
@@ -943,6 +1016,39 @@ object VideoHudCanvasRenderer {
         }
         canvas.drawLine(plotLeft, zeroY, plotRight, zeroY, zeroPaint)
 
+        val axisLabelSize = 9.0f * scale
+        val velAxisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.chartVelLine
+            alpha = 205
+            textSize = axisLabelSize
+            typeface = sansNormal
+        }
+        val posAxisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.chartPosLine
+            alpha = 215
+            textSize = axisLabelSize
+            typeface = sansNormal
+            textAlign = Paint.Align.RIGHT
+        }
+        val zeroLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.textMuted
+            textSize = axisLabelSize
+            typeface = sansNormal
+        }
+
+        // Velocity Y-axis bounds (left) and zero line
+        val topVelText = spec.chartMaxVelLabel ?: String.format(java.util.Locale.US, "%.2f", maxVel)
+        canvas.drawText(topVelText, plotLeft + 2f * scale, plotTop + 9.5f * scale, velAxisPaint)
+        if (zeroY - plotTop > 16f * scale && plotBottom - zeroY > 4f * scale) {
+            canvas.drawText("0", plotLeft + 2f * scale, zeroY - 3f * scale, zeroLabelPaint)
+        }
+
+        // Position Y-axis span (right, blue-tinted so the dual axis is self-explanatory)
+        spec.chartPosRangeLabel?.takeIf { it.isNotBlank() }?.let { posRange ->
+            canvas.drawText(posRange, plotRight - 2f * scale, plotTop + 9.5f * scale, posAxisPaint)
+            canvas.drawText("0", plotRight - 2f * scale, plotBottom - 2.5f * scale, posAxisPaint)
+        }
+
         if (spec.chartBestPeakVelMps > 0.05) {
             val refY = plotTop + (((maxVel - spec.chartBestPeakVelMps) / velSpan).toFloat().coerceIn(0f, 1f)) * plotH
             val refPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -952,14 +1058,20 @@ object VideoHudCanvasRenderer {
                 pathEffect = DashPathEffect(floatArrayOf(8f * scale, 5f * scale), 0f)
             }
             canvas.drawLine(plotLeft, refY, plotRight, refY, refPaint)
-        }
 
-        val zeroLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.textMuted
-            textSize = 9.5f * scale
-            typeface = sansNormal
+            val peakText = spec.chartBestPeakVelLabel
+                ?.takeIf { it.isNotBlank() }
+                ?: String.format(java.util.Locale.US, "%.2f", spec.chartBestPeakVelMps)
+            val refLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = palette.chartRefLine
+                alpha = 235
+                textSize = axisLabelSize
+                typeface = sansBold
+                textAlign = Paint.Align.CENTER
+            }
+            val refBaseline = if (refY - plotTop >= 11f * scale) refY - 2.5f * scale else refY + 9.5f * scale
+            canvas.drawText("★ $peakText", plotLeft + plotW * 0.5f, refBaseline, refLabelPaint)
         }
-        canvas.drawText("0", plotLeft + 2f * scale, zeroY - 3f * scale, zeroLabelPaint)
 
         val points = frameState.chartPoints
         if (points.size < 2 || frameState.chartProgressBucket < 0) return

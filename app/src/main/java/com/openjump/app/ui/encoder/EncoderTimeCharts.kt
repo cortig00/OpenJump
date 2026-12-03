@@ -24,6 +24,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
@@ -35,6 +36,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
 import com.openjump.app.encoder.EncoderAnalysis
@@ -57,6 +60,7 @@ import com.openjump.app.ui.theme.OpenJumpTheme
 import com.openjump.app.ui.theme.Spacing
 import com.openjump.app.video.EncoderPlaybackCoordinator
 import kotlin.math.max
+import kotlin.math.min
 
 @Composable
 fun EncoderTimeCharts(
@@ -157,6 +161,11 @@ private fun TimeSeriesCanvas(
     val eccentricColor = OpenJumpTheme.colors.warning
     val concentricColor = OpenJumpTheme.colors.positive
     val cursorColor = MaterialTheme.colorScheme.onSurface
+    val axisLabelColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val zeroLineColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)
+    val gridLineColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+    val axisLabelStyle = MaterialTheme.typography.labelSmall
+    val textMeasurer = rememberTextMeasurer()
     val quality = stringResource(
         when (series.quality) {
             RepetitionQuality.VALID -> R.string.encoder_quality_valid
@@ -247,17 +256,57 @@ private fun TimeSeriesCanvas(
             },
     ) {
         if (points.isEmpty()) return@Canvas
-        val minValue = points.minOf { it.value }
-        val maxValue = points.maxOf { it.value }
+        val rawMin = points.minOf { it.value }
+        val rawMax = points.maxOf { it.value }
+        val isVelocity = series.kind == EncoderSeriesKind.VELOCITY
+        val minValue = if (isVelocity) min(rawMin, 0.0) else rawMin
+        val maxValue = if (isVelocity) max(rawMax, 0.0) else rawMax
         val rangeValue = max(0.000001, maxValue - minValue)
         val maxTime = max(1L, points.maxOf { it.elapsedPhysical })
+        val topPad = 14f
+        val bottomPad = 14f
+        val plotHeight = (size.height - topPad - bottomPad).coerceAtLeast(12f)
         val scaleX = size.width / maxTime.toFloat()
-        val scaleY = (size.height - 12f) / rangeValue.toFloat()
+        val scaleY = plotHeight / rangeValue.toFloat()
+        fun yFor(value: Double): Float =
+            topPad + plotHeight - ((value - minValue) * scaleY).toFloat()
+
+        // Subtle phase background shading so concentric vs eccentric windows read immediately
+        // for both top-down (Bench/Squat) and bottom-up (Deadlift/Pull-up) exercises.
+        series.phaseBands.forEach { band ->
+            val x = band.startElapsedPhysical * scaleX
+            val width = ((band.endElapsedPhysical - band.startElapsedPhysical) * scaleX).coerceAtLeast(1f)
+            val tint = if (band.phase == PhaseKind.CONCENTRIC) {
+                concentricColor.copy(alpha = 0.09f)
+            } else {
+                eccentricColor.copy(alpha = 0.06f)
+            }
+            drawRect(
+                color = tint,
+                topLeft = Offset(x, topPad),
+                size = Size(width, plotHeight),
+            )
+        }
+
+        // Top and bottom bounds + explicit zero line for velocity charts.
+        drawLine(gridLineColor, Offset(0f, topPad), Offset(size.width, topPad), strokeWidth = 1f)
+        drawLine(gridLineColor, Offset(0f, topPad + plotHeight), Offset(size.width, topPad + plotHeight), strokeWidth = 1f)
+        val zeroY = if (isVelocity) yFor(0.0) else null
+        if (zeroY != null) {
+            drawLine(
+                color = zeroLineColor,
+                start = Offset(0f, zeroY),
+                end = Offset(size.width, zeroY),
+                strokeWidth = 1.6f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f)),
+            )
+        }
+
         series.segments.forEach { segment ->
             val path = Path()
             segment.points.forEachIndexed { index, point ->
                 val x = point.elapsedPhysical * scaleX
-                val y = size.height - 6f - ((point.value - minValue) * scaleY).toFloat()
+                val y = yFor(point.value)
                 if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
             drawPath(
@@ -301,6 +350,38 @@ private fun TimeSeriesCanvas(
                     floatArrayOf(if (band.phase == PhaseKind.ECCENTRIC) 10f else 4f, 6f),
                 ),
             )
+        }
+
+        // Y-axis reference labels with real units so scale and sign are unambiguous.
+        val labelPadX = 4.dp.toPx()
+        val topAxisText = MeasurementFormatting.format(maxValue, valueUnit, unitSystem, locale)
+        val bottomAxisText = MeasurementFormatting.format(minValue, valueUnit, unitSystem, locale)
+        val topMeasured = textMeasurer.measure(topAxisText, style = axisLabelStyle)
+        val bottomMeasured = textMeasurer.measure(bottomAxisText, style = axisLabelStyle)
+        drawText(
+            textLayoutResult = topMeasured,
+            color = axisLabelColor,
+            topLeft = Offset(labelPadX, topPad + 2f),
+        )
+        drawText(
+            textLayoutResult = bottomMeasured,
+            color = axisLabelColor,
+            topLeft = Offset(labelPadX, (topPad + plotHeight - bottomMeasured.size.height - 2f).coerceAtLeast(topPad)),
+        )
+        if (zeroY != null) {
+            val zeroMeasured = textMeasurer.measure("0", style = axisLabelStyle)
+            val minZeroTop = topPad + topMeasured.size.height + 2f
+            val maxZeroTop = topPad + plotHeight - bottomMeasured.size.height - zeroMeasured.size.height - 2f
+            val clearOfTop = zeroY - topPad > topMeasured.size.height + 6f
+            val clearOfBottom = (topPad + plotHeight) - zeroY > bottomMeasured.size.height + 6f
+            if (clearOfTop && clearOfBottom && maxZeroTop >= minZeroTop) {
+                val zeroLabelTop = (zeroY - zeroMeasured.size.height - 2f).coerceIn(minZeroTop, maxZeroTop)
+                drawText(
+                    textLayoutResult = zeroMeasured,
+                    color = axisLabelColor,
+                    topLeft = Offset(labelPadX, zeroLabelTop),
+                )
+            }
         }
     }
     Text(

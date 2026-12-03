@@ -229,7 +229,7 @@ object MeasurementFormatting {
         MetricKey.HEIGHT_CM, MetricKey.DISTANCE_CM -> MeasurementQuantity.SHORT_LENGTH_CM
         MetricKey.DISTANCE_M -> MeasurementQuantity.DISTANCE_M
         MetricKey.FLIGHT_TIME_MS, MetricKey.TIME_TO_TAKEOFF_MS, MetricKey.CONTACT_TIME_MS -> MeasurementQuantity.DURATION_MS
-        MetricKey.TAKEOFF_VELOCITY_MPS, MetricKey.RSI, MetricKey.RSI_MOD, MetricKey.BEST_FIVE_RSI_MEAN -> MeasurementQuantity.SPEED_MPS
+        MetricKey.TAKEOFF_VELOCITY_MPS, MetricKey.MEAN_HORIZONTAL_VELOCITY_MPS, MetricKey.RSI, MetricKey.RSI_MOD, MetricKey.BEST_FIVE_RSI_MEAN -> MeasurementQuantity.SPEED_MPS
         MetricKey.ESTIMATED_PEAK_POWER_SAYERS_W -> MeasurementQuantity.POWER_W
         MetricKey.ESTIMATED_RELATIVE_PEAK_POWER_SAYERS_W_PER_KG -> MeasurementQuantity.RELATIVE_POWER_W_PER_KG
         MetricKey.ESTIMATED_POTENTIAL_ENERGY_J, MetricKey.ESTIMATED_TAKEOFF_KINETIC_ENERGY_J -> MeasurementQuantity.ENERGY_J

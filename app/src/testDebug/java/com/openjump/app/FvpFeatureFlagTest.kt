@@ -1,12 +1,12 @@
 package com.openjump.app
 
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
-/** Debug keeps the implemented F-V-P flow reachable for development and instrumented tests. */
+/** Debug also keeps the F-V-P profile hidden behind the flag; only the isolated demo sandbox enables it. */
 class FvpFeatureFlagTest {
     @Test
-    fun debugBuildOffersFvpProfile() {
-        assertTrue(FeatureFlags.fvpEnabled)
+    fun debugBuildHidesFvpProfile() {
+        assertFalse(FeatureFlags.fvpEnabled)
     }
 }

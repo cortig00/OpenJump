@@ -23,6 +23,9 @@ import com.openjump.app.ui.encoder.encoderToolIconColors
 import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
+import kotlin.math.PI
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 /** Presentation only: the existing 1px position / 2px diameter contract is unchanged. */
 @Composable
@@ -32,6 +35,7 @@ internal fun PlateReferenceFineControls(
     onGeometry: (ImagePoint, Double) -> Unit,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
+    onEllipseChanged: ((ImagePoint, Double, Double, Double) -> Unit)? = null,
 ) {
     val compactTools = compact || LocalDensity.current.fontScale > 1.2f
     BoxWithConstraints(modifier.fillMaxWidth().testTag("reference-fine-controls")) {
@@ -59,16 +63,133 @@ internal fun PlateReferenceFineControls(
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                if (sideBySide) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compactTools) Spacing.lg else Spacing.xl),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    position(Modifier.width(144.dp))
-                    size(Modifier.weight(1f))
-                } else Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(Spacing.lg)) {
-                    position(Modifier.fillMaxWidth())
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    size(Modifier.fillMaxWidth())
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
+                    if (sideBySide) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (compactTools) Spacing.lg else Spacing.xl),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        position(Modifier.width(144.dp))
+                        size(Modifier.weight(1f))
+                    } else Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(Spacing.lg)) {
+                        position(Modifier.fillMaxWidth())
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        size(Modifier.fillMaxWidth())
+                    }
+                    if (onEllipseChanged != null) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        EllipseShapeAndTiltControls(
+                            proposal = proposal,
+                            enabled = enabled,
+                            onEllipseChanged = onEllipseChanged,
+                        )
+                    }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EllipseShapeAndTiltControls(
+    proposal: PlateCalibrationProposal,
+    enabled: Boolean,
+    onEllipseChanged: (ImagePoint, Double, Double, Double) -> Unit,
+) {
+    val angleStepRad = 2.0 * PI / 180.0
+    val angleDeg = (normalizeEllipseAngleRadians(proposal.angleRadians) * 180.0 / PI).roundToInt()
+    val ratioPct = (proposal.perspectiveRatio * 100.0).roundToInt()
+    val narrowDesc = stringResource(R.string.encoder_reference_ellipse_narrower)
+    val wideDesc = stringResource(R.string.encoder_reference_ellipse_wider)
+    val ccwDesc = stringResource(R.string.encoder_reference_ellipse_rotate_left)
+    val cwDesc = stringResource(R.string.encoder_reference_ellipse_rotate_right)
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+    ) {
+        // Minor-axis / width adjustment (independent of major axis)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    stringResource(R.string.encoder_reference_ellipse_width),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Text(
+                    "$ratioPct%",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                FilledTonalIconButton(
+                    onClick = {
+                        val nextMinor = (proposal.minorAxisPx - 2.0)
+                            .coerceAtLeast(max(8.0, proposal.diameterPx * 0.45))
+                        onEllipseChanged(proposal.center, proposal.diameterPx, nextMinor, proposal.angleRadians)
+                    },
+                    enabled = enabled,
+                    colors = encoderToolIconColors(),
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = narrowDesc },
+                ) { StepSign(false) }
+                FilledTonalIconButton(
+                    onClick = {
+                        val nextMinor = (proposal.minorAxisPx + 2.0).coerceAtMost(proposal.diameterPx)
+                        onEllipseChanged(proposal.center, proposal.diameterPx, nextMinor, proposal.angleRadians)
+                    },
+                    enabled = enabled,
+                    colors = encoderToolIconColors(),
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = wideDesc },
+                ) { StepSign(true) }
+            }
+        }
+
+        // Tilt / rotation adjustment
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    stringResource(R.string.encoder_reference_ellipse_angle),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                Text(
+                    "${angleDeg}°",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                FilledTonalIconButton(
+                    onClick = {
+                        onEllipseChanged(
+                            proposal.center,
+                            proposal.diameterPx,
+                            proposal.minorAxisPx,
+                            normalizeEllipseAngleRadians(proposal.angleRadians - angleStepRad),
+                        )
+                    },
+                    enabled = enabled,
+                    colors = encoderToolIconColors(),
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = ccwDesc },
+                ) { Text("⟲", style = MaterialTheme.typography.titleMedium) }
+                FilledTonalIconButton(
+                    onClick = {
+                        onEllipseChanged(
+                            proposal.center,
+                            proposal.diameterPx,
+                            proposal.minorAxisPx,
+                            normalizeEllipseAngleRadians(proposal.angleRadians + angleStepRad),
+                        )
+                    },
+                    enabled = enabled,
+                    colors = encoderToolIconColors(),
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = cwDesc },
+                ) { Text("⟳", style = MaterialTheme.typography.titleMedium) }
             }
         }
     }

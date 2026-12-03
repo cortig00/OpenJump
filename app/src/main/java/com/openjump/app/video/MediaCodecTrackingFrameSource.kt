@@ -7,11 +7,19 @@ import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.FileDataSource
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.inspector.MediaExtractorCompat
 import com.openjump.app.tracking.DecodedTrackingFrame
 import com.openjump.app.tracking.TrackingFrameSource
 import com.openjump.app.tracking.TrackingPerformanceProfiler
 import com.openjump.app.tracking.VideoPresentationGeometry
+import java.io.File
+import java.nio.ByteBuffer
 import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
@@ -21,6 +29,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Hardware sequential [MediaCodec] luma-plane decoder for offline Encoder tracking.
@@ -59,6 +68,8 @@ class MediaCodecTrackingFrameSource(
     private val targetHeight: Int get() = targetDimensions.second
 
     private var fallbackSource: VideoTrackingFrameSource? = null
+    @Volatile private var cachedHdrTrack: Boolean? = null
+    @Volatile private var preferFallbackForSequence: Boolean = false
 
     private fun fallback(): VideoTrackingFrameSource = fallbackSource ?: VideoTrackingFrameSource(
         context = context,
@@ -75,8 +86,64 @@ class MediaCodecTrackingFrameSource(
         return if (normalized === frame.image) frame else frame.copy(image = normalized)
     }
 
-    override suspend fun frameAt(index: Int): DecodedTrackingFrame =
-        normalizeFrame(fallback().frameAt(index))
+    private fun isHdrTrack(): Boolean {
+        cachedHdrTrack?.let { return it }
+        val detected = runCatching {
+            val extractor = openSampleExtractor()
+            try {
+                val trackIndex = selectVideoTrack(extractor) ?: return@runCatching false
+                isHdrFormat(extractor.getTrackFormat(trackIndex))
+            } finally {
+                runCatching { extractor.release() }
+            }
+        }.getOrDefault(false)
+        cachedHdrTrack = detected
+        return detected
+    }
+
+    override suspend fun frameAt(index: Int): DecodedTrackingFrame {
+        require(index in 0 until frameCount)
+        // For 10-bit HDR (HLG/PQ, e.g. iPhone Dolby Vision), decode the seed frame through the
+        // exact same MediaCodec pipeline used by forEachFrame() so luma curve parity between
+        // frame 0 and frame 1 is guaranteed; if MediaCodec fails, lock fallback for both.
+        if (isHdrTrack()) {
+            val codecFrame = withContext(decoderDispatcher) {
+                try {
+                    decodeSingleFrameWithCodec(index)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (codecFrame != null) {
+                preferFallbackForSequence = false
+                return codecFrame
+            }
+            preferFallbackForSequence = true
+            return normalizeFrame(fallback().frameAt(index))
+        }
+        // Normal 8-bit SDR clips try MediaMetadataRetriever first (anti-aliased RGB_565 decode).
+        // If MediaMetadataRetriever cannot open or decode a container (e.g. QuickTime .MOV with
+        // B-pyramid / edit lists on some OEMs), fall back to hardware MediaCodec + Media3.
+        return try {
+            normalizeFrame(fallback().frameAt(index))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (mmrError: Exception) {
+            val codecFrame = withContext(decoderDispatcher) {
+                try {
+                    decodeSingleFrameWithCodec(index)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (codecError: Exception) {
+                    mmrError.addSuppressed(codecError)
+                    null
+                }
+            }
+            codecFrame ?: throw mmrError
+        }
+    }
 
     override suspend fun forEachFrame(
         startIndex: Int,
@@ -84,6 +151,12 @@ class MediaCodecTrackingFrameSource(
     ) {
         require(startIndex in 0..frameCount)
         if (startIndex == frameCount) return
+        if (preferFallbackForSequence) {
+            fallback().forEachFrame(startIndex) { fallbackFrame ->
+                onFrame(normalizeFrame(fallbackFrame))
+            }
+            return
+        }
 
         var nextIndexToDeliver = startIndex
         var stoppedByConsumer = false
@@ -155,28 +228,48 @@ class MediaCodecTrackingFrameSource(
         }
     }
 
+    private suspend fun decodeSingleFrameWithCodec(targetIndex: Int): DecodedTrackingFrame? {
+        var captured: DecodedTrackingFrame? = null
+        decodeRangeWithCodec(startIndex = targetIndex, endIndexInclusive = targetIndex) { frame ->
+            captured = frame
+        }
+        return captured
+    }
+
     private suspend fun decodeSequentialIntoChannel(
         startIndex: Int,
         channel: Channel<DecodedTrackingFrame>,
     ) {
-        val extractor = MediaExtractor()
+        decodeRangeWithCodec(startIndex = startIndex, endIndexInclusive = frameCount - 1) { frame ->
+            channel.send(frame)
+        }
+    }
+
+    private suspend fun decodeRangeWithCodec(
+        startIndex: Int,
+        endIndexInclusive: Int,
+        emit: suspend (DecodedTrackingFrame) -> Unit,
+    ) {
+        val extractor = openSampleExtractor()
         var codec: MediaCodec? = null
         try {
-            val pfd = context.contentResolver.openFileDescriptor(uri, "r")
-                ?: throw IllegalStateException("Unable to open video descriptor.")
-            pfd.use { descriptor ->
-                extractor.setDataSource(descriptor.fileDescriptor)
-            }
             val trackIndex = selectVideoTrack(extractor)
                 ?: throw IllegalStateException("No video track found.")
             extractor.selectTrack(trackIndex)
             val format = extractor.getTrackFormat(trackIndex)
             val mime = format.getString(MediaFormat.KEY_MIME)
                 ?: throw IllegalStateException("Missing video MIME.")
+            val hdrSource = isHdrFormat(format)
             format.setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
             )
+            if (hdrSource && Build.VERSION.SDK_INT >= 31) {
+                format.setInteger(
+                    MediaFormat.KEY_COLOR_TRANSFER_REQUEST,
+                    MediaFormat.COLOR_TRANSFER_SDR_VIDEO,
+                )
+            }
 
             codec = MediaCodec.createDecoderByType(mime).also { decoder ->
                 decoder.configure(format, null, null, 0)
@@ -194,7 +287,7 @@ class MediaCodecTrackingFrameSource(
             var expandLimitedRange = isLimitedColorRange(format)
             var activeOutputFormat: MediaFormat = format
 
-            while (nextExpected < frameCount) {
+            while (nextExpected <= endIndexInclusive) {
                 coroutineContext.ensureActive()
 
                 if (!inputDone) {
@@ -210,8 +303,12 @@ class MediaCodecTrackingFrameSource(
                                 inputDone = true
                             } else {
                                 val pts = extractor.sampleTime
-                                val flags = extractor.sampleFlags
-                                codec.queueInputBuffer(inIdx, 0, sampleSize, pts, flags)
+                                val codecFlags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                                } else {
+                                    0
+                                }
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, pts, codecFlags)
                                 extractor.advance()
                             }
                         }
@@ -245,7 +342,12 @@ class MediaCodecTrackingFrameSource(
                                             val cropW = crop[2]
                                             val cropH = crop[3]
                                             val rotationToApply = rotationStillRequired(cropW, cropH)
-                                            val needed = (cropW - 1) * plane.pixelStride + 1
+                                            val sampleByteOffset = MediaCodecYPlaneExtractor.lumaSampleByteOffset(
+                                                imageFormat = image.format,
+                                                pixelStride = plane.pixelStride,
+                                                isHdr10Bit = hdrSource || isHdrFormat(activeOutputFormat),
+                                            )
+                                            val needed = (cropW - 1) * plane.pixelStride + sampleByteOffset + 1
                                             if (rowScratch == null || rowScratch.size < needed) {
                                                 rowScratch = ByteArray(needed)
                                             }
@@ -264,6 +366,7 @@ class MediaCodecTrackingFrameSource(
                                                     targetWidth = targetWidth,
                                                     targetHeight = targetHeight,
                                                     expandLimitedRange = expandLimitedRange,
+                                                    sampleByteOffset = sampleByteOffset,
                                                 )
                                             }
                                             emitted = DecodedTrackingFrame(
@@ -288,7 +391,7 @@ class MediaCodecTrackingFrameSource(
                             codec.releaseOutputBuffer(outIdx, false)
                         }
                         if (emitted != null) {
-                            channel.send(emitted)
+                            emit(emitted)
                         }
                         if (isEos) break
                     }
@@ -306,6 +409,27 @@ class MediaCodecTrackingFrameSource(
             runCatching { codec?.release() }
             runCatching { extractor.release() }
         }
+    }
+
+    private fun isHdrFormat(format: MediaFormat): Boolean {
+        if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+            val transfer = runCatching { format.getInteger(MediaFormat.KEY_COLOR_TRANSFER) }.getOrNull()
+            if (transfer != null && isHdrColorTransfer(transfer)) return true
+        }
+        val mime = format.getString(MediaFormat.KEY_MIME)
+        if (mime == MediaFormat.MIMETYPE_VIDEO_DOLBY_VISION) return true
+        if (format.containsKey(MediaFormat.KEY_PROFILE)) {
+            val profile = runCatching { format.getInteger(MediaFormat.KEY_PROFILE) }.getOrNull()
+            if (mime == MediaFormat.MIMETYPE_VIDEO_HEVC && profile != null &&
+                (profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                    profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
+                    (Build.VERSION.SDK_INT >= 29 &&
+                        profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus))
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun isLimitedColorRange(format: MediaFormat): Boolean {
@@ -372,13 +496,147 @@ class MediaCodecTrackingFrameSource(
         return if (ptsUs > expectedPts) expectedIndex + 1 else -1
     }
 
-    private fun selectVideoTrack(extractor: MediaExtractor): Int? {
-        for (i in 0 until extractor.trackCount) {
-            val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)
-            if (mime != null && mime.startsWith("video/")) return i
-        }
-        return null
+    private interface TrackingSampleExtractor {
+        val trackCount: Int
+        fun getTrackFormat(trackIndex: Int): MediaFormat
+        fun selectTrack(trackIndex: Int)
+        fun seekTo(timeUs: Long, mode: Int)
+        fun readSampleData(byteBuf: ByteBuffer, offset: Int): Int
+        val sampleTime: Long
+        val sampleFlags: Int
+        fun advance(): Boolean
+        fun release()
     }
+
+    private class PlatformTrackingExtractor(private val delegate: MediaExtractor) : TrackingSampleExtractor {
+        override val trackCount: Int get() = delegate.trackCount
+        override fun getTrackFormat(trackIndex: Int): MediaFormat = delegate.getTrackFormat(trackIndex)
+        override fun selectTrack(trackIndex: Int) = delegate.selectTrack(trackIndex)
+        override fun seekTo(timeUs: Long, mode: Int) = delegate.seekTo(timeUs, mode)
+        override fun readSampleData(byteBuf: ByteBuffer, offset: Int): Int = delegate.readSampleData(byteBuf, offset)
+        override val sampleTime: Long get() = delegate.sampleTime
+        override val sampleFlags: Int get() = delegate.sampleFlags
+        override fun advance(): Boolean = delegate.advance()
+        override fun release() = delegate.release()
+    }
+
+    @OptIn(UnstableApi::class)
+    private class Media3TrackingExtractor(
+        private val delegate: MediaExtractorCompat,
+        private val tempFileToDelete: File? = null,
+    ) : TrackingSampleExtractor {
+        override val trackCount: Int get() = delegate.trackCount
+        override fun getTrackFormat(trackIndex: Int): MediaFormat = delegate.getTrackFormat(trackIndex)
+        override fun selectTrack(trackIndex: Int) = delegate.selectTrack(trackIndex)
+        override fun seekTo(timeUs: Long, mode: Int) = delegate.seekTo(timeUs, mode)
+        override fun readSampleData(byteBuf: ByteBuffer, offset: Int): Int = delegate.readSampleData(byteBuf, offset)
+        override val sampleTime: Long get() = delegate.sampleTime
+        override val sampleFlags: Int get() = delegate.sampleFlags
+        override fun advance(): Boolean = delegate.advance()
+        override fun release() {
+            try {
+                delegate.release()
+            } finally {
+                tempFileToDelete?.let { runCatching { it.delete() } }
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun openSampleExtractor(): TrackingSampleExtractor {
+        var primaryFailure: Exception? = null
+        // Tier 1: Platform MediaExtractor via FileDescriptor
+        run {
+            val platform = MediaExtractor()
+            try {
+                val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                if (pfd != null) {
+                    pfd.use { descriptor ->
+                        platform.setDataSource(descriptor.fileDescriptor)
+                    }
+                    return PlatformTrackingExtractor(platform)
+                }
+                platform.release()
+                primaryFailure = IllegalStateException("Unable to open video descriptor.")
+            } catch (cancelled: CancellationException) {
+                runCatching { platform.release() }
+                throw cancelled
+            } catch (error: Exception) {
+                runCatching { platform.release() }
+                primaryFailure = error
+            }
+        }
+        // Tier 2: Platform MediaExtractor via ContentResolver URI
+        run {
+            val platform = MediaExtractor()
+            try {
+                platform.setDataSource(context, uri, null)
+                return PlatformTrackingExtractor(platform)
+            } catch (cancelled: CancellationException) {
+                runCatching { platform.release() }
+                throw cancelled
+            } catch (error: Exception) {
+                runCatching { platform.release() }
+                primaryFailure?.let { error.addSuppressed(it) }
+                primaryFailure = error
+            }
+        }
+        // Tier 3: Media3 MediaExtractorCompat via URI (handles iPhone .MOV / OEM content URIs)
+        run {
+            val compat = MediaExtractorCompat(context)
+            try {
+                compat.setDataSource(uri, 0L)
+                return Media3TrackingExtractor(compat)
+            } catch (cancelled: CancellationException) {
+                runCatching { compat.release() }
+                throw cancelled
+            } catch (error: Exception) {
+                runCatching { compat.release() }
+                primaryFailure?.let { error.addSuppressed(it) }
+                primaryFailure = error
+            }
+        }
+        // Tier 4: Media3 MediaExtractorCompat via temporary cache copy (matches VideoFrameIndexer)
+        val tempFile = File.createTempFile("oj_trk_", ".tmp", context.cacheDir)
+        val compat = MediaExtractorCompat(DefaultExtractorsFactory(), FileDataSource.Factory())
+        try {
+            val stream = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("Unable to open video stream.")
+            stream.use { input ->
+                tempFile.outputStream().use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    var copied = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        copied += read
+                        require(copied <= MAX_FALLBACK_COPY_BYTES) {
+                            "Video exceeds temporary decode cache limit."
+                        }
+                        output.write(buffer, 0, read)
+                    }
+                }
+            }
+            compat.setDataSource(Uri.fromFile(tempFile), 0L)
+            return Media3TrackingExtractor(compat, tempFileToDelete = tempFile)
+        } catch (cancelled: CancellationException) {
+            runCatching { compat.release() }
+            runCatching { tempFile.delete() }
+            throw cancelled
+        } catch (fallbackError: Exception) {
+            runCatching { compat.release() }
+            runCatching { tempFile.delete() }
+            primaryFailure?.let { fallbackError.addSuppressed(it) }
+            throw fallbackError
+        }
+    }
+
+    private fun selectVideoTrack(extractor: TrackingSampleExtractor): Int? =
+        VideoIndexerFallback.selectPreferredVideoTrackIndex(
+            List(extractor.trackCount) { i ->
+                extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)
+            },
+        ).takeIf { it >= 0 }
 
     override fun close() {
         fallbackSource?.close()
@@ -392,5 +650,9 @@ class MediaCodecTrackingFrameSource(
         const val MIN_PTS_TOLERANCE_US = 1_500L
         const val MAX_PTS_TOLERANCE_US = 6_000L
         const val DEFAULT_PREVIEW_MIN_INTERVAL_MS = 150L
+        const val MAX_FALLBACK_COPY_BYTES = 512L * 1024L * 1024L
+
+        fun isHdrColorTransfer(transfer: Int): Boolean =
+            transfer == MediaFormat.COLOR_TRANSFER_HLG || transfer == MediaFormat.COLOR_TRANSFER_ST2084
     }
 }

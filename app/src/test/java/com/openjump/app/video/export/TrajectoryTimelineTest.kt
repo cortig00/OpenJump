@@ -71,6 +71,25 @@ class TrajectoryTimelineTest {
         }
     }
 
+    @Test
+    fun `ancla el tiempo de presentacion al inicio del recorte`() {
+        val index = index(longArrayOf(0L, 10_000L, 20_000L, 30_000L))
+        val full = TrajectoryTimeline(index, listOf(result(index, 0), result(index, 2), result(index, 3)))
+        val clipped = TrajectoryTimeline(
+            sourceIndex = index,
+            results = listOf(result(index, 0), result(index, 2), result(index, 3)),
+            anchorPtsUs = 20_000L,
+        )
+
+        assertEquals(30_000L, full.samples.last().presentationTimeUs)
+        assertEquals(0L, clipped.samples.last { it.frameIndex == 2 }.presentationTimeUs)
+        assertEquals(10_000L, clipped.samples.last().presentationTimeUs)
+        // Los frames anteriores al corte quedan con tiempo negativo y nunca se muestran antes del corte.
+        assertEquals(-20_000L, clipped.samples.first().presentationTimeUs)
+        assertNull(clipped.sampleAtOrBefore(-20_001L))
+        assertEquals(2, clipped.sampleAtOrBefore(0L)?.frameIndex)
+    }
+
     private fun index(times: LongArray) = VideoFrameIndex(
         frameTimesUs = times,
         durationUs = times.last() - times.first() + 10_000L,

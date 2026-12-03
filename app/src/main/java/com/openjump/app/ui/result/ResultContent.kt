@@ -4,10 +4,13 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -25,8 +28,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
@@ -42,9 +48,11 @@ import com.openjump.app.ui.MeasurementQuantity
 import com.openjump.app.ui.currentAppLocale
 import com.openjump.app.ui.components.InfoBanner
 import com.openjump.app.ui.components.MetricCard
+import com.openjump.app.ui.theme.OpenJumpTheme
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
+import kotlin.math.abs
 
 private const val SAYERS_DOI_URL = "https://doi.org/10.1097/00005768-199904000-00013"
 
@@ -54,6 +62,7 @@ fun ResultContent(
     model: ResultUiModel,
     modifier: Modifier = Modifier,
     flowProgress: @Composable () -> Unit = {},
+    benchmark: JumpResultBenchmark? = null,
     actions: @Composable () -> Unit = {},
     scrollable: Boolean = true,
     onNoteChange: ((String) -> Unit)? = null,
@@ -67,8 +76,8 @@ fun ResultContent(
     Column(
         modifier = modifier
             .let { base -> if (scrollable) base.verticalScroll(rememberScrollState()) else base }
-            .padding(Spacing.screenHorizontal),
-        verticalArrangement = Arrangement.spacedBy(Spacing.lg),
+            .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.md),
+        verticalArrangement = Arrangement.spacedBy(Spacing.md),
     ) {
         flowProgress()
 
@@ -78,6 +87,14 @@ fun ResultContent(
             primary = true,
             modifier = Modifier.fillMaxWidth(),
         )
+
+        benchmark?.let { currentBenchmark ->
+            ResultBenchmarkPill(
+                benchmark = currentBenchmark,
+                unitSystem = unitSystem,
+                locale = locale,
+            )
+        }
 
         model.horizontal?.let { horizontal ->
             InfoBanner(
@@ -96,7 +113,7 @@ fun ResultContent(
             )
         }
 
-        model.timeline?.let { ResultTimeline(it) }
+        model.timeline?.takeIf(::shouldDisplayResultTimeline)?.let { ResultTimeline(it) }
         model.warning?.let { warning ->
             val body = stringResource(
                 when (warning) {
@@ -122,15 +139,16 @@ fun ResultContent(
             MetricGrid(model.secondaryMetrics)
         }
 
-        model.temporalSensitivity?.let { sensitivity ->
-            ResultTemporalSensitivity(sensitivity)
-        }
-
         if (model.estimatedMetrics.isNotEmpty()) {
             EstimatedMetricsSection(model.estimatedMetrics)
         }
 
         ResultContext(model)
+
+        model.temporalSensitivity?.let { sensitivity ->
+            ResultTemporalSensitivity(sensitivity)
+        }
+
         ResultTechnicalDetails(model)
         if (showNotes) ResultNotesSection(
             note = model.note,
@@ -183,16 +201,19 @@ private fun MetricGrid(metrics: List<MetricValue>) {
 @Composable
 private fun EstimatedMetricsSection(metrics: List<MetricValue>) {
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-        Text(
-            stringResource(R.string.result_estimates_title),
-            modifier = Modifier.semantics { heading() },
-            style = OpenJumpTypes.SectionTitle,
-            fontWeight = FontWeight.SemiBold,
-        )
-        InfoBanner(
-            title = stringResource(R.string.result_estimates_banner_title),
-            body = stringResource(R.string.result_estimates_caveat),
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                stringResource(R.string.result_estimates_title),
+                modifier = Modifier.semantics { heading() },
+                style = OpenJumpTypes.SectionTitle,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                stringResource(R.string.result_estimates_banner_title),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         MetricGrid(metrics)
         EstimateMethodology(metrics)
     }
@@ -207,31 +228,47 @@ private fun EstimateMethodology(metrics: List<MetricValue>) {
     val hasMechanics = MetricKey.ESTIMATED_POTENTIAL_ENERGY_J in keys
     val hasRelativeHeight = MetricKey.RELATIVE_JUMP_HEIGHT_PERCENT in keys
     val hasRelativeDistance = MetricKey.RELATIVE_HORIZONTAL_DISTANCE_PERCENT in keys
+    val stateLabel = stringResource(
+        if (expanded) R.string.result_temporal_sensitivity_expanded
+        else R.string.result_temporal_sensitivity_collapsed,
+    )
     Surface(
-        modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
+        modifier = Modifier.fillMaxWidth(),
         shape = ShapeTokens.large,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        Column(Modifier.padding(Spacing.lg)) {
+        Column {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clickable(role = Role.Button) { expanded = !expanded }
+                    .semantics {
+                        role = Role.Button
+                        stateDescription = stateLabel
+                    }
+                    .padding(horizontal = Spacing.lg, vertical = Spacing.md),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     stringResource(R.string.result_estimates_method_title),
+                    modifier = Modifier.weight(1f),
                     style = OpenJumpTypes.SectionTitle,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    stringResource(if (expanded) R.string.result_hide_method else R.string.result_show_method),
+                    "${stringResource(if (expanded) R.string.result_hide_method else R.string.result_show_method)} ${if (expanded) "▴" else "▾"}",
                     style = OpenJumpTypes.Label,
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
             AnimatedVisibility(expanded) {
-                Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                    Spacer(Modifier.height(Spacing.sm))
+                Column(
+                    modifier = Modifier.padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.lg),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+                ) {
+                    MethodNote(stringResource(R.string.result_estimates_caveat))
                     if (hasSayersPower) Text(stringResource(R.string.result_estimates_formula_power))
                     if (hasMechanics) Text(stringResource(R.string.result_estimates_formula_mechanics))
                     if (hasRelativeHeight) Text(stringResource(R.string.result_estimates_formula_relative_height))
@@ -273,7 +310,10 @@ private fun MetricCell(
     value: String,
     modifier: Modifier = Modifier,
 ) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+    Column(
+        modifier = modifier.semantics(mergeDescendants = true) {},
+        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+    ) {
         Text(
             value,
             style = OpenJumpTypes.MetricValue,
@@ -288,11 +328,12 @@ private fun MetricCell(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ResultContext(model: ResultUiModel) {
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
-    val rows = buildList {
+    val items = buildList {
         model.dateTime?.let { add(stringResource(R.string.result_date) to Formatting.dateTimeToText(it, locale)) }
         model.attempt.side?.let {
             add(stringResource(R.string.result_attempt_side) to stringResource(it.titleResource()))
@@ -329,21 +370,33 @@ private fun ResultContext(model: ResultUiModel) {
             )
         }
     }
-    if (rows.isEmpty()) return
+    if (items.isEmpty()) return
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = ShapeTokens.large,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        Column(Modifier.padding(horizontal = Spacing.lg, vertical = Spacing.md)) {
-            rows.forEachIndexed { index, (label, value) ->
-                if (index > 0) {
-                    HorizontalDivider(
-                        Modifier.padding(vertical = Spacing.sm),
-                        color = MaterialTheme.colorScheme.outlineVariant,
+        FlowRow(
+            modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.sm),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+            verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+        ) {
+            items.forEach { (label, value) ->
+                Column(
+                    modifier = Modifier.semantics(mergeDescendants = true) {},
+                ) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        value,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
-                DetailRow(label, value)
             }
         }
     }
@@ -354,40 +407,52 @@ private fun ResultTechnicalDetails(model: ResultUiModel) {
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
     var expanded by remember { mutableStateOf(false) }
+    val stateLabel = stringResource(
+        if (expanded) R.string.result_temporal_sensitivity_expanded
+        else R.string.result_temporal_sensitivity_collapsed,
+    )
     Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { expanded = !expanded },
+        modifier = Modifier.fillMaxWidth(),
         shape = ShapeTokens.large,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        Column(Modifier.padding(Spacing.lg)) {
+        Column {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clickable(role = Role.Button) { expanded = !expanded }
+                    .semantics {
+                        role = Role.Button
+                        stateDescription = stateLabel
+                    }
+                    .padding(horizontal = Spacing.lg, vertical = Spacing.md),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     stringResource(
-                        if (model.method == MeasurementMethod.MANUAL_CALIBRATED_DISTANCE) {
-                            R.string.result_points_method
-                        } else {
-                            R.string.result_events_method
+                        when (model.method) {
+                            MeasurementMethod.MANUAL_CALIBRATED_DISTANCE -> R.string.result_points_method
+                            MeasurementMethod.DIRECT_MANUAL_DISTANCE -> R.string.result_method
+                            MeasurementMethod.FLIGHT_TIME -> R.string.result_events_method
                         },
                     ),
-                    modifier = Modifier.semantics { heading() },
+                    modifier = Modifier.weight(1f).semantics { heading() },
                     style = OpenJumpTypes.SectionTitle,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    stringResource(if (expanded) R.string.result_hide_method else R.string.result_show_method),
+                    "${stringResource(if (expanded) R.string.result_hide_method else R.string.result_show_method)} ${if (expanded) "▴" else "▾"}",
                     style = OpenJumpTypes.Label,
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
             AnimatedVisibility(visible = expanded) {
-                Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                    Spacer(Modifier.height(Spacing.sm))
+                Column(
+                    modifier = Modifier.padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.lg),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+                ) {
                     model.events.forEach { event ->
                         DetailRow(stringResource(event.type.titleResource(short = true)), Formatting.usToClockMs(event.ptsUs))
                     }
@@ -416,10 +481,13 @@ private fun ResultTechnicalDetails(model: ResultUiModel) {
                         stringResource(model.method.titleResource()),
                     )
                     Text(
-                        if (model.method == MeasurementMethod.MANUAL_CALIBRATED_DISTANCE) {
-                            stringResource(R.string.result_distance_method_explanation)
-                        } else {
-                            stringResource(R.string.result_flight_method_explanation)
+                        when (model.method) {
+                            MeasurementMethod.MANUAL_CALIBRATED_DISTANCE ->
+                                stringResource(R.string.result_distance_method_explanation)
+                            MeasurementMethod.DIRECT_MANUAL_DISTANCE ->
+                                stringResource(R.string.result_direct_distance_method_explanation)
+                            MeasurementMethod.FLIGHT_TIME ->
+                                stringResource(R.string.result_flight_method_explanation)
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -443,6 +511,61 @@ private fun DetailRow(label: String, value: String) {
             value,
             style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
             fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
+private fun ResultBenchmarkPill(
+    benchmark: JumpResultBenchmark,
+    unitSystem: com.openjump.app.settings.UnitProfile,
+    locale: java.util.Locale,
+) {
+    val quantity = MeasurementFormatting.quantity(benchmark.unit)
+    val formatMag: (Double) -> String = { magnitude ->
+        MeasurementFormatting.format(abs(magnitude), quantity, unitSystem, locale)
+    }
+    val text = if (benchmark.isNewRecord) {
+        "★ ${stringResource(R.string.result_benchmark_new_record, formatMag(benchmark.deltaFromBest))}"
+    } else {
+        val bestPart = stringResource(
+            R.string.result_benchmark_percent_best,
+            benchmark.percentOfBest,
+            formatMag(benchmark.previousBestValue),
+        )
+        val delta = benchmark.deltaFromLast
+        val minDisplayDelta = if (benchmark.unit == com.openjump.app.protocol.MetricUnit.CENTIMETER) 0.05 else 0.005
+        if (delta != null && abs(delta) >= minDisplayDelta) {
+            val sign = if (delta >= 0.0) "+" else "−"
+            val vsLast = stringResource(R.string.result_benchmark_vs_last, "$sign${formatMag(delta)}")
+            "$bestPart · $vsLast"
+        } else {
+            bestPart
+        }
+    }
+    val containerColor = if (benchmark.isNewRecord) {
+        OpenJumpTheme.colors.positive.copy(alpha = 0.14f)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val contentColor = if (benchmark.isNewRecord) {
+        OpenJumpTheme.colors.positive
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) {},
+        shape = ShapeTokens.medium,
+        color = containerColor,
+    ) {
+        Text(
+            text = text,
+            modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.sm),
+            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+            fontWeight = if (benchmark.isNewRecord) FontWeight.SemiBold else FontWeight.Medium,
+            color = contentColor,
         )
     }
 }

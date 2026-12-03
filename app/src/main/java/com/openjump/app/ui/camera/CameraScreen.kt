@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.net.Uri
 import android.os.SystemClock
+import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -43,7 +44,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -53,8 +56,10 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.State
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
@@ -97,6 +102,7 @@ import com.openjump.app.ui.components.VideoPreparationOverlay
 import com.openjump.app.video.AppSession
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -174,6 +180,11 @@ fun CameraScreen(
     // UI-only timestamp: the selector can honor the same feedback threshold after navigation.
     val recordingStoppedAtElapsedMs = remember { mutableStateOf<Long?>(null) }
     var showFinalizingDiscardDialog by remember { mutableStateOf(false) }
+    // Transient per-visit countdown delay (Off / 3s / 5s / 10s); never written to Settings.
+    var countdownOption by rememberSaveable { mutableStateOf(CameraCountdownOption.OFF) }
+    var countdownRemainingSeconds by remember { mutableStateOf<Int?>(null) }
+    var countdownRunId by remember { mutableIntStateOf(0) }
+    val isCountdownActive = countdownRemainingSeconds != null
     // Hidden on every visit: no auto-popup, timer or preference writes.
     var showCaptureHint by rememberCameraInformationVisibility()
     val isJumpCamera = usesProtocolSession && activeDraft != null && activeEncoderDraft == null
@@ -182,13 +193,16 @@ fun CameraScreen(
     // Read by the lifecycle observer below: resuming must re-apply the *current* target,
     // never a target captured when the observer was registered.
     val orientationTarget by rememberUpdatedState(CameraOrientationPolicy.forState(pipelineState))
+    val effectiveOrientationTarget by rememberUpdatedState(
+        if (isCountdownActive) CameraOrientationMode.LOCKED else orientationTarget,
+    )
 
     SideEffect {
         if (captureContext.usesOrientationLease) {
             // Scoped ownership: nothing is written while paused or after a foreign change.
-            orientationLease?.update(orientationTarget)
+            orientationLease?.update(effectiveOrientationTarget)
         } else {
-            activity?.applyRequestedOrientation(orientationTarget)
+            activity?.applyRequestedOrientation(effectiveOrientationTarget)
         }
     }
 
@@ -297,7 +311,7 @@ fun CameraScreen(
                     // Re-adopt on every resume so the previous value is the real one, then
                     // re-apply the current target in case no recomposition follows.
                     orientationLease?.acquire()
-                    orientationLease?.update(orientationTarget)
+                    orientationLease?.update(effectiveOrientationTarget)
                 }
                 Lifecycle.Event.ON_STOP -> {
                     lifecycleStarted = false
@@ -317,7 +331,7 @@ fun CameraScreen(
             lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         ) {
             orientationLease?.acquire()
-            orientationLease?.update(orientationTarget)
+            orientationLease?.update(effectiveOrientationTarget)
         }
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
@@ -335,7 +349,7 @@ fun CameraScreen(
         JumpCameraState.STARTING,
         JumpCameraState.RECORDING,
         JumpCameraState.FINALIZING,
-    )
+    ) || isCountdownActive
     LaunchedEffect(takeActive) {
         if (takeActive) showCaptureHint = false
     }
@@ -387,7 +401,7 @@ fun CameraScreen(
     // retry. BLOCKED without camera permission stays hidden via this guard; an
     // already-Auto request with a fully blocked catalog still goes through retry
     // without silent FPS/resolution switches or cache resets.
-    val showCaptureControls = hud.showFps && permissionsGranted
+    val showCaptureControls = hud.showFps && permissionsGranted && !isCountdownActive
     val errorRecoveryActiveProfile = if (pipelineState == JumpCameraState.ERROR) null else mode
     // Scoped quality controls: FPS choices are valid only with the selected resolution,
     // resolution choices only with the exact selected FPS (Auto FPS keeps 120/60/240/30
@@ -471,11 +485,28 @@ fun CameraScreen(
         continuityWarning = null
     }
 
+    fun cancelCountdown() {
+        countdownRemainingSeconds = null
+    }
+
+    fun startImmediateRecording() {
+        recordingStoppedAtElapsedMs.value = null
+        if (captureContext.usesOrientationLease) {
+            // Same lease as every other standalone write: a direct LOCKED here would
+            // make the next update believe a foreign route took the window.
+            orientationLease?.update(CameraOrientationMode.LOCKED)
+        } else {
+            activity?.applyRequestedOrientation(CameraOrientationMode.LOCKED)
+        }
+        recorder.startRecording()
+    }
+
     fun leaveCamera() {
         if (CameraFinalizingExitPolicy.requiresVoluntaryConfirmation(pipelineState)) {
             showFinalizingDiscardDialog = true
             return
         }
+        cancelCountdown()
         recorder.pause()
         currentOnBack()
     }
@@ -506,22 +537,99 @@ fun CameraScreen(
         // the latest selector change by one frame and still reference the old tuple.
         val compatibleNow = CameraProfilePolicy.isCompatible(mode, selectedFps, selectedResolution)
         when {
+            isCountdownActive -> cancelCountdown()
             canStop -> {
                 // STOP of an active take is never gated or delayed by the opt-in guard.
                 recordingStoppedAtElapsedMs.value = SystemClock.elapsedRealtime()
                 recorder.stopRecording()
             }
             canRecord && compatibleNow && currentCanStartNewVideo() -> {
-                recordingStoppedAtElapsedMs.value = null
-                if (captureContext.usesOrientationLease) {
-                    // Same lease as every other standalone write: a direct LOCKED here would
-                    // make the next update believe a foreign route took the window.
-                    orientationLease?.update(CameraOrientationMode.LOCKED)
+                val delaySeconds = countdownOption.seconds
+                if (delaySeconds > 0) {
+                    showCaptureHint = false
+                    countdownRemainingSeconds = delaySeconds
+                    countdownRunId += 1
                 } else {
-                    activity?.applyRequestedOrientation(CameraOrientationMode.LOCKED)
+                    startImmediateRecording()
                 }
-                recorder.startRecording()
             }
+        }
+    }
+
+    val tonePlayer = remember(context) { CameraCountdownTonePlayer(context) }
+    DisposableEffect(tonePlayer) {
+        onDispose { tonePlayer.release() }
+    }
+    val haptic = LocalHapticFeedback.current
+    LaunchedEffect(lifecycleStarted, pipelineState) {
+        if (isCountdownActive && (!lifecycleStarted || pipelineState != JumpCameraState.READY)) {
+            countdownRemainingSeconds = null
+        }
+    }
+    LaunchedEffect(isCountdownActive, countdownRunId) {
+        if (!isCountdownActive) return@LaunchedEffect
+        val initial = countdownRemainingSeconds ?: return@LaunchedEffect
+        if (initial <= 0) {
+            countdownRemainingSeconds = null
+            return@LaunchedEffect
+        }
+        for (sec in initial downTo 1) {
+            countdownRemainingSeconds = sec
+            tonePlayer.playTick()
+            if (sec <= 3) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+            delay(1_000L)
+        }
+        countdownRemainingSeconds = null
+        val compatibleNow = CameraProfilePolicy.isCompatible(mode, selectedFps, selectedResolution)
+        val readyNow = CameraRecordControlPolicy.forState(pipelineState).canRecord &&
+            compatibleNow && currentCanStartNewVideo()
+        if (readyNow && lifecycleStarted) {
+            tonePlayer.playStart()
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            startImmediateRecording()
+        }
+    }
+
+    val lastHardwareShutterMs = remember { mutableStateOf(-1L) }
+    val currentPipelineState by rememberUpdatedState(pipelineState)
+    val currentCountdownActive by rememberUpdatedState(isCountdownActive)
+    val currentDialogOpen by rememberUpdatedState(showFinalizingDiscardDialog)
+    val currentPermissionsGranted by rememberUpdatedState(permissionsGranted)
+    val currentToggleRecording by rememberUpdatedState(::toggleRecording)
+    DisposableEffect(activity, lifecycleStarted) {
+        val host = activity as? CameraHardwareShutterHost
+        if (host != null && lifecycleStarted) {
+            host.setCameraShutterKeyHandler { event ->
+                val now = SystemClock.elapsedRealtime()
+                when (
+                    CameraHardwareShutterPolicy.evaluateKeyEvent(
+                        keyCode = event.keyCode,
+                        isActionDown = event.action == KeyEvent.ACTION_DOWN,
+                        repeatCount = event.repeatCount,
+                        state = currentPipelineState,
+                        countdownActive = currentCountdownActive,
+                        dialogOpen = currentDialogOpen,
+                        permissionsGranted = currentPermissionsGranted,
+                        elapsedRealtimeMs = now,
+                        lastTriggerMs = lastHardwareShutterMs.value,
+                    )
+                ) {
+                    ShutterKeyDecision.IGNORE_PASS_THROUGH -> false
+                    ShutterKeyDecision.CONSUME_ONLY -> true
+                    ShutterKeyDecision.TRIGGER_SHUTTER -> {
+                        lastHardwareShutterMs.value = now
+                        currentToggleRecording()
+                        true
+                    }
+                }
+            }
+        } else {
+            host?.setCameraShutterKeyHandler(null)
+        }
+        onDispose {
+            host?.setCameraShutterKeyHandler(null)
         }
     }
 
@@ -536,6 +644,18 @@ fun CameraScreen(
     // como texto principal (evita jerga tipo "CameraX" en pantalla). Ver F-001.
     val blockingDetail = error
     val informationDescription = if (isJumpCamera) R.string.jump_recording_guide_open else R.string.camera_capture_tips
+    val horizonEnabled = lifecycleStarted &&
+        blockingTitle == null &&
+        CameraHorizonLevelMath.shouldShowHorizon(
+            state = pipelineState,
+            countdownActive = isCountdownActive,
+            permissionsGranted = permissionsGranted,
+        )
+    val horizonReading = rememberCameraHorizonReading(enabled = horizonEnabled)
+    val showTimerControl = permissionsGranted &&
+        pipelineState == JumpCameraState.READY &&
+        !isCountdownActive &&
+        blockingTitle == null
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val landscape = maxWidth > maxHeight
         // Full-frame FIT preview and CameraX are unchanged; only presentation slots move.
@@ -573,19 +693,20 @@ fun CameraScreen(
                     informationExpanded = showCaptureHint,
                 )
             },
-            information = if (shouldShowCameraInformation(showCaptureHint, permissionsGranted, pipelineState)) ({
+            information = if (!isCountdownActive && shouldShowCameraInformation(showCaptureHint, permissionsGranted, pipelineState)) ({
                 CameraHintOverlay(
                     guidance = captureGuidance, progress = progressText, warnings = contextWarnings,
                     profile = errorRecoveryActiveProfile, onDismiss = { showCaptureHint = false },
                 ) {
+                    Text(
+                        stringResource(R.string.camera_shutter_remote_tip),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                     if (isJumpCamera) {
                         Text(stringResource(R.string.jump_recording_guide_body), style = MaterialTheme.typography.bodySmall)
                         listOf(R.string.jump_recording_guide_stable, R.string.jump_recording_guide_framing,
                             R.string.jump_recording_guide_headroom, R.string.jump_recording_guide_lighting,
                         ).forEach { Text(stringResource(it), style = MaterialTheme.typography.bodySmall) }
-                    }
-                    if (CameraCaptureContextPolicy.jumpStepBadgeVisible(captureContext)) {
-                        CameraStepBadge(jumpFlowStep)
                     }
                     // Preserve existing testing-session athlete switching, now on demand.
                     if (showQuickAthletePicker) {
@@ -606,8 +727,14 @@ fun CameraScreen(
                     }
                 }
             }) else null,
-            record = if (hud.showRecordControl) ({
-                CameraRecordButton(canStop, canRecord, ::toggleRecording, Modifier.fillMaxSize())
+            record = if (hud.showRecordControl || isCountdownActive) ({
+                CameraRecordButton(
+                    canStop = canStop,
+                    canRecord = canRecord,
+                    onClick = ::toggleRecording,
+                    modifier = Modifier.fillMaxSize(),
+                    isCountdownActive = isCountdownActive,
+                )
             }) else null,
             status = if (hud.showStatus) ({ CameraCaptureStatus(pipelineState, recordingTime) }) else null,
             blockingError = blockingTitle?.let { title ->
@@ -631,6 +758,24 @@ fun CameraScreen(
                     )
                 }
             },
+            centerOverlay = when {
+                countdownRemainingSeconds != null -> ({
+                    CameraCountdownOverlay(
+                        secondsRemaining = countdownRemainingSeconds ?: 1,
+                        onCancel = ::cancelCountdown,
+                    )
+                })
+                horizonReading != null && !horizonReading.isFlat && !showCaptureHint -> ({
+                    CameraHorizonLevelOverlay(reading = horizonReading)
+                })
+                else -> null
+            },
+            secondaryControl = if (showTimerControl) ({
+                CameraCountdownTimerButton(
+                    option = countdownOption,
+                    onClick = { countdownOption = countdownOption.next() },
+                )
+            }) else null,
         )
         VideoPreparationOverlay(active = pipelineState == JumpCameraState.FINALIZING)
     }
@@ -928,9 +1073,12 @@ internal fun CameraRecordButton(
     canRecord: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    isCountdownActive: Boolean = false,
 ) {
+    val interactive = isCountdownActive || canStop || canRecord
     val description = stringResource(
         when {
+            isCountdownActive -> R.string.camera_countdown_cancel
             canStop -> R.string.camera_stop_recording
             canRecord -> R.string.camera_start_recording
             else -> R.string.camera_preparing
@@ -938,16 +1086,31 @@ internal fun CameraRecordButton(
     )
     Surface(
         modifier = modifier.size(88.dp)
-            .clickable(enabled = canStop || canRecord, role = Role.Button, onClick = onClick)
+            .clickable(enabled = interactive, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = description },
         shape = CircleShape,
         color = CameraChrome.surface,
-        border = BorderStroke(3.dp, CameraChrome.content.copy(alpha = if (canStop || canRecord) 0.92f else 0.4f)),
+        border = BorderStroke(
+            3.dp,
+            if (isCountdownActive) CameraChrome.accent
+            else CameraChrome.content.copy(alpha = if (interactive) 0.92f else 0.4f),
+        ),
     ) {
-        Box(Modifier.padding(6.dp).background(
-            CameraChrome.recording.copy(alpha = if (canStop || canRecord) 1f else 0.38f), CircleShape,
-        ), contentAlignment = Alignment.Center) {
+        Box(
+            Modifier.padding(6.dp).background(
+                if (isCountdownActive) CameraChrome.surface
+                else CameraChrome.recording.copy(alpha = if (interactive) 1f else 0.38f),
+                CircleShape,
+            ),
+            contentAlignment = Alignment.Center,
+        ) {
             when {
+                isCountdownActive -> Icon(
+                    painter = painterResource(R.drawable.ic_close),
+                    contentDescription = null,
+                    tint = CameraChrome.content,
+                    modifier = Modifier.size(30.dp),
+                )
                 canStop -> Box(Modifier.size(24.dp).background(CameraChrome.content, ShapeTokens.extraSmall))
                 canRecord -> Box(Modifier.size(8.dp).background(CameraChrome.content, CircleShape))
                 else -> CircularProgressIndicator(

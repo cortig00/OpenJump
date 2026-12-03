@@ -80,6 +80,8 @@ fun EncoderExercise.titleResource(): Int = when (this) {
     EncoderExercise.SQUAT -> R.string.exercise_squat
     EncoderExercise.DEADLIFT -> R.string.exercise_deadlift
     EncoderExercise.PULL_UP -> R.string.exercise_pull_up
+    EncoderExercise.CLEAN -> R.string.exercise_clean
+    EncoderExercise.SNATCH -> R.string.exercise_snatch
 }
 
 @StringRes
@@ -116,6 +118,20 @@ fun QualityReason.titleResource(): Int = when (this) {
 }
 
 @StringRes
+fun QualityReason.explanationResource(): Int = when (this) {
+    QualityReason.UNRELIABLE_TIME -> R.string.encoder_reason_explain_unreliable_time
+    QualityReason.INCOMPLETE_PHASE -> R.string.encoder_reason_explain_incomplete_phase
+    QualityReason.TRACKING_LOST -> R.string.encoder_reason_explain_tracking_lost
+    QualityReason.UNCERTAIN_TRACKING -> R.string.encoder_reason_explain_uncertain_tracking
+    QualityReason.LOW_CONFIDENCE -> R.string.encoder_reason_explain_low_confidence
+    QualityReason.PTS_GAP -> R.string.encoder_reason_explain_pts_gap
+    QualityReason.TURNAROUND_GAP -> R.string.encoder_reason_explain_turnaround_gap
+    QualityReason.INSUFFICIENT_SAMPLING_RATE -> R.string.encoder_reason_explain_sampling_rate
+    QualityReason.DISCONTINUITY -> R.string.encoder_reason_explain_discontinuity
+    QualityReason.ROM_OUTLIER -> R.string.encoder_reason_explain_rom_outlier
+}
+
+@StringRes
 fun EventType.titleResource(short: Boolean = false): Int = when (this) {
     EventType.MOVEMENT_START -> if (short) R.string.event_short_movement_start else R.string.event_movement_start
     EventType.INITIAL_CONTACT -> R.string.event_initial_contact
@@ -133,6 +149,7 @@ fun MetricKey.titleResource(): Int = when (this) {
     MetricKey.CONTACT_TIME_MS -> R.string.metric_contact_time
     MetricKey.RSI -> R.string.metric_rsi
     MetricKey.DISTANCE_CM, MetricKey.DISTANCE_M -> R.string.metric_horizontal_distance
+    MetricKey.MEAN_HORIZONTAL_VELOCITY_MPS -> R.string.metric_mean_horizontal_velocity
     MetricKey.ASYMMETRY_PERCENT -> R.string.metric_asymmetry
     MetricKey.BEST_FIVE_RSI_MEAN -> R.string.metric_best_five_rsi
     MetricKey.ESTIMATED_PEAK_POWER_SAYERS_W -> R.string.metric_estimated_peak_power
@@ -149,6 +166,7 @@ fun MetricKey.titleResource(): Int = when (this) {
 fun MeasurementMethod.titleResource(): Int = when (this) {
     MeasurementMethod.FLIGHT_TIME -> R.string.method_flight_time
     MeasurementMethod.MANUAL_CALIBRATED_DISTANCE -> R.string.method_manual_distance
+    MeasurementMethod.DIRECT_MANUAL_DISTANCE -> R.string.method_direct_manual_distance
 }
 
 @StringRes

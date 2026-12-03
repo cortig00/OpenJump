@@ -935,6 +935,27 @@ class AngleEditorStateTest {
         assertNull(state.anchor)
     }
 
+    @Test
+    fun `la paleta por defecto rota el color en cada nuevo angulo`() {
+        val palette = listOf(0xFFE53935.toInt(), 0xFF1E88E5.toInt(), 0xFF43A047.toInt())
+        val initial = AngleEditorState.initial(
+            sourceIdentity = source,
+            generation = GENERATION,
+            defaults = AngleEditorDefaults(
+                namePrefix = "Ángulo",
+                colorArgb = palette.first(),
+                colorPalette = palette,
+            ),
+        )
+        val afterThree = completeAngle(completeAngle(completeAngle(initial)))
+        val afterFour = completeAngle(afterThree)
+
+        assertEquals(
+            listOf(palette[0], palette[1], palette[2], palette[0]),
+            afterFour.angles.map { it.colorArgb },
+        )
+    }
+
     // ---------- Helpers ----------
 
     private fun measuredDegrees(angle: Angle): Double {

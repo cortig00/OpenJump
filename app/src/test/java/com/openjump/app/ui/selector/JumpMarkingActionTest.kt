@@ -10,9 +10,12 @@ import com.openjump.app.protocol.MeasurementValidationIssue
 import com.openjump.app.protocol.ProtocolCatalog
 import com.openjump.app.protocol.ProtocolId
 import com.openjump.app.protocol.ProtocolSetup
+import com.openjump.app.settings.UnitProfile
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -270,4 +273,34 @@ class JumpMarkingActionTest {
             EventKey(type) to EventMark(EventKey(type), ptsUs, frameIndex = ptsUs.toInt())
         },
     )
+
+    @Test
+    fun `jump preview label formats preliminary height for CMJ and height plus RSI for DJ`() {
+        // Incomplete draft returns null.
+        assertNull(computeJumpPreviewLabel(draft(ProtocolId.CMJ, EventType.TAKEOFF to 1_000_000L, markMovementStart = false), UnitProfile.METRIC, Locale.US))
+
+        // 500 ms flight = 0.125 * 9.80665 * 0.25 = 30.65 cm
+        val cmj = draft(
+            ProtocolId.CMJ,
+            EventType.TAKEOFF to 1_000_000L,
+            EventType.LANDING to 1_500_000L,
+            markMovementStart = false,
+        )
+        val cmjMetric = computeJumpPreviewLabel(cmj, UnitProfile.METRIC, Locale.US)
+        assertTrue("Expected metric preview in cm, got $cmjMetric", cmjMetric != null && cmjMetric.startsWith("~30.") && cmjMetric.endsWith("cm"))
+
+        val cmjUs = computeJumpPreviewLabel(cmj, UnitProfile.UNITED_STATES, Locale.US)
+        assertTrue("Expected US preview in in, got $cmjUs", cmjUs != null && cmjUs.startsWith("~12.") && cmjUs.endsWith("in"))
+
+        // Drop Jump: 200 ms contact + 500 ms flight
+        val dj = draft(
+            ProtocolId.DROP_JUMP,
+            EventType.INITIAL_CONTACT to 800_000L,
+            EventType.TAKEOFF to 1_000_000L,
+            EventType.LANDING to 1_500_000L,
+            markMovementStart = false,
+        )
+        val djPreview = computeJumpPreviewLabel(dj, UnitProfile.METRIC, Locale.US)
+        assertTrue("Expected DJ preview with height and RSI, got $djPreview", djPreview != null && djPreview.contains("cm") && djPreview.contains("RSI"))
+    }
 }

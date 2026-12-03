@@ -1003,7 +1003,8 @@ class CodecFrozenFrameProducer(
                 )
             }
             val formatRotation = if (format.containsKey(MediaFormat.KEY_ROTATION)) {
-                format.optionalInt(MediaFormat.KEY_ROTATION)
+                val rawRotation = format.optionalInt(MediaFormat.KEY_ROTATION)
+                ((rawRotation % 360) + 360) % 360
             } else {
                 request.declaredRotationDegrees
             }
@@ -1595,13 +1596,12 @@ class CodecFrozenFrameProducer(
         return CropDeclaration.ofDeclared(values[0], values[1], values[2], values[3])
     }
 
-    private fun findVideoTrack(extractor: MediaExtractor): Int? {
-        for (index in 0 until extractor.trackCount) {
-            val mime = extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME) ?: continue
-            if (mime.startsWith("video/")) return index
-        }
-        return null
-    }
+    private fun findVideoTrack(extractor: MediaExtractor): Int? =
+        com.openjump.app.video.VideoIndexerFallback.selectPreferredVideoTrackIndex(
+            List(extractor.trackCount) { index ->
+                extractor.getTrackFormat(index).getString(MediaFormat.KEY_MIME)
+            },
+        ).takeIf { it >= 0 }
 
     private fun MediaFormat.optionalInt(key: String, missingValue: Int = -1): Int =
         if (containsKey(key)) {

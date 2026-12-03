@@ -79,10 +79,9 @@ android {
         versionCode = versionCodeValue.toInt()
         versionName = versionNameValue
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        // El guardado multi-fotograma de ángulos queda apagado por defecto (debug y demo); `release`
-        // lo enciende explícitamente para el candidato autorizado y la variante aislada de prueba
-        // manual `anglesV2Test` también lo compila como true.
-        buildConfigField("boolean", "ANGLE_MULTI_FRAME_SAVE_UI_ENABLED", "false")
+        // El guardado multi-fotograma de ángulos (V2) es el flujo activo en todos los builds
+        // (`debug`, `release`, `demo` y `anglesV2Test`), manteniendo paridad entre desarrollo y producción.
+        buildConfigField("boolean", "ANGLE_MULTI_FRAME_SAVE_UI_ENABLED", "true")
     }
 
     androidResources {
@@ -111,7 +110,7 @@ android {
             buildConfigField("boolean", "FVP_ENABLED", "true")
         }
         debug {
-            buildConfigField("boolean", "FVP_ENABLED", "true")
+            buildConfigField("boolean", "FVP_ENABLED", "false")
         }
         release {
             buildConfigField("boolean", "FVP_ENABLED", "false")
@@ -215,6 +214,7 @@ dependencies {
 
     implementation(libs.androidx.media3.common)
     implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.inspector)
     implementation(libs.androidx.media3.ui)
     implementation(libs.androidx.media3.transformer) {
         // Transformer 1.9.x pulls Lottie only for its optional LottieOverlay.

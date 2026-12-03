@@ -21,6 +21,16 @@ class EncoderExerciseAliasTest {
             "Pull-up" to "PULL_UP",
             "Traction" to "PULL_UP",
             "Klimmzug" to "PULL_UP",
+            "Cargada" to "CLEAN",
+            "Clean" to "CLEAN",
+            "Power clean" to "CLEAN",
+            "Épaulé" to "CLEAN",
+            "Umsetzen" to "CLEAN",
+            "Arrancada" to "SNATCH",
+            "Arranque" to "SNATCH",
+            "Snatch" to "SNATCH",
+            "Arraché" to "SNATCH",
+            "Reißen" to "SNATCH",
         )
 
         aliases.forEach { (visibleName, canonical) ->

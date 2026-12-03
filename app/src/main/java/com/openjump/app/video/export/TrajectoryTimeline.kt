@@ -33,6 +33,11 @@ data class TrajectorySample(
 class TrajectoryTimeline(
     sourceIndex: VideoFrameIndex,
     results: List<TrackingFrameResult>,
+    /**
+     * Source PTS that maps to presentation time 0. Defaults to the first indexed frame (full
+     * export); a clipped export passes the first frame of the clip so overlays start at the cut.
+     */
+    anchorPtsUs: Long = sourceIndex.frameTimesUs.first(),
 ) {
     val samples: List<TrajectorySample>
 
@@ -44,7 +49,7 @@ class TrajectoryTimeline(
         require(results.zipWithNext().all { (a, b) -> a.frameIndex < b.frameIndex }) {
             "Los resultados de tracking deben estar ordenados y sin frames duplicados."
         }
-        val firstSourcePtsUs = sourceIndex.frameTimesUs.first()
+        val firstSourcePtsUs = anchorPtsUs
         val sourceDeltas = sourceIndex.frameTimesUs.toList().zipWithNext { a, b -> b - a }
         val medianSourceDeltaUs = sourceDeltas.sorted().let { deltas ->
             when {
@@ -105,6 +110,7 @@ class TrajectoryTimeline(
         fun fromEncoderSamples(
             sourceIndex: VideoFrameIndex,
             encoderSamples: List<EncoderSample>,
+            anchorPtsUs: Long = sourceIndex.frameTimesUs.first(),
         ): TrajectoryTimeline? {
             if (encoderSamples.isEmpty()) return null
             val mapped = encoderSamples
@@ -133,7 +139,7 @@ class TrajectoryTimeline(
                 }
                 .toList()
             if (mapped.none { it.result.sample.point != null }) return null
-            return runCatching { TrajectoryTimeline(sourceIndex, mapped) }.getOrNull()
+            return runCatching { TrajectoryTimeline(sourceIndex, mapped, anchorPtsUs) }.getOrNull()
         }
     }
 }

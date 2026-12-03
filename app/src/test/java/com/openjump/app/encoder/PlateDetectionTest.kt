@@ -116,7 +116,7 @@ class PlateDetectionTest {
     }
 
     @Test
-    fun `assisted gradient fallback tolerates an interrupted outer contour`() {
+    fun `arc ellipse recovers center and calibration on an interrupted outer contour`() {
         val base = syntheticFrame(
             360,
             280,
@@ -133,13 +133,180 @@ class PlateDetectionTest {
         )
 
         assertTrue(outcome.toString(), outcome is PlateDetectionOutcome.Found)
-        val found = outcome as PlateDetectionOutcome.Found
-        val detection = found.detection
-        assertEquals(180.0, detection.center.x, 8.0)
-        assertEquals(146.0, detection.diameterPx, 14.0)
-        assertEquals(PlateDetectionSource.GRADIENT_CIRCLE, detection.source)
-        assertEquals(0.0, detection.perspectiveRatio, 0.0)
-        assertFalse(detection.autoCalibrationAccepted)
+        val detection = (outcome as PlateDetectionOutcome.Found).detection
+        assertEquals(180.0, detection.center.x, 3.0)
+        assertEquals(140.0, detection.center.y, 3.0)
+        assertEquals(148.0, detection.diameterPx, 6.0)
+        assertEquals(PlateDetectionSource.ARC_ELLIPSE, detection.source)
+        assertTrue("Expected real perspectiveRatio, got ${detection.perspectiveRatio}", detection.perspectiveRatio >= 0.90)
+        assertTrue(detection.autoCalibrationAccepted)
+    }
+
+    @Test
+    fun `arc ellipse recovers oblique plate cut by a foreground vertical rack upright`() {
+        // ~35 deg yaw: vertical major axis 144 px, horizontal minor axis 116 px (ratio ~0.806)
+        val base = syntheticFrame(
+            360,
+            280,
+            listOf(TestEllipse(180.0, 140.0, 72.0, 58.0, 38, angleRadians = kotlin.math.PI / 2.0)),
+        )
+        // Bright foreground rack upright slicing right through the plate off-center
+        val occluded = base.pixels.copyOf()
+        for (y in 20 until 260) {
+            for (x in 196..214) occluded[y * base.width + x] = 215.toByte()
+        }
+
+        val outcome = detector.detectAssisted(
+            GrayFrame(base.width, base.height, occluded),
+            ImagePoint(162.0, 140.0),
+        )
+
+        assertTrue(outcome.toString(), outcome is PlateDetectionOutcome.Found)
+        val detection = (outcome as PlateDetectionOutcome.Found).detection
+        assertEquals(PlateDetectionSource.ARC_ELLIPSE, detection.source)
+        assertEquals(180.0, detection.center.x, 3.5)
+        assertEquals(140.0, detection.center.y, 3.5)
+        assertEquals(144.0, detection.ellipseMajorAxisPx, 6.0)
+        assertEquals(116.0, detection.ellipseMinorAxisPx, 6.0)
+        assertEquals(116.0 / 144.0, detection.perspectiveRatio, 0.06)
+        assertTrue(detection.autoCalibrationAccepted)
+    }
+
+    @Test
+    fun `arc ellipse recovers center on oblique plate with heavy lateral occlusion`() {
+        // Oblique yaw plate where ~38% of the right side is occluded by a vertical upright/bench frame
+        val base = syntheticFrame(
+            360,
+            280,
+            listOf(TestEllipse(175.0, 140.0, 70.0, 56.0, 35, angleRadians = kotlin.math.PI / 2.0)),
+        )
+        val occluded = base.pixels.copyOf()
+        for (y in 20 until 260) {
+            for (x in 205 until 270) occluded[y * base.width + x] = 220.toByte()
+        }
+
+        val outcome = detector.detectAssisted(
+            GrayFrame(base.width, base.height, occluded),
+            ImagePoint(155.0, 140.0),
+        )
+
+        assertTrue(outcome.toString(), outcome is PlateDetectionOutcome.Found)
+        val detection = (outcome as PlateDetectionOutcome.Found).detection
+        assertEquals(PlateDetectionSource.ARC_ELLIPSE, detection.source)
+        assertEquals(175.0, detection.center.x, 4.5)
+        assertEquals(140.0, detection.center.y, 4.0)
+        assertEquals(140.0, detection.ellipseMajorAxisPx, 8.0)
+        assertTrue(detection.perspectiveRatio in 0.68..0.90)
+        assertTrue(detection.autoCalibrationAccepted)
+    }
+
+    @Test
+    fun `oblique yaw plate reports major axis as diameter and exact effective vertical diameter`() {
+        // 35 deg yaw: major = 152 px (vertical), minor = 122 px (horizontal, ratio ~0.80)
+        val frame = syntheticFrame(
+            360,
+            280,
+            listOf(TestEllipse(180.0, 140.0, 76.0, 61.0, 38, angleRadians = kotlin.math.PI / 2.0)),
+        )
+
+        val outcome = detector.detectAutomatic(frame)
+        assertTrue(outcome.toString(), outcome is PlateDetectionOutcome.Found)
+        val detection = (outcome as PlateDetectionOutcome.Found).detection
+        assertEquals(180.0, detection.center.x, 2.5)
+        assertEquals(140.0, detection.center.y, 2.5)
+        // Must report major axis (~152 px), NOT (major+minor)/2 (~137 px)
+        assertEquals(152.0, detection.diameterPx, 4.5)
+        assertEquals(122.0, detection.ellipseMinorAxisPx, 4.5)
+        assertTrue(detection.autoCalibrationAccepted)
+        val perspective = detection.perspectiveModel()
+        assertTrue("Expected non-null perspective model", perspective != null)
+        assertEquals(152.0, perspective!!.effectiveVerticalDiameterPx, 4.5)
+    }
+
+    @Test
+    fun `stacked oblique plates with concentric hub prefer front plate center`() {
+        // Rear plate slightly shifted to the right (perspective stack), front plate has crisp chrome hub
+        val frame = syntheticFrame(
+            380,
+            280,
+            listOf(
+                TestEllipse(200.0, 140.0, 72.0, 58.0, 55, angleRadians = kotlin.math.PI / 2.0),
+                TestEllipse(182.0, 140.0, 72.0, 58.0, 32, angleRadians = kotlin.math.PI / 2.0),
+                TestEllipse(182.0, 140.0, 13.0, 11.0, 185, angleRadians = kotlin.math.PI / 2.0),
+            ),
+        )
+
+        val outcome = detector.detectAssisted(frame, ImagePoint(182.0, 140.0))
+        assertTrue(outcome.toString(), outcome is PlateDetectionOutcome.Found)
+        val detection = (outcome as PlateDetectionOutcome.Found).detection
+        assertEquals(182.0, detection.center.x, 4.5)
+        assertEquals(140.0, detection.center.y, 3.5)
+        assertEquals(144.0, detection.ellipseMajorAxisPx, 7.0)
+    }
+
+    @Test
+    fun `gradient circle detection contract keeps zero perspective and disables auto calibration`() {
+        val gradient = PlateDetection(
+            center = ImagePoint(180.0, 140.0),
+            diameterPx = 146.0,
+            confidence = 0.72,
+            perspectiveRatio = 0.0,
+            mode = PlateDetectionMode.ASSISTED,
+            ellipseMajorAxisPx = 146.0,
+            ellipseMinorAxisPx = 146.0,
+            ellipseAngleRadians = 0.0,
+            autoCalibrationAccepted = false,
+            source = PlateDetectionSource.GRADIENT_CIRCLE,
+        )
+        assertFalse(gradient.autoCalibrationAccepted)
+        assertEquals(0.0, gradient.perspectiveRatio, 0.0)
+        assertEquals(null, gradient.perspectiveModel())
+    }
+
+    @Test
+    fun `plate near top border stays within frame bounds instead of drifting outside`() {
+        // Plate sitting 4 px below the top border, with a vertical rack post behind it
+        val base = syntheticFrame(
+            360,
+            280,
+            listOf(TestEllipse(180.0, 62.0, 58.0, 44.0, 35, angleRadians = kotlin.math.PI / 2.0)),
+        )
+        val withRack = base.pixels.copyOf()
+        for (y in 0 until 280) {
+            for (x in 196..206) {
+                val idx = y * base.width + x
+                if ((withRack[idx].toInt() and 0xFF) > 100) withRack[idx] = 65.toByte()
+            }
+        }
+        val outcome = detector.detectAssisted(GrayFrame(base.width, base.height, withRack), ImagePoint(180.0, 62.0))
+        assertTrue(outcome.toString(), outcome is PlateDetectionOutcome.Found)
+        val detection = (outcome as PlateDetectionOutcome.Found).detection
+        val model = requireNotNull(detection.perspectiveModel())
+        val (_, extentY) = model.axisAlignedHalfExtents()
+        assertTrue(
+            "Top edge ${detection.center.y - extentY} must remain within frame tolerance",
+            detection.center.y - extentY >= -2.5,
+        )
+        assertEquals(62.0, detection.center.y, 4.5)
+    }
+
+    @Test
+    fun `assisted fallback rejects non-plate rack T-junction instead of hallucinating a displaced circle`() {
+        val width = 360
+        val height = 280
+        val pixels = ByteArray(width * height) { 185.toByte() }
+        // Vertical rack upright + horizontal barbell + bright shirt patch — no circular plate!
+        for (y in 0 until height) {
+            for (x in 188..204) pixels[y * width + x] = 52.toByte()
+        }
+        for (y in 126..136) {
+            for (x in 40 until 320) pixels[y * width + x] = 235.toByte()
+        }
+        for (y in 140 until 240) {
+            for (x in 110..175) pixels[y * width + x] = 245.toByte()
+        }
+        val outcome = detector.detectAssisted(GrayFrame(width, height, pixels), ImagePoint(196.0, 131.0))
+        assertTrue("Expected NotFound on pure rack+barbell junction, got $outcome", outcome is PlateDetectionOutcome.NotFound)
     }
 
     @Test
@@ -226,6 +393,139 @@ class PlateDetectionTest {
 
         assertTrue(detector.detectAutomatic(frame) is PlateDetectionOutcome.NotFound)
         assertTrue(detector.detectAssisted(frame, ImagePoint(120.0, 90.0)) is PlateDetectionOutcome.NotFound)
+    }
+
+    @Test
+    fun `assisted tap picks tapped plate and ignores larger adjacent curved shape`() {
+        val frame = syntheticFrame(
+            360,
+            240,
+            listOf(
+                TestEllipse(140.0, 120.0, 42.0, 40.0, 35),
+                TestEllipse(255.0, 120.0, 62.0, 58.0, 65),
+            ),
+        )
+
+        val outcome = detector.detectAssisted(frame, ImagePoint(140.0, 120.0))
+
+        assertTrue(outcome.toString(), outcome is PlateDetectionOutcome.Found)
+        val detection = (outcome as PlateDetectionOutcome.Found).detection
+        assertEquals(140.0, detection.center.x, 5.0)
+        assertTrue("Expected tapped plate, got Ø ${detection.diameterPx}", detection.diameterPx < 105.0)
+    }
+
+    @Test
+    fun `assisted tap rejects distant object when tap lands on empty background`() {
+        val frame = syntheticFrame(
+            360,
+            240,
+            listOf(TestEllipse(240.0, 120.0, 46.0, 44.0, 35)),
+        )
+
+        val outcome = detector.detectAssisted(frame, ImagePoint(170.0, 120.0))
+
+        assertTrue("Expected NotFound when tapping outside the ellipse, got $outcome", outcome is PlateDetectionOutcome.NotFound)
+    }
+
+    @Test
+    fun `wide second pass still detects large close-up plate under tap`() {
+        val frame = syntheticFrame(
+            640,
+            480,
+            listOf(TestEllipse(320.0, 240.0, 148.0, 144.0, 35)),
+        )
+
+        val outcome = detector.detectAssisted(frame, ImagePoint(320.0, 240.0))
+
+        assertTrue(outcome.toString(), outcome is PlateDetectionOutcome.Found)
+        assertEquals(296.0, (outcome as PlateDetectionOutcome.Found).detection.diameterPx, 14.0)
+    }
+
+    @Test
+    fun `low light dim plate with subtle contrast is detected as an ellipse`() {
+        val width = 360
+        val height = 240
+        val pixels = ByteArray(width * height) { 36.toByte() }
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val dx = x - 180.0
+                val dy = y - 120.0
+                if (dx * dx / (56.0 * 56.0) + dy * dy / (48.0 * 48.0) <= 1.0) {
+                    pixels[y * width + x] = 18.toByte()
+                }
+            }
+        }
+        val frame = GrayFrame(width, height, pixels)
+
+        val outcome = detector.detectAssisted(frame, ImagePoint(180.0, 120.0))
+
+        assertTrue("Expected dim plate detection, got $outcome", outcome is PlateDetectionOutcome.Found)
+        val detection = (outcome as PlateDetectionOutcome.Found).detection
+        assertTrue(
+            "Expected ellipse source in low light, got ${detection.source}",
+            detection.source != PlateDetectionSource.GRADIENT_CIRCLE,
+        )
+        assertEquals(180.0, detection.center.x, 4.0)
+        assertEquals(120.0, detection.center.y, 4.0)
+        assertEquals(112.0, detection.diameterPx, 8.0)
+    }
+
+    @Test
+    fun `low light plate next to bright ceiling spotlight is still detected`() {
+        val width = 360
+        val height = 240
+        val pixels = ByteArray(width * height) { 38.toByte() }
+        // Bright overhead LED lamp in top-left corner that would crush global linear stretching
+        for (y in 8..34) {
+            for (x in 10..60) {
+                pixels[y * width + x] = 250.toByte()
+            }
+        }
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val dx = x - 190.0
+                val dy = y - 130.0
+                if (dx * dx / (54.0 * 54.0) + dy * dy / (48.0 * 48.0) <= 1.0) {
+                    pixels[y * width + x] = 18.toByte()
+                }
+            }
+        }
+        val frame = GrayFrame(width, height, pixels)
+
+        val outcome = detector.detectAssisted(frame, ImagePoint(190.0, 130.0))
+
+        assertTrue("Expected dim plate detection despite spotlight, got $outcome", outcome is PlateDetectionOutcome.Found)
+        val detection = (outcome as PlateDetectionOutcome.Found).detection
+        assertTrue(detection.source != PlateDetectionSource.GRADIENT_CIRCLE)
+        assertEquals(190.0, detection.center.x, 4.0)
+        assertEquals(130.0, detection.center.y, 4.0)
+    }
+
+    @Test
+    fun `split background polarity plate is verified with high edge support`() {
+        val width = 360
+        val height = 240
+        val pixels = ByteArray(width * height)
+        for (y in 0 until height) {
+            val bg = if (y < 120) 215 else 20
+            for (x in 0 until width) {
+                val dx = x - 180.0
+                val dy = y - 120.0
+                val inside = dx * dx / (52.0 * 52.0) + dy * dy / (46.0 * 46.0) <= 1.0
+                pixels[y * width + x] = (if (inside) 115 else bg).toByte()
+            }
+        }
+        val frame = GrayFrame(width, height, pixels)
+
+        val outcome = detector.detectAssisted(frame, ImagePoint(180.0, 120.0))
+
+        assertTrue("Expected split-background plate detection, got $outcome", outcome is PlateDetectionOutcome.Found)
+        val detection = (outcome as PlateDetectionOutcome.Found).detection
+        assertTrue(detection.source != PlateDetectionSource.GRADIENT_CIRCLE)
+        assertTrue("Expected autoCalibrationAccepted on split-polarity plate", detection.autoCalibrationAccepted)
+        assertTrue("Expected >= 8 covered sectors, got ${detection.coveredSectors}", detection.coveredSectors >= 8)
+        assertEquals(180.0, detection.center.x, 4.0)
+        assertEquals(120.0, detection.center.y, 4.0)
     }
 
     private fun syntheticFrame(

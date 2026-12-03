@@ -85,6 +85,6 @@ class EncoderLoadDraftsTest {
         assertEquals(0.0, kg(drafts)!!, 0.0)
         assertEquals(0.0, kg(drafts, squat)!!, 0.0)
         assertNull(EncoderLoadDrafts.restoreSnapshot(emptyList()))
-        assertNull(EncoderLoadDrafts.restoreSnapshot(List(4) { drafts.saveSnapshot().first() }))
+        assertNull(EncoderLoadDrafts.restoreSnapshot(List(EncoderExercise.entries.size) { drafts.saveSnapshot().first() }))
     }
 }

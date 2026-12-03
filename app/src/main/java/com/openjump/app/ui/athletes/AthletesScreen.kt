@@ -1,26 +1,44 @@
 package com.openjump.app.ui.athletes
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -29,8 +47,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -51,6 +75,10 @@ import com.openjump.app.ui.currentAppLocale
 import com.openjump.app.ui.components.AthleteAvatar
 import com.openjump.app.ui.components.EmptyState
 import com.openjump.app.ui.components.OpenJumpTopAppBar
+import com.openjump.app.ui.components.WeightPickerField
+import com.openjump.app.ui.components.WeightRulerPreset
+import com.openjump.app.ui.components.WeightRulerSheet
+import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -81,6 +109,7 @@ class AthletesViewModel(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AthletesScreen(
     viewModel: AthletesViewModel,
@@ -95,6 +124,8 @@ fun AthletesScreen(
     val massUnit = MeasurementFormatting.unit(MeasurementQuantity.MASS_KG, unitSystem)
     val heightUnit = MeasurementFormatting.unit(MeasurementQuantity.SHORT_LENGTH_CM, unitSystem)
     var showArchived by remember { mutableStateOf(false) }
+    var showCreateSheet by rememberSaveable { mutableStateOf(false) }
+    var showWeightRuler by rememberSaveable { mutableStateOf(false) }
     var name by rememberSaveable { mutableStateOf("") }
     var weightInput by rememberSaveable(stateSaver = UnitAwareNumericInputState.Saver) {
         mutableStateOf(UnitAwareNumericInputState.initial("", unitSystem))
@@ -120,6 +151,101 @@ fun AthletesScreen(
     val heightError = height.isNotBlank() && (heightInvalid || heightCm == null || heightCm <= 0.0)
     val canCreate = name.isNotBlank() && !weightError && !heightError
 
+    if (showWeightRuler) {
+        WeightRulerSheet(
+            title = stringResource(R.string.athlete_weight, massUnit.symbol),
+            initialCanonicalKg = weightKg,
+            unitProfile = unitSystem,
+            preset = WeightRulerPreset.BODY_WEIGHT,
+            onClear = {
+                weightInput = UnitAwareNumericInputState.initial("", unitSystem)
+                showWeightRuler = false
+            },
+            onDismiss = { showWeightRuler = false },
+            onConfirmCanonicalKg = { canonicalKg ->
+                val formatted = MeasurementFormatting.formatInputValue(
+                    canonicalKg,
+                    MeasurementQuantity.MASS_KG,
+                    unitSystem,
+                    locale,
+                    maximumDecimals = 2,
+                )
+                weightInput = UnitAwareNumericInputState.initial(formatted, unitSystem, canonicalKg)
+                showWeightRuler = false
+            },
+        )
+    }
+
+    if (showCreateSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showCreateSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .imePadding()
+                    .navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = Spacing.screenHorizontal)
+                    .padding(bottom = Spacing.lg),
+                verticalArrangement = Arrangement.spacedBy(Spacing.md),
+            ) {
+                Text(
+                    stringResource(R.string.athlete_add),
+                    style = MaterialTheme.typography.titleLarge,
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text(stringResource(R.string.athlete_name)) },
+                )
+                WeightPickerField(
+                    label = stringResource(R.string.athlete_weight, massUnit.symbol),
+                    valueText = weight,
+                    unitSymbol = massUnit.symbol,
+                    onClick = { showWeightRuler = true },
+                    supportingText = when {
+                        weightReview -> stringResource(R.string.unit_input_review_required)
+                        weightInvalid -> stringResource(R.string.unit_input_invalid)
+                        weightError -> stringResource(R.string.athlete_positive_value_error)
+                        else -> null
+                    },
+                    isError = weightError,
+                    modifier = Modifier.testTag("athlete-create-weight"),
+                )
+                OutlinedTextField(
+                    value = height,
+                    onValueChange = { heightInput = UnitAwareNumericInputState.edited(it, unitSystem, MeasurementQuantity.SHORT_LENGTH_CM, locale) },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text(stringResource(R.string.athlete_height, heightUnit.symbol)) },
+                    supportingText = when {
+                        heightReview -> { { Text(stringResource(R.string.unit_input_review_required)) } }
+                        heightInvalid -> { { Text(stringResource(R.string.unit_input_invalid)) } }
+                        heightError -> { { Text(stringResource(R.string.athlete_positive_value_error)) } }
+                        else -> null
+                    },
+                    isError = heightError,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                )
+                Button(
+                    onClick = {
+                        viewModel.create(name.trim(), weightKg, heightCm)
+                        name = ""
+                        weightInput = UnitAwareNumericInputState.initial("", unitSystem)
+                        heightInput = UnitAwareNumericInputState.initial("", unitSystem)
+                        showCreateSheet = false
+                    },
+                    enabled = canCreate,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                ) { Text(stringResource(R.string.athlete_add)) }
+            }
+        }
+    }
+
     if (archiveCandidate != null) {
         AlertDialog(
             onDismissRequest = { archiveCandidate = null },
@@ -134,7 +260,12 @@ fun AthletesScreen(
                 TextButton(onClick = {
                     archiveCandidate?.let { viewModel.archive(it.id) }
                     archiveCandidate = null
-                }) { Text(stringResource(R.string.common_confirm)) }
+                }) {
+                    Text(
+                        stringResource(R.string.common_confirm),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
             },
         )
     }
@@ -145,62 +276,23 @@ fun AthletesScreen(
             onNavigationClick = onBack,
             navigationContentDescription = stringResource(R.string.common_back),
             iconBadge = R.drawable.ic_people,
+            actions = {
+                TextButton(onClick = onCompare) {
+                    Text(stringResource(R.string.comparison_title))
+                }
+                FilledTonalButton(
+                    onClick = { showCreateSheet = true },
+                    contentPadding = PaddingValues(horizontal = Spacing.md, vertical = 0.dp),
+                    modifier = Modifier.padding(end = Spacing.xs).heightIn(min = 40.dp),
+                ) {
+                    Text("+ ${stringResource(R.string.athlete_add)}")
+                }
+            },
         )
     }) { padding ->
         Column(
-            Modifier.fillMaxSize().padding(padding).padding(horizontal = Spacing.screenHorizontal),
-            verticalArrangement = Arrangement.spacedBy(Spacing.md),
+            Modifier.fillMaxSize().padding(padding),
         ) {
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                label = { Text(stringResource(R.string.athlete_name)) },
-            )
-            OutlinedTextField(
-                value = weight,
-                onValueChange = { weightInput = UnitAwareNumericInputState.edited(it, unitSystem, MeasurementQuantity.MASS_KG, locale) },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                label = { Text(stringResource(R.string.athlete_weight, massUnit.symbol)) },
-                supportingText = when {
-                    weightReview -> { { Text(stringResource(R.string.unit_input_review_required)) } }
-                    weightInvalid -> { { Text(stringResource(R.string.unit_input_invalid)) } }
-                    weightError -> { { Text(stringResource(R.string.athlete_positive_value_error)) } }
-                    else -> null
-                },
-                isError = weightError,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-            )
-            OutlinedTextField(
-                value = height,
-                onValueChange = { heightInput = UnitAwareNumericInputState.edited(it, unitSystem, MeasurementQuantity.SHORT_LENGTH_CM, locale) },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                label = { Text(stringResource(R.string.athlete_height, heightUnit.symbol)) },
-                supportingText = when {
-                    heightReview -> { { Text(stringResource(R.string.unit_input_review_required)) } }
-                    heightInvalid -> { { Text(stringResource(R.string.unit_input_invalid)) } }
-                    heightError -> { { Text(stringResource(R.string.athlete_positive_value_error)) } }
-                    else -> null
-                },
-                isError = heightError,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-            )
-            Button(
-                onClick = {
-                    viewModel.create(name.trim(), weightKg, heightCm)
-                    name = ""
-                    weightInput = UnitAwareNumericInputState.initial("", unitSystem)
-                    heightInput = UnitAwareNumericInputState.initial("", unitSystem)
-                },
-                enabled = canCreate,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            ) { Text(stringResource(R.string.athlete_add)) }
-            OutlinedButton(onClick = onCompare, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                Text(stringResource(R.string.comparison_title))
-            }
             TabRow(selectedTabIndex = if (showArchived) 1 else 0) {
                 Tab(
                     selected = !showArchived,
@@ -214,53 +306,131 @@ fun AthletesScreen(
                 )
             }
             if (visible.isEmpty()) {
-                EmptyState(
-                    title = stringResource(R.string.athletes_title),
-                    body = stringResource(R.string.athlete_empty_body),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.lg),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.md),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    EmptyState(
+                        title = stringResource(R.string.athletes_title),
+                        body = stringResource(R.string.athlete_empty_body),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (!showArchived) {
+                        Button(
+                            onClick = { showCreateSheet = true },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) {
+                            Text(stringResource(R.string.athlete_add))
+                        }
+                    }
+                }
             } else {
                 LazyColumn(
-                    Modifier.fillMaxWidth().weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    contentPadding = PaddingValues(
+                        start = Spacing.screenHorizontal,
+                        end = Spacing.screenHorizontal,
+                        top = Spacing.md,
+                        bottom = Spacing.xl,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.sm),
                 ) {
                     items(visible, key = { it.id }) { athlete ->
-                        Column(Modifier.fillMaxWidth()) {
+                        var menuOpen by remember(athlete.id) { mutableStateOf(false) }
+                        val anthroSummary = remember(athlete.weightKg, athlete.heightCm, unitSystem, locale) {
+                            listOfNotNull(
+                                athlete.weightKg?.let {
+                                    MeasurementFormatting.format(it, MeasurementQuantity.MASS_KG, unitSystem, locale, 1)
+                                },
+                                athlete.heightCm?.let {
+                                    MeasurementFormatting.format(it, MeasurementQuantity.SHORT_LENGTH_CM, unitSystem, locale, 0)
+                                },
+                            ).joinToString(" · ")
+                        }
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = ShapeTokens.large,
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        ) {
                             ListItem(
+                                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable(role = Role.Button) { onAthleteSelected(athlete.id) },
                                 headlineContent = { Text(athlete.displayName) },
+                                supportingContent = anthroSummary.takeIf { it.isNotEmpty() }?.let {
+                                    { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                                },
                                 leadingContent = {
                                     AthleteAvatar(athlete.displayName, athlete.avatarKey)
                                 },
+                                trailingContent = {
+                                    Box {
+                                        val moreDescription = stringResource(R.string.encoder_reference_more_options)
+                                        IconButton(
+                                            onClick = { menuOpen = true },
+                                            modifier = Modifier.semantics { contentDescription = moreDescription },
+                                        ) {
+                                            AthletesOverflowDotsIcon()
+                                        }
+                                        DropdownMenu(
+                                            expanded = menuOpen,
+                                            onDismissRequest = { menuOpen = false },
+                                        ) {
+                                            if (showArchived) {
+                                                DropdownMenuItem(
+                                                    text = { Text(stringResource(R.string.athlete_restore)) },
+                                                    onClick = {
+                                                        menuOpen = false
+                                                        viewModel.restore(athlete.id)
+                                                    },
+                                                )
+                                            } else {
+                                                DropdownMenuItem(
+                                                    text = { Text(stringResource(R.string.athlete_edit)) },
+                                                    onClick = {
+                                                        menuOpen = false
+                                                        onAthleteEdit(athlete.id)
+                                                    },
+                                                )
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Text(
+                                                            stringResource(R.string.athlete_archive),
+                                                            color = MaterialTheme.colorScheme.error,
+                                                        )
+                                                    },
+                                                    onClick = {
+                                                        menuOpen = false
+                                                        archiveCandidate = athlete
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
+                                },
                             )
-                            // Keep actions in the row's available width instead of ListItem's
-                            // trailing slot, which overflows on narrow screens/locales.
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
-                            ) {
-                                if (showArchived) {
-                                    TextButton(
-                                        onClick = { viewModel.restore(athlete.id) },
-                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                                    ) { Text(stringResource(R.string.athlete_restore)) }
-                                } else {
-                                    TextButton(
-                                        onClick = { onAthleteEdit(athlete.id) },
-                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                                    ) { Text(stringResource(R.string.athlete_edit)) }
-                                    TextButton(
-                                        onClick = { archiveCandidate = athlete },
-                                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                                    ) { Text(stringResource(R.string.athlete_archive)) }
-                                }
-                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun AthletesOverflowDotsIcon() {
+    val color = LocalContentColor.current
+    Canvas(modifier = Modifier.size(20.dp)) {
+        val radius = 2.dp.toPx()
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        val step = 6.dp.toPx()
+        drawCircle(color = color, radius = radius, center = Offset(cx, cy - step))
+        drawCircle(color = color, radius = radius, center = Offset(cx, cy))
+        drawCircle(color = color, radius = radius, center = Offset(cx, cy + step))
     }
 }
