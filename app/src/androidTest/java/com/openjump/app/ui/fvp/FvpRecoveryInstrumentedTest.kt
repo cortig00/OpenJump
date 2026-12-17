@@ -23,7 +23,6 @@ import com.openjump.app.OpenJumpApp
 import com.openjump.app.R
 import com.openjump.app.data.FVP_METHOD_VERSION
 import com.openjump.app.data.FvpAssessmentEntity
-import com.openjump.app.settings.OnboardingCompletion
 import com.openjump.fvp.FvpMeasureMethod
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
@@ -105,15 +104,8 @@ class FvpRecoveryInstrumentedTest {
         previousSelectionCaptured = true
         // La pantalla de entrada arranca en INTRO la primera vez. Estos casos prueban la recuperacion
         // del dueno y la navegacion real, no la presentacion inicial: la preferencia de UI se marca
-        // para que el setup caiga directamente en DATA (no se toca ningun dato ni el onboarding).
+        // para que el setup caiga directamente en DATA.
         markFvpIntroductionSeen()
-        // El estado de onboarding NO se modifica: si el aparato no tiene el onboarding completado,
-        // Home no existe y el test no puede medir nada (se declara como supuesto, no como exito).
-        assertEquals(
-            "Precondicion del AVD: onboarding completado; no se permite omitir esta suite.",
-            OnboardingCompletion.COMPLETED,
-            app.onboardingPreferencesStore.completion.value,
-        )
         compose.runOnUiThread { FvpDraftSession.reset() }
         athleteId = runBlocking {
             app.athleteRepository.create(

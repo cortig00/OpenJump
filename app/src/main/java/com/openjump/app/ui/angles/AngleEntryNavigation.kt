@@ -27,6 +27,8 @@ import androidx.navigation.NavHostController
 import com.openjump.app.OpenJumpApp
 import com.openjump.app.R
 import com.openjump.app.data.AthleteEntity
+import com.openjump.app.data.mobility.MobilityDao
+import com.openjump.app.data.mobility.MobilityTest
 import com.openjump.app.ui.angles.AngleEntryHandoffState.Acquiring
 import com.openjump.app.ui.angles.AngleEntryHandoffState.AwaitingCapture
 import com.openjump.app.ui.angles.AngleEntryHandoffState.HandedOff
@@ -52,6 +54,9 @@ internal const val ANGLES_INTRO_ROUTE = "angles/intro"
 
 /** Ayuda de metodología: gana su propia entrada, así el modelo y la selección de la intro sobreviven. */
 internal const val ANGLES_HELP_ROUTE = "angles/intro/help"
+internal const val MOBILITY_GUIDE_ROUTE = "angles/mobility/guide?test={test}"
+
+internal fun mobilityGuideRoute(test: MobilityTest): String = "angles/mobility/guide?test=${test.name}"
 
 internal const val ANGLES_CAMERA_TOKEN_ARG = "token"
 internal const val ANGLES_CAMERA_ATHLETE_ID_ARG = "athleteId"
@@ -195,6 +200,9 @@ internal fun AnglesIntroDestination(
     activeAthletes: List<AthleteEntity>?,
     globalSelectedAthleteId: Long?,
     multiFrameEnabled: Boolean,
+    mobilityStore: MobilityDao? = null,
+    onViewHistory: (Long, MobilityTest?) -> Unit,
+    onMobilitySubScreenChanged: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as OpenJumpApp
@@ -287,6 +295,27 @@ internal fun AnglesIntroDestination(
         navController.navigate(anglesEditorRoute(transfer.uri, transfer.athleteId))
     }
 
+    val selectIntroAthlete: (Long) -> Unit = { athleteId ->
+        // Lectura FRESCA del actor: elegir NO exige un id previo ni `canBegin`; sólo que el
+        // intento no esté ocupado. La escritura global se hace únicamente con un atleta activo
+        // aceptado, y sólo como consecuencia de una elección explícita en primer plano.
+        if (introOwnsForeground()) {
+            val fresh = handoff.state.value
+            val selectable = fresh is Idle || fresh is Rejected
+            if (selectable && athletes.any { it.id == athleteId } && handoff.selectAthlete(athleteId)) {
+                startBlocked = false
+                if (fresh is Rejected) dismissedRejection = fresh.requestId
+                scope.launch {
+                    // Otra comprobación FRESCA justo antes de la escritura global: la corrutina
+                    // puede ejecutarse después de un pop/pause del usuario.
+                    if (introOwnsForeground()) {
+                        app.selectedAthleteStore.select(app.athleteRepository, athleteId)
+                    }
+                }
+            }
+        }
+    }
+
     AngleIntroScreen(
         onBack = {
             // Back explícito: abandona el intento pendiente ANTES de salir de la intro, así el actor
@@ -298,6 +327,9 @@ internal fun AnglesIntroDestination(
         },
         onHowItWorks = {
             if (introOwnsForeground()) navController.navigate(ANGLES_HELP_ROUTE)
+        },
+        onOpenMobilityGuide = { test ->
+            if (introOwnsForeground()) navController.navigate(mobilityGuideRoute(test))
         },
         onRecord = {
             if (introOwnsForeground()) {
@@ -316,32 +348,21 @@ internal fun AnglesIntroDestination(
                 handoff.begin(AngleEntryKind.IMPORT)
             }
         },
-        onAthleteSelected = { athleteId ->
-            // Lectura FRESCA del actor: elegir NO exige un id previo ni `canBegin`; sólo que el
-            // intento no esté ocupado. La escritura global se hace únicamente con un atleta activo
-            // aceptado, y sólo como consecuencia de una elección explícita en primer plano.
-            if (introOwnsForeground()) {
-                val fresh = handoff.state.value
-                val selectable = fresh is Idle || fresh is Rejected
-                if (selectable && athletes.any { it.id == athleteId } && handoff.selectAthlete(athleteId)) {
-                    startBlocked = false
-                    if (fresh is Rejected) dismissedRejection = fresh.requestId
-                    scope.launch {
-                        // Otra comprobación FRESCA justo antes de la escritura global: la corrutina
-                        // puede ejecutarse después de un pop/pause del usuario.
-                        if (introOwnsForeground()) {
-                            app.selectedAthleteStore.select(app.athleteRepository, athleteId)
-                        }
-                    }
-                }
-            }
-        },
+        onAthleteSelected = selectIntroAthlete,
         activeAthletes = athletes,
         athletesLoading = loading,
         selectedAthleteId = selectedAthleteId,
         startEnabled = idle && selectedIsActive,
         errorMessage = errorText,
         multiFrameEnabled = multiFrameEnabled,
+        mobilityStore = mobilityStore,
+        onMobilitySubScreenChanged = onMobilitySubScreenChanged,
+        onViewHistory = { athlete, test ->
+            if (introOwnsForeground()) onViewHistory(athlete, test)
+        },
+        onExerciseContextChanged = { template, mobilityTest ->
+            handoff.setExerciseContext(template, mobilityTest)
+        },
     )
 }
 

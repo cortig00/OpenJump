@@ -39,23 +39,23 @@ import org.junit.Test
  * End-to-end validation & stress-test suite for the Live VBT Encoder pipeline:
  * `GeometricPlateDetector` -> `PyramidalKltMotionTracker(reanchorIntervalFrames = 2)` -> `LiveEncoderEngine`.
  *
- * Tests real bundled squat video at 60 fps and 30 fps, heavy sticking-point grinding reps,
+ * Tests the bundled squat and pull-up clips at 60 fps and 30 fps, CMJ contact timing,
+ * heavy sticking-point grinding reps,
  * explosive touch-and-go sets with motion blur, VFR dropped-frame jitter, oblique rack occlusion,
  * concentric-first deadlifts, and full live progressive 1RM profiling.
  */
 class LiveEncoderEndToEndValidationTest {
 
-    private fun resolveDemoMp4(): File {
+    private fun resolveDemoMp4(fileName: String): File {
         val candidates = listOf(
-            File("src/main/res/raw/demo_encoder_squat_sample.mp4"),
-            File("app/src/main/res/raw/demo_encoder_squat_sample.mp4"),
+            File("src/main/res/raw/$fileName"),
+            File("app/src/main/res/raw/$fileName"),
         )
         return candidates.firstOrNull { it.isFile }
-            ?: throw AssertionError("Bundled demo_encoder_squat_sample.mp4 not found")
+            ?: throw AssertionError("Bundled $fileName not found")
     }
 
-    private fun decodeDemoFrames(): List<Pair<Long, GrayFrame>> {
-        val mp4 = resolveDemoMp4()
+    private fun decodeDemoFrames(mp4: File): List<Pair<Long, GrayFrame>> {
         val ffmpegAvailable = runCatching {
             ProcessBuilder("ffmpeg", "-version").start().waitFor() == 0
         }.getOrDefault(false)
@@ -73,6 +73,7 @@ class LiveEncoderEndToEndValidationTest {
             assertEquals("ffmpeg decode exit code", 0, proc.waitFor())
             bytes
         }
+        assertEquals("Unexpected sample dimensions", 0, rawBytes.size % frameSize)
         val frameCount = rawBytes.size / frameSize
         return List(frameCount) { i ->
             val tsUs = ((i * 1_000_000.0) / fps).toLong()
@@ -83,11 +84,24 @@ class LiveEncoderEndToEndValidationTest {
 
     @Test
     fun `1_bundled_squat_video_live_60fps_and_30fps_vs_offline_analyzer`() {
-        val allFrames = decodeDemoFrames()
+        val mp4 = resolveDemoMp4("demo_encoder_squat_sample.mp4")
+        assertTrue("Demo video should stay lightweight (<300 KB)", mp4.length() in 20_000L..300_000L)
+        val allFrames = decodeDemoFrames(mp4)
+        assertEquals("Expected 420 frames (7 s @ 60 fps)", 420, allFrames.size)
         val detector = GeometricPlateDetector()
         val autoOutcome = detector.detectAutomatic(allFrames.first().second)
+        val assistedOutcome = detector.detectAssisted(allFrames.first().second, ImagePoint(186.0, 259.0))
         assertTrue("Expected AUTO plate detection on demo squat frame 0, got $autoOutcome", autoOutcome is PlateDetectionOutcome.Found)
+        assertTrue("Expected ASSISTED plate detection on demo squat frame 0, got $assistedOutcome", assistedOutcome is PlateDetectionOutcome.Found)
         val det = (autoOutcome as PlateDetectionOutcome.Found).detection
+        assertTrue("Detected diameter should be close to 79.2 px, got ${det.diameterPx}", abs(det.diameterPx - 79.2) <= 5.0)
+        // A user may trim the start of the clip to the bottom of the first squat.
+        val bottom = detector.detectAutomatic(allFrames[84].second)
+        assertTrue("Expected plate at the bottom of the squat, got $bottom", bottom is PlateDetectionOutcome.Found)
+        val bottomPlate = (bottom as PlateDetectionOutcome.Found).detection
+        assertEquals(186.0, bottomPlate.center.x, 3.0)
+        assertEquals(355.0, bottomPlate.center.y, 3.0)
+        assertEquals(79.2, bottomPlate.diameterPx, 5.0)
 
         val ellipseTarget = PlateEllipseTarget(
             semiMajorPx = max(det.ellipseMajorAxisPx, det.ellipseMinorAxisPx) / 2.0,
@@ -183,6 +197,42 @@ class LiveEncoderEndToEndValidationTest {
             // Progressive fatigue ordering preserved
             assertTrue("[$fpsLabel] progressive slowdown", emittedReps[0].mcvMps > emittedReps[1].mcvMps && emittedReps[1].mcvMps > emittedReps[2].mcvMps)
         }
+    }
+
+    @Test
+    fun bundledPullUpTracksTheBuckleUsingTheTwoBeltMarkers() {
+        val frames = decodeDemoFrames(resolveDemoMp4("demo_encoder_pullup_sample.mp4"))
+        assertEquals(420, frames.size)
+        val calibration = MetricCalibrator.create(0, ImagePoint(155.0, 315.0), ImagePoint(205.0, 315.0), 0.25)
+        val origin = ImagePoint(180.0, 315.0)
+        for (stride in listOf(1, 2)) {
+            val tracker = PyramidalKltMotionTracker()
+            val engine = LiveEncoderEngine(EncoderExercise.PULL_UP, calibration, origin)
+            for (index in frames.indices step stride) {
+                val (time, frame) = frames[index]
+                val result = if (index == 0) tracker.initialize(frame, time, origin) else tracker.track(frame, time)
+                assertTrue("Lost buckle at frame $index", result.sample.status != TrackingStatus.LOST)
+                engine.processFrame(time, result)
+            }
+            val analysis = engine.buildFinalAnalysis(EncoderSetup(EncoderExercise.PULL_UP, 10.0))!!
+            val reps = analysis.repetitions.filter { it.quality == RepetitionQuality.VALID }
+            assertEquals("Pull-up reps at ${60 / stride} fps", 3, reps.size)
+            for (rep in reps) assertEquals(0.54, requireNotNull(rep.metric(EncoderMetricKey.ROM)?.value), 0.025)
+        }
+    }
+
+    @Test
+    fun bundledCmjHasOneClearFlightBetweenToeContacts() {
+        val frames = decodeDemoFrames(resolveDemoMp4("demo_cmj_sample.mp4"))
+        assertEquals(120, frames.size)
+        // The dark outsole touches the pale platform at y=534, including during toe-off.
+        val airborne = frames.indices.filter { index ->
+            val frame = frames[index].second
+            (530..533).all { y ->
+                (125..245).all { x -> (frame.pixels[y * frame.width + x].toInt() and 0xff) > 85 }
+            }
+        }
+        assertEquals((50..78).toList(), airborne)
     }
 
     @Test
@@ -828,41 +878,59 @@ class LiveEncoderEndToEndValidationTest {
         val u1 = (width * 0.455).toInt()
         val u2 = (width * 0.545).toInt()
         val hw = 4
+        val rOuter = plateRadius + 0.75
+        val rOuterSq = rOuter * rOuter
+        val rInnerEdge = plateRadius - 0.75
+        val minPlateX = (plateCx - rOuter).toInt() - 1
+        val maxPlateX = (plateCx + rOuter).toInt() + 1
+        val minPlateY = (plateCy - rOuter - blurHalfSpanPx).toInt() - 1
+        val maxPlateY = (plateCy + rOuter + blurHalfSpanPx).toInt() + 1
+        val invTaps = 1.0 / taps
         for (y in 0 until height) {
             val row = y * width
+            val baseBg = if (y > height * 0.85) 115.0 else 182.0 + (y.toDouble() / height) * 18.0
+            val yInHole = (y % 14) in 5..8
+            val yNearPlate = y in minPlateY..maxPlateY
             for (x in 0 until width) {
-                var bg = if (y > height * 0.85) 115.0 else 182.0 + (y.toDouble() / height) * 18.0
-                if (abs(x - u1) <= hw || abs(x - u2) <= hw) {
-                    val hole = (y % 14) in 5..8 && (abs(x - u1) <= 2 || abs(x - u2) <= 2)
-                    bg = if (hole) 195.0 else 58.0
+                val bg = if (abs(x - u1) <= hw || abs(x - u2) <= hw) {
+                    if (yInHole && (abs(x - u1) <= 2 || abs(x - u2) <= 2)) 195.0 else 58.0
+                } else {
+                    baseBg
                 }
-                var acc = 0.0
-                for (t in 0 until taps) {
-                    val f = if (taps == 1) 0.0 else (t.toDouble() / (taps - 1) - 0.5) * 2.0
+                val avgVal = if (!yNearPlate || x < minPlateX || x > maxPlateX) {
+                    bg
+                } else {
+                    var acc = 0.0
                     val dx = x - plateCx
-                    val dy = y - (plateCy + f * blurHalfSpanPx)
-                    val r = hypot(dx, dy)
-                    val v = if (r <= plateRadius + 0.75) {
-                        val rx = dx * cosA + dy * sinA
-                        val ry = -dx * sinA + dy * cosA
-                        val nr = r / plateRadius
-                        val plateV = when {
-                            nr < 0.16 -> 168.0
-                            nr < 0.24 -> 62.0
-                            nr < 0.84 -> 42.0 + sin(rx * 0.42) * cos(ry * 0.42) * 22.0 +
-                                if (abs(ry) < plateRadius * 0.14 && abs(rx) in (plateRadius * 0.30)..(plateRadius * 0.72)) 48.0 else 0.0
-                            else -> 32.0
-                        }
-                        if (r >= plateRadius - 0.75) {
-                            val blend = ((r - (plateRadius - 0.75)) / 1.5).coerceIn(0.0, 1.0)
-                            plateV * (1.0 - blend) + bg * blend
-                        } else plateV
-                    } else bg
-                    acc += v
+                    val dxSq = dx * dx
+                    for (t in 0 until taps) {
+                        val f = if (taps == 1) 0.0 else (t.toDouble() / (taps - 1) - 0.5) * 2.0
+                        val dy = y - (plateCy + f * blurHalfSpanPx)
+                        val rSq = dxSq + dy * dy
+                        val v = if (rSq <= rOuterSq) {
+                            val r = sqrt(rSq)
+                            val rx = dx * cosA + dy * sinA
+                            val ry = -dx * sinA + dy * cosA
+                            val nr = r / plateRadius
+                            val plateV = when {
+                                nr < 0.16 -> 168.0
+                                nr < 0.24 -> 62.0
+                                nr < 0.84 -> 42.0 + sin(rx * 0.42) * cos(ry * 0.42) * 22.0 +
+                                    if (abs(ry) < plateRadius * 0.14 && abs(rx) in (plateRadius * 0.30)..(plateRadius * 0.72)) 48.0 else 0.0
+                                else -> 32.0
+                            }
+                            if (r >= rInnerEdge) {
+                                val blend = ((r - rInnerEdge) / 1.5).coerceIn(0.0, 1.0)
+                                plateV * (1.0 - blend) + bg * blend
+                            } else plateV
+                        } else bg
+                        acc += v
+                    }
+                    acc * invTaps
                 }
                 val h = ((x * 73856093) xor (y * 19349663) xor (seed * 83492791))
-                val noise = ((h and 0xFF) / 255.0 * 2.0 - 1.0) * 4.0
-                pixels[row + x] = (acc / taps + noise).roundToInt().coerceIn(0, 255).toByte()
+                val noise = ((h and 0xFF) * (2.0 / 255.0) - 1.0) * 4.0
+                pixels[row + x] = (avgVal + noise).roundToInt().coerceIn(0, 255).toByte()
             }
         }
         return GrayFrame(width, height, pixels)
@@ -920,20 +988,34 @@ class LiveEncoderEndToEndValidationTest {
             val cosA = cos(angle)
             val sinA = sin(angle)
             val pixels = ByteArray(width * height)
+            val boundPad = radiusPx + 4.0
+            val minX = (cx - boundPad).toInt()
+            val maxX = (cx + boundPad).toInt()
+            val minY = (cy - boundPad).toInt()
+            val maxY = (cy + boundPad).toInt()
+            val invL11 = 1.0 / l11
+            val invL22 = 1.0 / l22
+            val l21OverL11 = l21 * invL11
+            val maxNormRSq = (1.0 + 0.85 / radiusPx).let { it * it }
             for (y in 0 until height) {
                 val row = y * width
+                val bg = if (y > height * 0.85) 115.0 else 184.0
+                val yInHole = (y % 14) in 5..8
+                val yNear = y in minY..maxY
                 for (x in 0 until width) {
                     val baseVal = if (abs(x - fgRackX) <= 4) {
-                        if ((y % 14) in 5..8 && abs(x - fgRackX) <= 2) 195.0 else 155.0
+                        if (yInHole && abs(x - fgRackX) <= 2) 195.0 else 155.0
+                    } else if (!yNear || x < minX || x > maxX) {
+                        bg
                     } else {
                         val dx = x - cx
                         val dy = y - cy
-                        val uN = dx / l11
-                        val vN = ((l21 / l11) * dx - dy) / l22
-                        val nr = hypot(uN, vN)
-                        val sd = (nr - 1.0) * radiusPx
-                        val bg = if (y > height * 0.85) 115.0 else 184.0
-                        if (sd <= 0.85) {
+                        val uN = dx * invL11
+                        val vN = (l21OverL11 * dx - dy) * invL22
+                        val nrSq = uN * uN + vN * vN
+                        if (nrSq <= maxNormRSq) {
+                            val nr = sqrt(nrSq)
+                            val sd = (nr - 1.0) * radiusPx
                             val pxL = uN * radiusPx
                             val pyL = vN * radiusPx
                             val rx = pxL * cosA + pyL * sinA
@@ -953,7 +1035,7 @@ class LiveEncoderEndToEndValidationTest {
                     }
                     val destX = if (mirrorHorizontal) width - 1 - x else x
                     val h = ((x * 73856093) xor (y * 19349663) xor (i * 83492791))
-                    val noise = ((h and 0xFF) / 255.0 * 2.0 - 1.0) * 4.0
+                    val noise = ((h and 0xFF) * (2.0 / 255.0) - 1.0) * 4.0
                     pixels[row + destX] = (baseVal + noise).roundToInt().coerceIn(0, 255).toByte()
                 }
             }

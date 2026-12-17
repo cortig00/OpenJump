@@ -1,13 +1,20 @@
 package com.openjump.app.ui.encoder
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
@@ -17,11 +24,21 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -29,8 +46,9 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.PrimaryScrollableTabRow
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -45,7 +63,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.rememberCoroutineScope
+import kotlin.math.abs
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -93,6 +113,7 @@ import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
 import com.openjump.app.video.VideoFrameIndex
+import com.openjump.app.video.VideoFrameIndexer
 import com.openjump.app.video.EncoderPlaybackCoordinator
 import com.openjump.app.ui.explanationResource
 import com.openjump.app.ui.titleResource
@@ -103,7 +124,10 @@ import com.openjump.app.ui.result.ResultNoteDialog
 import com.openjump.app.ui.result.ResultShareStudioSheet
 import com.openjump.app.ui.result.ShareCardRepetitionBar
 import com.openjump.app.ui.result.buildEncoderVideoExportSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -120,6 +144,8 @@ fun EncoderResultScreen(
     var showShareStudio by rememberSaveable { mutableStateOf(false) }
     var sharingCard by rememberSaveable { mutableStateOf(false) }
     var shareError by rememberSaveable { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showSamplesExport by rememberSaveable { mutableStateOf(false) }
     val shareScope = rememberCoroutineScope()
     val context = LocalContext.current
     val contentState = state as? EncoderResultState.Content
@@ -142,6 +168,41 @@ fun EncoderResultScreen(
                                 painter = painterResource(R.drawable.ic_angle_share),
                                 contentDescription = stringResource(R.string.result_share_action),
                             )
+                        }
+                        if (hasExportableSamples(contentState.analysis.samples)) {
+                            Box {
+                                IconButton(
+                                    onClick = { showOverflowMenu = true },
+                                    enabled = !contentState.saving,
+                                    modifier = Modifier.testTag("encoder-result-more-actions"),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_more_vert),
+                                        contentDescription = stringResource(R.string.encoder_reference_more_options),
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = showOverflowMenu,
+                                    onDismissRequest = { showOverflowMenu = false },
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.encoder_samples_export_action)) },
+                                        leadingIcon = {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_export),
+                                                contentDescription = null,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        },
+                                        enabled = !contentState.saving,
+                                        modifier = Modifier.testTag("encoder-result-export-samples"),
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showSamplesExport = true
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
                 },
@@ -187,12 +248,13 @@ fun EncoderResultScreen(
         }
     }
     if (showShareStudio && contentState != null) {
+        val shareDateTime = remember(showShareStudio) { System.currentTimeMillis() }
         EncoderShareStudioHost(
             analysis = contentState.analysis,
             videoUri = contentState.videoUri,
             videoIndex = contentState.videoIndex,
             athleteName = athleteName,
-            dateTime = System.currentTimeMillis(),
+            dateTime = shareDateTime,
             sharing = sharingCard,
             shareError = shareError,
             onShare = { cardData, chooserTitle, options, photos ->
@@ -207,6 +269,13 @@ fun EncoderResultScreen(
                 }
             },
             onDismiss = { showShareStudio = false },
+        )
+    }
+
+    if (showSamplesExport && contentState != null) {
+        EncoderSamplesCsvExportDialog(
+            samples = contentState.analysis.samples,
+            onDismiss = { showSamplesExport = false },
         )
     }
 }
@@ -229,9 +298,12 @@ fun SavedEncoderResultScreen(
     val actionError by viewModel.actionError.collectAsStateWithLifecycle()
     var editNote by rememberSaveable { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var showMetricsHelp by remember { mutableStateOf(false) }
     var showShareStudio by rememberSaveable { mutableStateOf(false) }
     var sharingCard by rememberSaveable { mutableStateOf(false) }
     var shareError by rememberSaveable { mutableStateOf(false) }
+    var showSamplesExport by rememberSaveable { mutableStateOf(false) }
     val shareScope = rememberCoroutineScope()
     val context = LocalContext.current
     val savedContent = state as? SavedEncoderState.Content
@@ -255,14 +327,74 @@ fun SavedEncoderResultScreen(
                                 contentDescription = stringResource(R.string.result_share_action),
                             )
                         }
-                        TextButton(
-                            onClick = { confirmDelete = true },
-                            enabled = !deleting && !noteState.saving && !loadBusy && !repetitionsBusy,
-                        ) {
-                            Text(
-                                stringResource(R.string.result_delete_action),
-                                color = MaterialTheme.colorScheme.error,
-                            )
+                        Box {
+                            IconButton(
+                                onClick = { showOverflowMenu = true },
+                                enabled = !deleting && !noteState.saving && !loadBusy && !repetitionsBusy,
+                                modifier = Modifier.testTag("encoder-saved-more-actions"),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_more_vert),
+                                    contentDescription = stringResource(R.string.encoder_reference_more_options),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false },
+                            ) {
+                                if (hasExportableSamples(savedContent.stored.analysis.samples)) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.encoder_samples_export_action)) },
+                                        leadingIcon = {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_export),
+                                                contentDescription = null,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                        },
+                                        enabled = !deleting && !noteState.saving && !sharingCard && !loadBusy && !repetitionsBusy,
+                                        modifier = Modifier.testTag("encoder-saved-export-samples"),
+                                        onClick = {
+                                            showOverflowMenu = false
+                                            showSamplesExport = true
+                                        },
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.encoder_understand_metrics)) },
+                                    leadingIcon = {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_info),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showMetricsHelp = true
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            stringResource(R.string.result_delete_action),
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_delete_outline),
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        confirmDelete = true
+                                    },
+                                )
+                            }
                         }
                     }
                 },
@@ -306,6 +438,8 @@ fun SavedEncoderResultScreen(
         }
     }
 
+    if (showMetricsHelp) EncoderMetricsHelpSheet(onDismiss = { showMetricsHelp = false })
+
     if (showShareStudio && savedContent != null) {
         EncoderShareStudioHost(
             analysis = savedContent.stored.analysis,
@@ -326,6 +460,13 @@ fun SavedEncoderResultScreen(
                 }
             },
             onDismiss = { showShareStudio = false },
+        )
+    }
+
+    if (showSamplesExport && savedContent != null) {
+        EncoderSamplesCsvExportDialog(
+            samples = savedContent.stored.analysis.samples,
+            onDismiss = { showSamplesExport = false },
         )
     }
 
@@ -488,36 +629,114 @@ fun EncoderResultContent(
         analysis.repetitions.firstOrNull { it.ordinal == ordinal }
     }
     val hasNoValidRepetitions = analysis.validRepetitions.isEmpty()
-    val remainingWarnings = analysis.warnings.filterNot(::isCriticalEncoderWarning)
+    val insights = remember(analysis) { EncoderSummaryInsights.summarize(analysis) }
+    val remainingWarnings = remember(analysis.warnings) {
+        analysis.warnings.filterNot(::isCriticalEncoderWarning)
+    }
     val showSaveAction = onSave != null && !saved
     var videoVisit by remember(analysis) { mutableIntStateOf(0) }
     val playbackCoordinator = remember(analysis, videoVisit) { EncoderPlaybackCoordinator() }
-    val playbackState by playbackCoordinator.stateFlow.collectAsStateWithLifecycle()
     var videoIntentState by remember(analysis) { mutableStateOf(EncoderResultVideoIntentState()) }
+    // Pre-index and retain the VideoFrameIndex across tab switches so entering Video on saved
+    // sessions is instant and never flashes "Preparing video…" repeatedly.
+    val preloadContext = LocalContext.current
+    val preloadApp = remember(preloadContext.applicationContext) {
+        preloadContext.applicationContext as? com.openjump.app.OpenJumpApp
+    }
+    var retainedVideoIndex by remember(videoUri, videoIndex) { mutableStateOf(videoIndex) }
+    LaunchedEffect(videoUri, videoIndex) {
+        if (retainedVideoIndex != null) return@LaunchedEffect
+        val uriText = videoUri?.trim()
+        if (uriText.isNullOrEmpty()) return@LaunchedEffect
+        val lease = preloadApp?.videoUriGrantReconciler?.registerOwner(setOf(uriText))
+        try {
+            val preloaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val uri = android.net.Uri.parse(uriText)
+                    check(!uri.scheme.isNullOrBlank()) { "invalid video URI" }
+                    VideoFrameIndexer.indexFromUri(preloadContext, uri)
+                }.getOrElse { error ->
+                    if (error is CancellationException) throw error
+                    null
+                }
+            }
+            if (preloaded != null && retainedVideoIndex == null) {
+                retainedVideoIndex = preloaded
+            }
+        } finally {
+            lease?.close()
+            if (lease != null) preloadApp.requestVideoUriReconciliation()
+        }
+    }
     val summaryScrollState = rememberLazyListState()
     val repetitionsScrollState = rememberLazyListState()
     val analysisScrollState = rememberLazyListState()
     val analysisSelectorState = rememberLazyListState()
     val videoScrollState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
-    val contentScrollState = when (uiState.view) {
-        EncoderResultView.SUMMARY -> summaryScrollState
-        EncoderResultView.REPETITIONS -> repetitionsScrollState
-        EncoderResultView.ANALYSIS -> analysisScrollState
-        EncoderResultView.VIDEO -> videoScrollState
-    }
+    val pagerState = rememberPagerState(
+        initialPage = uiState.view.ordinal,
+        pageCount = { EncoderResultView.entries.size },
+    )
 
-    fun enterVideo() {
-        val repetition = selected
-        videoIntentState = videoIntentState.enterVideo(repetition, analysis.samples)
+    fun enterVideo(targetRepetition: EncoderRepetition? = selected) {
+        videoIntentState = videoIntentState.enterVideo(targetRepetition, analysis.samples)
         if (uiState.view != EncoderResultView.VIDEO) videoVisit++
-        uiState = repetition?.let { uiState.showSelectedInVideo(analysis.repetitions, it.ordinal) }
+        uiState = targetRepetition?.let { uiState.showSelectedInVideo(analysis.repetitions, it.ordinal) }
             ?: uiState.show(EncoderResultView.VIDEO)
     }
 
     fun changeSelectedRepetition(ordinal: Int, next: EncoderResultUiState) {
         uiState = next
         videoIntentState = videoIntentState.selectRepetition(ordinal)
+    }
+
+    // Keep HorizontalPager and uiState.view synchronized without mid-flight races or stuck offsets.
+    var programmaticTargetPage by remember { mutableStateOf<Int?>(null) }
+    LaunchedEffect(uiState.view) {
+        val target = uiState.view.ordinal
+        val needsMove = pagerState.currentPage != target || pagerState.currentPageOffsetFraction != 0f
+        if (needsMove) {
+            programmaticTargetPage = target
+            try {
+                if (abs(pagerState.currentPage - target) == 1) {
+                    pagerState.animateScrollToPage(target)
+                } else {
+                    // Non-adjacent tab jumps snap directly so intermediate tabs and Video don't flash mid-slide.
+                    pagerState.scrollToPage(target)
+                }
+            } finally {
+                if (programmaticTargetPage == target) {
+                    programmaticTargetPage = null
+                }
+            }
+        }
+    }
+    LaunchedEffect(pagerState, analysis, insights) {
+        snapshotFlow { pagerState.settledPage to pagerState.isScrollInProgress }
+            .collect { (settled, scrolling) ->
+                if (scrolling) return@collect
+                val pendingTarget = programmaticTargetPage
+                if (pendingTarget != null && settled != pendingTarget) return@collect
+                val settledView = EncoderResultView.entries.getOrElse(settled) { EncoderResultView.SUMMARY }
+                if (settledView != uiState.view) {
+                    val liveSelected = uiState.selectedOrdinal?.let { ordinal ->
+                        analysis.repetitions.firstOrNull { it.ordinal == ordinal }
+                    }
+                    if (settledView == EncoderResultView.VIDEO) {
+                        enterVideo(liveSelected)
+                    } else {
+                        val returningToList = settledView == EncoderResultView.REPETITIONS &&
+                            uiState.view == EncoderResultView.ANALYSIS
+                        uiState = uiState.show(settledView)
+                        if (returningToList) {
+                            val index = analysis.repetitions.indexOfFirst { it.ordinal == liveSelected?.ordinal }
+                            val headerOffset = if (insights.hasValidRepetitions) 1 else 0
+                            if (index >= 0) repetitionsScrollState.scrollToItem(index + headerOffset)
+                        }
+                    }
+                }
+            }
     }
 
     LaunchedEffect(playbackCoordinator, uiState.view, selected?.ordinal) {
@@ -530,11 +749,9 @@ fun EncoderResultContent(
         selected?.ordinal,
         videoIntentState.pending,
         playbackCoordinator,
-        playbackState.availability,
-        playbackState.pendingSeek,
-        playbackState.inFlightSeek,
     ) {
-        if (uiState.view == EncoderResultView.VIDEO) {
+        if (uiState.view != EncoderResultView.VIDEO) return@LaunchedEffect
+        playbackCoordinator.stateFlow.collect { playbackState ->
             val (remaining, intent) = videoIntentState.dispatchWhenReady(
                 selectedOrdinal = selected?.ordinal,
                 playerAvailable = playbackState.availability == com.openjump.app.video.EncoderPlaybackAvailability.AVAILABLE,
@@ -642,12 +859,15 @@ fun EncoderResultContent(
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val videoHeightCap = (maxHeight - 300.dp).coerceAtLeast(128.dp)
+        val isWideLayout = maxWidth >= 600.dp
+        val rowFontScale = LocalDensity.current.fontScale
+        val useScrollableTabs = maxWidth < 340.dp || rowFontScale > 1.3f
+        val rowInnerWidth = (maxWidth - (Spacing.screenHorizontal * 2) - (Spacing.md * 2)).coerceAtLeast(0.dp)
+        val useFlowRowMetrics = rowInnerWidth < 300.dp || (rowFontScale >= 1.3f && rowInnerWidth < 400.dp)
+        val flowRowMetricWidth = (rowInnerWidth - Spacing.sm) / 2
+        val videoHeightCap = (maxHeight - 210.dp).coerceAtLeast(180.dp)
         Column(Modifier.fillMaxSize()) {
-        ScrollableTabRow(
-            selectedTabIndex = uiState.view.ordinal,
-            edgePadding = Spacing.screenHorizontal,
-        ) {
+        val renderTabs: @Composable () -> Unit = {
             EncoderResultView.entries.forEach { view ->
                 Tab(
                     modifier = Modifier.testTag("encoder-tab-${view.name.lowercase()}"),
@@ -661,54 +881,123 @@ fun EncoderResultContent(
                             uiState = uiState.show(view)
                             if (returningToList) {
                                 val index = analysis.repetitions.indexOfFirst { it.ordinal == selected?.ordinal }
+                                val headerOffset = if (insights.hasValidRepetitions) 1 else 0
                                 if (index >= 0) coroutineScope.launch {
                                     // Make the shared selection visible, including after changing R in Analysis.
-                                    repetitionsScrollState.scrollToItem(index + 1)
+                                    repetitionsScrollState.scrollToItem(index + headerOffset)
                                 }
                             }
                         }
                     },
                     selectedContentColor = MaterialTheme.colorScheme.primary,
                     unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    text = { Text(stringResource(view.titleResource())) },
+                    text = {
+                        Text(
+                            stringResource(view.titleResource()),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
                 )
             }
         }
-        if (uiState.view == EncoderResultView.ANALYSIS && selected != null) {
-            EncoderAnalysisRepetitionSelector(
-                repetitions = analysis.repetitions,
-                selectedOrdinal = selected.ordinal,
-                state = analysisSelectorState,
-                onSelect = { ordinal ->
-                    changeSelectedRepetition(
-                        ordinal,
-                        uiState.selectFromAnalysis(analysis.repetitions, ordinal),
-                    )
-                },
+        if (useScrollableTabs) {
+            PrimaryScrollableTabRow(
+                selectedTabIndex = uiState.view.ordinal,
+                edgePadding = Spacing.screenHorizontal,
+                tabs = renderTabs,
+            )
+        } else {
+            PrimaryTabRow(
+                selectedTabIndex = uiState.view.ordinal,
+                tabs = renderTabs,
             )
         }
-        key(uiState.view) {
-        LazyColumn(
-            state = contentScrollState,
-            modifier = Modifier.weight(1f).fillMaxWidth().testTag("encoder-result-content"),
-            contentPadding = PaddingValues(
-                horizontal = Spacing.screenHorizontal,
-                vertical = Spacing.md,
-            ),
-            verticalArrangement = Arrangement.spacedBy(Spacing.md),
-        ) {
-            when (uiState.view) {
+        HorizontalPager(
+            state = pagerState,
+            beyondViewportPageCount = 0,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+        ) { page ->
+        val pageView = EncoderResultView.entries.getOrElse(page) { EncoderResultView.SUMMARY }
+        val pageScrollState = when (pageView) {
+            EncoderResultView.SUMMARY -> summaryScrollState
+            EncoderResultView.REPETITIONS -> repetitionsScrollState
+            EncoderResultView.ANALYSIS -> analysisScrollState
+            EncoderResultView.VIDEO -> videoScrollState
+        }
+        val activeTagModifier = if (pageView == uiState.view) {
+            Modifier.testTag("encoder-result-content")
+        } else {
+            Modifier
+        }
+        Column(modifier = Modifier.fillMaxSize()) {
+            if (pageView == EncoderResultView.ANALYSIS && selected != null) {
+                EncoderAnalysisRepetitionSelector(
+                    repetitions = analysis.repetitions,
+                    selectedOrdinal = selected.ordinal,
+                    state = analysisSelectorState,
+                    onSelect = { ordinal ->
+                        changeSelectedRepetition(
+                            ordinal,
+                            uiState.selectFromAnalysis(analysis.repetitions, ordinal),
+                        )
+                    },
+                )
+            }
+            LazyColumn(
+                state = pageScrollState,
+                modifier = Modifier.weight(1f).fillMaxWidth().then(activeTagModifier),
+                contentPadding = PaddingValues(
+                    horizontal = Spacing.screenHorizontal,
+                    vertical = Spacing.md,
+                ),
+                verticalArrangement = Arrangement.spacedBy(Spacing.md),
+            ) {
+            when (pageView) {
                 EncoderResultView.SUMMARY -> {
                     item {
                         EncoderResultHeading(
                             analysis = analysis,
+                            persistedContext = persistedContext,
                             onHelp = { showMetricsHelp = true },
                             helpDescription = helpDescription,
                             loadEditEnabled = loadEditEnabled && !loadBusy,
                             onEditLoad = onLoadChange?.let { { showLoadRuler = true } },
                         )
                     }
-                    item { EncoderSetSummary(analysis, derived) }
+                    if (isWideLayout && analysis.repetitions.isNotEmpty() && !hasNoValidRepetitions) {
+                        item {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                Box(Modifier.weight(1f)) {
+                                    EncoderSetSummary(analysis, derived, insights)
+                                }
+                                Box(Modifier.weight(1.05f)) {
+                                    EncoderMcvChart(
+                                        analysis = analysis,
+                                        modifier = Modifier.testTag("encoder-summary-mcv-chart"),
+                                        onInspectRepetition = { ordinal ->
+                                            changeSelectedRepetition(
+                                                ordinal,
+                                                uiState.selectFromList(analysis.repetitions, ordinal),
+                                            )
+                                            coroutineScope.launch { analysisScrollState.scrollToItem(0) }
+                                        },
+                                        onInspectVideo = if (!videoUri.isNullOrBlank()) {
+                                            { ordinal ->
+                                                enterVideo(analysis.repetitions.firstOrNull { it.ordinal == ordinal })
+                                            }
+                                        } else null,
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        item { EncoderSetSummary(analysis, derived, insights) }
+                    }
                     if (hasNoValidRepetitions) {
                         item {
                             EncoderInfoNote(
@@ -769,15 +1058,51 @@ fun EncoderResultContent(
                             }
                         }
                     }
-                    if (analysis.repetitions.isNotEmpty()) {
-                        item { EncoderMcvChart(analysis, modifier = Modifier.testTag("encoder-summary-mcv-chart")) }
+                    if (analysis.repetitions.isNotEmpty() && (!isWideLayout || hasNoValidRepetitions)) {
+                        item {
+                            EncoderMcvChart(
+                                analysis = analysis,
+                                modifier = Modifier.testTag("encoder-summary-mcv-chart"),
+                                onInspectRepetition = { ordinal ->
+                                    changeSelectedRepetition(
+                                        ordinal,
+                                        uiState.selectFromList(analysis.repetitions, ordinal),
+                                    )
+                                    coroutineScope.launch { analysisScrollState.scrollToItem(0) }
+                                },
+                                onInspectVideo = if (!videoUri.isNullOrBlank()) {
+                                    { ordinal ->
+                                        enterVideo(analysis.repetitions.firstOrNull { it.ordinal == ordinal })
+                                    }
+                                } else null,
+                            )
+                        }
                     }
+                    // Notes prioritized ahead of technical telemetry.
                     item {
-                        EncoderTechnicalDetails(
-                            analysis = analysis,
-                            expanded = technicalExpanded,
-                            onToggle = { technicalExpanded = !technicalExpanded },
-                        )
+                        if (onNoteEdit != null && onNoteChange == null) {
+                            SavedNotesQuickCard(
+                                note = noteDraft,
+                                enabled = noteEnabled && !saving && !saved,
+                                onEdit = onNoteEdit,
+                            )
+                        } else {
+                            EncoderDisclosure(
+                                title = stringResource(R.string.encoder_result_notes),
+                                preview = noteDraft?.takeIf(String::isNotBlank),
+                                expanded = notesExpanded,
+                                onToggle = { notesExpanded = !notesExpanded },
+                                testTag = "encoder-disclosure-notes",
+                            ) {
+                                com.openjump.app.ui.result.ResultNotesSection(
+                                    note = noteDraft,
+                                    onNoteChange = onNoteChange,
+                                    enabled = noteEnabled && !saving && !saved,
+                                    onEdit = onNoteEdit,
+                                    onDelete = onNoteDelete,
+                                )
+                            }
+                        }
                     }
                     if (remainingWarnings.isNotEmpty()) {
                         item {
@@ -800,21 +1125,11 @@ fun EncoderResultContent(
                         }
                     }
                     item {
-                        EncoderDisclosure(
-                            title = stringResource(R.string.encoder_result_notes),
-                            preview = noteDraft?.takeIf(String::isNotBlank),
-                            expanded = notesExpanded,
-                            onToggle = { notesExpanded = !notesExpanded },
-                            testTag = "encoder-disclosure-notes",
-                        ) {
-                            com.openjump.app.ui.result.ResultNotesSection(
-                                note = noteDraft,
-                                onNoteChange = onNoteChange,
-                                enabled = noteEnabled && !saving && !saved,
-                                onEdit = onNoteEdit,
-                                onDelete = onNoteDelete,
-                            )
-                        }
+                        EncoderTechnicalDetails(
+                            analysis = analysis,
+                            expanded = technicalExpanded,
+                            onToggle = { technicalExpanded = !technicalExpanded },
+                        )
                     }
                     persistedContext?.let { context ->
                         item {
@@ -839,42 +1154,40 @@ fun EncoderResultContent(
                     if (analysis.repetitions.isEmpty()) {
                         item { Text(stringResource(R.string.encoder_warning_no_repetitions)) }
                     } else {
-                        item {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    stringResource(R.string.encoder_repetitions),
-                                    modifier = Modifier.weight(1f).semantics { heading() },
-                                    style = OpenJumpTypes.SectionTitle,
-                                )
-                                IconButton(
-                                    onClick = { showMetricsHelp = true },
-                                    modifier = Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp).semantics {
-                                        contentDescription = helpDescription
-                                    }.testTag("encoder-repetitions-help"),
-                                ) { Icon(painterResource(R.drawable.ic_info), contentDescription = null) }
-                            }
+                        if (insights.hasValidRepetitions) {
+                            item { EncoderRepetitionsSummaryStrip(insights) }
                         }
-                        itemsIndexed(analysis.repetitions, key = { _, repetition -> "rep-${repetition.ordinal}" }) { index, repetition ->
-                            Column {
-                                if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                RepetitionRow(
-                                    repetition = repetition,
-                                    selected = repetition.ordinal == selected?.ordinal,
-                                    isBest = isCanonicalBestMcv(repetition, analysis.bestMcv),
-                                    onClick = {
-                                        changeSelectedRepetition(
-                                            repetition.ordinal,
-                                            uiState.selectFromList(analysis.repetitions, repetition.ordinal),
+                        itemsIndexed(analysis.repetitions, key = { _, repetition -> "rep-${repetition.ordinal}" }) { _, repetition ->
+                            RepetitionRow(
+                                analysis = analysis,
+                                repetition = repetition,
+                                bestMcvMps = insights.bestMcvMps,
+                                bodyWeightKg = derived.bodyWeightKg,
+                                selected = repetition.ordinal == selected?.ordinal,
+                                isBest = isCanonicalBestMcv(repetition, analysis.bestMcv),
+                                useFlowMetrics = useFlowRowMetrics,
+                                flowMetricWidth = flowRowMetricWidth,
+                                onClick = {
+                                    changeSelectedRepetition(
+                                        repetition.ordinal,
+                                        uiState.selectFromList(analysis.repetitions, repetition.ordinal),
+                                    )
+                                    coroutineScope.launch { analysisScrollState.scrollToItem(0) }
+                                },
+                                onDeleteClick = if (onRemoveRepetition != null && !saving && !saved) {
+                                    {
+                                        deleteConfirmation = EncoderDeleteConfirmation(
+                                            ordinal = repetition.ordinal,
+                                            onConfirm = {
+                                                uiState = uiState.afterRemoval(analysis.repetitions, repetition.ordinal)
+                                                videoIntentState = videoIntentState.clearForRemoval()
+                                                onRemoveRepetition(repetition.ordinal)
+                                            },
                                         )
-                                        coroutineScope.launch { analysisScrollState.scrollToItem(0) }
-                                    },
-                                    modifier = Modifier.testTag("encoder-repetition-row-${repetition.ordinal + 1}"),
-                                )
-                            }
+                                    }
+                                } else null,
+                                modifier = Modifier.testTag("encoder-repetition-row-${repetition.ordinal + 1}"),
+                            )
                         }
                     }
                 }
@@ -904,13 +1217,22 @@ fun EncoderResultContent(
                         item { EncoderTrajectoryChart(analysis, null) }
                     } else {
                         val repetition = selected
+                        val tempo = EncoderSummaryInsights.tempoFor(repetition)
                         item {
                             SelectedRepetitionAnalysisHeader(
+                                analysis = analysis,
                                 repetition = repetition,
+                                bestMcvMps = insights.bestMcvMps,
+                                bodyWeightKg = derived.bodyWeightKg,
                                 isBest = isCanonicalBestMcv(repetition, analysis.bestMcv),
                                 onHelp = { showMetricsHelp = true },
                                 helpDescription = helpDescription,
                             )
+                        }
+                        if (tempo.hasAnyPhase) {
+                            item(key = "tempo-${repetition.ordinal}") {
+                                RepetitionTempoCard(tempo)
+                            }
                         }
                         item(key = "time-series-${repetition.ordinal}") {
                             EncoderTimeCharts(
@@ -935,6 +1257,7 @@ fun EncoderResultContent(
                                     analysis,
                                     repetition,
                                     modifier = Modifier.testTag("encoder-trajectory-plot"),
+                                    embedded = true,
                                 )
                             }
                         }
@@ -949,32 +1272,42 @@ fun EncoderResultContent(
                             }
                         }
                         item {
-                            TextButton(
-                                onClick = {
-                                    videoIntentState = videoIntentState.selectRepetition(repetition.ordinal)
-                                    enterVideo()
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                            ) { Text(stringResource(R.string.encoder_view_in_video)) }
-                            if (onRemoveRepetition != null && !saving && !saved) {
-                                TextButton(
+                            Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                                FilledTonalButton(
                                     onClick = {
-                                        deleteConfirmation = EncoderDeleteConfirmation(
-                                            ordinal = repetition.ordinal,
-                                            onConfirm = {
-                                                uiState = uiState.afterRemoval(analysis.repetitions, repetition.ordinal)
-                                                videoIntentState = videoIntentState.clearForRemoval()
-                                                onRemoveRepetition(repetition.ordinal)
-                                            },
-                                        )
+                                        videoIntentState = videoIntentState.selectRepetition(repetition.ordinal)
+                                        enterVideo()
                                     },
-                                    enabled = !saving && !saved,
-                                    modifier = Modifier.fillMaxWidth().testTag("encoder-delete-repetition"),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                                 ) {
-                                    Text(
-                                        stringResource(R.string.encoder_delete_repetition_action, repetition.ordinal + 1),
-                                        color = MaterialTheme.colorScheme.error,
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_videocam),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
                                     )
+                                    Spacer(Modifier.width(Spacing.sm))
+                                    Text(stringResource(R.string.encoder_view_in_video))
+                                }
+                                if (onRemoveRepetition != null && !saving && !saved) {
+                                    TextButton(
+                                        onClick = {
+                                            deleteConfirmation = EncoderDeleteConfirmation(
+                                                ordinal = repetition.ordinal,
+                                                onConfirm = {
+                                                    uiState = uiState.afterRemoval(analysis.repetitions, repetition.ordinal)
+                                                    videoIntentState = videoIntentState.clearForRemoval()
+                                                    onRemoveRepetition(repetition.ordinal)
+                                                },
+                                            )
+                                        },
+                                        enabled = !saving && !saved,
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("encoder-delete-repetition"),
+                                    ) {
+                                        Text(
+                                            stringResource(R.string.encoder_delete_repetition_action, repetition.ordinal + 1),
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -982,23 +1315,42 @@ fun EncoderResultContent(
                 }
 
                 EncoderResultView.VIDEO -> {
-                    item {
-                        Text(
-                            stringResource(R.string.encoder_result_video_heading),
-                            modifier = Modifier.semantics { heading() },
-                            style = OpenJumpTypes.SectionTitle,
-                        )
-                    }
                     selected?.let { repetition ->
+                        val selectedIdx = analysis.repetitions.indexOfFirst { it.ordinal == repetition.ordinal }
+                        val prevRep = analysis.repetitions.getOrNull(selectedIdx - 1)
+                        val nextRep = analysis.repetitions.getOrNull(selectedIdx + 1)
                         item {
-                            Text(stringResource(R.string.encoder_repetition, repetition.ordinal + 1))
+                            ActiveVideoRepCard(
+                                repetition = repetition,
+                                bestMcvMps = insights.bestMcvMps,
+                                isBest = isCanonicalBestMcv(repetition, analysis.bestMcv),
+                                onPrevious = prevRep?.let { prev ->
+                                    {
+                                        changeSelectedRepetition(
+                                            prev.ordinal,
+                                            uiState.selectFromVideo(analysis.repetitions, prev.ordinal),
+                                        )
+                                        videoIntentState = videoIntentState.selectVideoRail(prev, analysis.samples)
+                                    }
+                                },
+                                onNext = nextRep?.let { next ->
+                                    {
+                                        changeSelectedRepetition(
+                                            next.ordinal,
+                                            uiState.selectFromVideo(analysis.repetitions, next.ordinal),
+                                        )
+                                        videoIntentState = videoIntentState.selectVideoRail(next, analysis.samples)
+                                    }
+                                },
+                            )
                         }
                     }
                     item {
                         EncoderTrajectoryVideo(
                             analysis = analysis,
                             videoUri = videoUri,
-                            knownIndex = videoIndex,
+                            knownIndex = retainedVideoIndex,
+                            onIndexReady = { retainedVideoIndex = it },
                             coordinator = playbackCoordinator,
                             selectedOrdinal = selected?.ordinal,
                             onRepetitionSelected = { ordinal ->
@@ -1017,6 +1369,7 @@ fun EncoderResultContent(
                         )
                     }
                 }
+            }
             }
         }
         }
@@ -1070,51 +1423,53 @@ fun EncoderResultContent(
 @Composable
 private fun EncoderResultHeading(
     analysis: EncoderAnalysis,
+    persistedContext: PersistedEncoderContext?,
     onHelp: () -> Unit,
     helpDescription: String,
     loadEditEnabled: Boolean = false,
     onEditLoad: (() -> Unit)? = null,
 ) {
+    val locale = currentAppLocale()
     val load = MeasurementFormatting.format(
         analysis.setup.loadKg,
         MeasurementQuantity.MASS_KG,
         LocalUnitSystem.current,
-        currentAppLocale(),
+        locale,
     )
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
         ) {
-            Text(
-                stringResource(analysis.setup.exercise.titleResource()),
-                modifier = Modifier.weight(1f).semantics { heading() },
-                style = OpenJumpTypes.ScreenTitle,
-            )
-            IconButton(
-                onClick = onHelp,
-                modifier = Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp).semantics {
-                    contentDescription = helpDescription
-                }.testTag("encoder-summary-help"),
-            ) { Icon(painterResource(R.drawable.ic_info), contentDescription = null) }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                stringResource(R.string.encoder_result_load, load),
-                modifier = Modifier.weight(1f),
-                style = OpenJumpTypes.Secondary,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    stringResource(analysis.setup.exercise.titleResource()),
+                    modifier = Modifier.semantics { heading() },
+                    style = OpenJumpTypes.ScreenTitle,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                persistedContext?.let { ctx ->
+                    val athlete = ctx.athleteName ?: stringResource(R.string.athlete_unassigned)
+                    Text(
+                        text = "$athlete · ${Formatting.dateTimeToText(ctx.dateTime, locale)}",
+                        style = OpenJumpTypes.Secondary,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
             if (onEditLoad != null) {
                 val editDescription = stringResource(R.string.encoder_total_load)
-                IconButton(
+                Surface(
                     onClick = onEditLoad,
                     enabled = loadEditEnabled,
+                    shape = ShapeTokens.full,
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                     modifier = Modifier
-                        .widthIn(min = 48.dp)
                         .heightIn(min = 48.dp)
                         .semantics {
                             contentDescription = editDescription
@@ -1122,16 +1477,50 @@ private fun EncoderResultHeading(
                         }
                         .testTag("encoder-edit-load"),
                 ) {
-                    Icon(painterResource(R.drawable.ic_edit), contentDescription = null)
+                    Row(
+                        modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = load,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontWeight = FontWeight.SemiBold,
+                                fontFeatureSettings = "tnum",
+                            ),
+                            maxLines = 1,
+                        )
+                        Icon(
+                            painterResource(R.drawable.ic_edit),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            } else {
+                Surface(
+                    shape = ShapeTokens.full,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    Text(
+                        text = load,
+                        modifier = Modifier.padding(horizontal = Spacing.md, vertical = 6.dp),
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                    )
                 }
             }
+            IconButton(
+                onClick = onHelp,
+                modifier = Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp).semantics {
+                    contentDescription = helpDescription
+                }.testTag("encoder-summary-help"),
+            ) { Icon(painterResource(R.drawable.ic_info), contentDescription = null) }
         }
-        Text(
-            stringResource(R.string.encoder_help_metrics_intro),
-            modifier = Modifier.testTag("encoder-summary-metrics-intro"),
-            style = OpenJumpTypes.Secondary,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
     }
 }
 
@@ -1283,14 +1672,21 @@ private fun EncoderAnalysisRepetitionSelector(
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun SelectedRepetitionAnalysisHeader(
+    analysis: EncoderAnalysis,
     repetition: EncoderRepetition,
+    bestMcvMps: Double?,
+    bodyWeightKg: Double?,
     isBest: Boolean,
     onHelp: () -> Unit,
     helpDescription: String,
 ) {
+    val unitSystem = LocalUnitSystem.current
+    val locale = currentAppLocale()
+    val lossPercent = EncoderSummaryInsights.repVelocityLossPercent(repetition, bestMcvMps)
+    val repPowerW = EncoderSummaryInsights.repMeanPowerWatts(analysis, repetition, bodyWeightKg)
     Column(
         modifier = Modifier.fillMaxWidth().testTag("encoder-analysis-header"),
-        verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1302,16 +1698,29 @@ private fun SelectedRepetitionAnalysisHeader(
                 horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (isBest) Icon(painterResource(R.drawable.ic_trophy),
+                if (isBest) Icon(
+                    painterResource(R.drawable.ic_trophy),
                     contentDescription = stringResource(R.string.encoder_chart_best_marker),
-                    tint = OpenJumpTheme.colors.positive, modifier = Modifier.size(18.dp))
+                    tint = OpenJumpTheme.colors.positive,
+                    modifier = Modifier.size(18.dp),
+                )
                 Text(
                     stringResource(R.string.encoder_repetition, repetition.ordinal + 1),
                     modifier = Modifier.semantics { heading() },
                     style = OpenJumpTypes.SectionTitle,
                 )
             }
-            QualityPill(repetition.quality)
+            if (isBest) {
+                StatusPill(
+                    text = stringResource(R.string.encoder_chart_best_marker),
+                    containerColor = OpenJumpTheme.colors.positiveContainer,
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                )
+            } else if (lossPercent != null && lossPercent > 0.05) {
+                VelocityLossBadge(lossPercent = lossPercent)
+            } else {
+                QualityPill(repetition.quality)
+            }
             IconButton(
                 onClick = onHelp,
                 modifier = Modifier.widthIn(min = 48.dp).heightIn(min = 48.dp).semantics {
@@ -1327,36 +1736,77 @@ private fun SelectedRepetitionAnalysisHeader(
             )
             RepetitionQualityExplanation(repetition)
         }
-        BoxWithConstraints(Modifier.fillMaxWidth().testTag("encoder-analysis-metrics")) {
-            val useFlow = maxWidth < 340.dp || (LocalDensity.current.fontScale >= 1.3f && maxWidth < 440.dp)
-            val metrics = listOf(
-                Triple(R.string.encoder_metric_mcv_short, R.string.encoder_metric_mcv, repetition.metric(EncoderMetricKey.MCV)),
-                Triple(R.string.encoder_metric_peak_velocity_short, R.string.encoder_metric_peak_velocity, repetition.metric(EncoderMetricKey.PEAK_VELOCITY)),
-                Triple(R.string.encoder_metric_rom_short, R.string.encoder_metric_rom, repetition.metric(EncoderMetricKey.ROM)),
-            )
-            if (useFlow) {
-                val metricWidth = (maxWidth - Spacing.sm) / 2
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.sm),
-                ) {
-                    metrics.forEachIndexed { index, (short, full, metric) ->
-                        CompactMetric(
-                            stringResource(short), stringResource(full), metric,
-                            Modifier.width(metricWidth).testTag("encoder-analysis-metric-$index"),
-                            MaterialTheme.colorScheme.onSurface,
-                        )
+        // Single unified tonal strip keeps KPIs compact so the curve stays above the fold.
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = ShapeTokens.large,
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+        ) {
+            BoxWithConstraints(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.md, vertical = Spacing.sm)
+                    .testTag("encoder-analysis-metrics"),
+            ) {
+                val containerWidth = maxWidth
+                val useFlow = containerWidth < 330.dp || (LocalDensity.current.fontScale >= 1.3f && containerWidth < 440.dp)
+                val metrics = listOf(
+                    Triple(R.string.encoder_metric_mcv_short, R.string.encoder_metric_mcv, repetition.metric(EncoderMetricKey.MCV)),
+                    Triple(R.string.encoder_metric_peak_velocity_short, R.string.encoder_metric_peak_velocity, repetition.metric(EncoderMetricKey.PEAK_VELOCITY)),
+                    Triple(R.string.encoder_metric_rom_short, R.string.encoder_metric_rom, repetition.metric(EncoderMetricKey.ROM)),
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                    if (useFlow) {
+                        val metricWidth = (containerWidth - Spacing.sm) / 2
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                            verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                        ) {
+                            metrics.forEachIndexed { index, (short, full, metric) ->
+                                CompactMetric(
+                                    stringResource(short),
+                                    stringResource(full),
+                                    metric,
+                                    Modifier.width(metricWidth).testTag("encoder-analysis-metric-$index"),
+                                    MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
+                    } else {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                            metrics.forEachIndexed { index, (short, full, metric) ->
+                                CompactMetric(
+                                    stringResource(short),
+                                    stringResource(full),
+                                    metric,
+                                    Modifier.weight(1f).testTag("encoder-analysis-metric-$index"),
+                                    MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
                     }
-                }
-            } else {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                    metrics.forEachIndexed { index, (short, full, metric) ->
-                        CompactMetric(
-                            stringResource(short), stringResource(full), metric,
-                            Modifier.weight(1f).testTag("encoder-analysis-metric-$index"),
-                            MaterialTheme.colorScheme.onSurface,
-                        )
+                    if (repPowerW != null) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.encoder_live_power_label),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = MeasurementFormatting.format(repPowerW, MeasurementQuantity.POWER_W, unitSystem, locale),
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
                     }
                 }
             }
@@ -1364,9 +1814,308 @@ private fun SelectedRepetitionAnalysisHeader(
     }
 }
 
-private fun publishedBestMcv(analysis: EncoderAnalysis): Double? {
-    val canonicalBest = analysis.bestMcv ?: return null
-    return canonicalBest.takeIf { value -> analysis.repetitions.any { isCanonicalBestMcv(it, value) } }
+@Composable
+private fun RepetitionTempoCard(
+    tempo: RepetitionTempoSnapshot,
+    modifier: Modifier = Modifier,
+) {
+    val unitSystem = LocalUnitSystem.current
+    val locale = currentAppLocale()
+    val eccentricColor = OpenJumpTheme.colors.warning
+    val pauseColor = MaterialTheme.colorScheme.outline
+    val concentricColor = OpenJumpTheme.colors.positive
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("encoder-repetition-tempo-card"),
+        shape = ShapeTokens.large,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.sm),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.encoder_tempo_title),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = MeasurementFormatting.format(tempo.totalSec, MeasurementQuantity.DURATION_S, unitSystem, locale),
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(ShapeTokens.full)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (tempo.eccentricFraction > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .weight(tempo.eccentricFraction)
+                            .fillMaxHeight()
+                            .background(eccentricColor),
+                    )
+                }
+                if (tempo.pauseFraction > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .weight(tempo.pauseFraction)
+                            .fillMaxHeight()
+                            .background(pauseColor),
+                    )
+                }
+                if (tempo.concentricFraction > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .weight(tempo.concentricFraction)
+                            .fillMaxHeight()
+                            .background(concentricColor),
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+            ) {
+                tempo.eccentricSec?.let { sec ->
+                    TempoPhaseCell(
+                        dotColor = eccentricColor,
+                        label = stringResource(R.string.encoder_tempo_eccentric_short),
+                        value = MeasurementFormatting.format(sec, MeasurementQuantity.DURATION_S, unitSystem, locale),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                tempo.pauseSec?.let { sec ->
+                    TempoPhaseCell(
+                        dotColor = pauseColor,
+                        label = stringResource(R.string.encoder_tempo_pause_short),
+                        value = MeasurementFormatting.format(sec, MeasurementQuantity.DURATION_S, unitSystem, locale),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                tempo.concentricSec?.let { sec ->
+                    TempoPhaseCell(
+                        dotColor = concentricColor,
+                        label = stringResource(R.string.encoder_tempo_concentric_short),
+                        value = MeasurementFormatting.format(sec, MeasurementQuantity.DURATION_S, unitSystem, locale),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TempoPhaseCell(
+    dotColor: Color,
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .background(dotColor, CircleShape),
+        )
+        Text(
+            text = "$label $value",
+            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun ActiveVideoRepCard(
+    repetition: EncoderRepetition,
+    bestMcvMps: Double?,
+    isBest: Boolean,
+    onPrevious: (() -> Unit)? = null,
+    onNext: (() -> Unit)? = null,
+) {
+    val unitSystem = LocalUnitSystem.current
+    val locale = currentAppLocale()
+    val mcv = repetition.metric(EncoderMetricKey.MCV)?.takeIf { it.validity != MetricValidity.INVALID }?.value
+    val peak = repetition.metric(EncoderMetricKey.PEAK_VELOCITY)?.takeIf { it.validity != MetricValidity.INVALID }?.value
+    val rom = repetition.metric(EncoderMetricKey.ROM)?.takeIf { it.validity != MetricValidity.INVALID }?.value
+    val loss = EncoderSummaryInsights.repVelocityLossPercent(repetition, bestMcvMps)
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("encoder-video-active-rep-card"),
+        shape = ShapeTokens.large,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Spacing.xs, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(
+                onClick = { onPrevious?.invoke() },
+                enabled = onPrevious != null,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_arrow_back),
+                    contentDescription = stringResource(R.string.encoder_result_previous_repetition),
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                    ) {
+                        if (isBest) {
+                            Icon(
+                                painterResource(R.drawable.ic_trophy),
+                                contentDescription = stringResource(R.string.encoder_chart_best_marker),
+                                tint = OpenJumpTheme.colors.positive,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.encoder_repetition, repetition.ordinal + 1),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    when {
+                        isBest -> StatusPill(
+                            text = stringResource(R.string.encoder_chart_best_marker),
+                            containerColor = OpenJumpTheme.colors.positiveContainer,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                        )
+                        loss != null && loss > 0.05 -> VelocityLossBadge(lossPercent = loss)
+                        else -> QualityPill(repetition.quality)
+                    }
+                }
+                val metricParts = buildList {
+                    mcv?.let {
+                        add(
+                            "${stringResource(R.string.encoder_metric_mcv_short)} " +
+                                MeasurementFormatting.format(it, MeasurementQuantity.SPEED_MPS, unitSystem, locale),
+                        )
+                    }
+                    peak?.let {
+                        add(
+                            "${stringResource(R.string.encoder_metric_peak_velocity_short)} " +
+                                MeasurementFormatting.format(it, MeasurementQuantity.SPEED_MPS, unitSystem, locale),
+                        )
+                    }
+                    rom?.let {
+                        add(
+                            "${stringResource(R.string.encoder_metric_rom_short)} " +
+                                MeasurementFormatting.format(it, MeasurementQuantity.DISPLACEMENT_M, unitSystem, locale),
+                        )
+                    }
+                }
+                if (metricParts.isNotEmpty()) {
+                    Text(
+                        text = metricParts.joinToString(" · "),
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            IconButton(
+                onClick = { onNext?.invoke() },
+                enabled = onNext != null,
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_arrow_back),
+                    contentDescription = stringResource(R.string.encoder_result_next_repetition),
+                    modifier = Modifier.size(18.dp).rotate(180f),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SavedNotesQuickCard(
+    note: String?,
+    enabled: Boolean,
+    onEdit: () -> Unit,
+) {
+    val hasNote = !note.isNullOrBlank()
+    Surface(
+        onClick = onEdit,
+        enabled = enabled,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .testTag("encoder-disclosure-notes"),
+        shape = ShapeTokens.large,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Spacing.md, vertical = Spacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = stringResource(R.string.encoder_result_notes),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = if (hasNote) note else stringResource(R.string.encoder_notes_add_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Icon(
+                painter = painterResource(R.drawable.ic_edit),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
 }
 
 private fun EncoderResultView.titleResource(): Int = when (this) {
@@ -1441,122 +2190,321 @@ private fun PersistedEncoderContextCard(context: PersistedEncoderContext) {
     }
 }
 
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
-private fun EncoderSetSummary(analysis: EncoderAnalysis, derived: EncoderResultDerivedMetrics) {
+private fun EncoderSetSummary(
+    analysis: EncoderAnalysis,
+    derived: EncoderResultDerivedMetrics,
+    insights: EncoderSetInsights,
+) {
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
     val speedUnit = MeasurementFormatting.unit(MeasurementQuantity.SPEED_MPS, unitSystem)
     val powerUnit = MeasurementFormatting.unit(MeasurementQuantity.POWER_W, unitSystem)
     val massUnit = MeasurementFormatting.unit(MeasurementQuantity.MASS_KG, unitSystem)
-    val valid = analysis.repetitions.count { it.quality == RepetitionQuality.VALID }
+    val durationUnit = MeasurementFormatting.unit(MeasurementQuantity.DURATION_S, unitSystem)
     val uncertainNumbers = uncertainRepetitionNumbers(analysis.repetitions)
-    val uncertain = uncertainNumbers.size
-    val invalid = analysis.repetitions.count { it.quality == RepetitionQuality.INVALID }
-    Surface(
-        modifier = Modifier.fillMaxWidth().testTag("encoder-result-summary-hero"),
-        shape = ShapeTokens.extraLarge,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(Spacing.sm),
     ) {
-        Column(
-            modifier = Modifier.padding(Spacing.lg),
-            verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+        // 1. Clean Hero card (pure tonal hierarchy, zero crowded pills next to the giant metric)
+        Surface(
+            modifier = Modifier.fillMaxWidth().testTag("encoder-result-summary-hero"),
+            shape = ShapeTokens.extraLarge,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
-            Text(
-                stringResource(R.string.encoder_best_mcv),
-                style = OpenJumpTypes.MetricLabel,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            val publishedBestMcv = publishedBestMcv(analysis)
-            if (publishedBestMcv == null) {
-                // Sin repeticiones válidas no se pinta un guion gigante que compita con
-                // las cifras: un único estado vacío en texto secundario. Ver F-019.
+            Column(
+                modifier = Modifier.padding(Spacing.lg),
+                verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+            ) {
                 Text(
-                    stringResource(R.string.common_no_valid_reps),
-                    style = OpenJumpTypes.Body,
+                    stringResource(R.string.encoder_best_mcv),
+                    style = OpenJumpTypes.MetricLabel,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-            } else {
-                MetricValueWithUnit(
-                    value = MeasurementFormatting.formatValue(
-                        publishedBestMcv,
-                        MeasurementQuantity.SPEED_MPS,
-                        unitSystem,
-                        locale,
-                    ),
-                    unit = speedUnit.symbol,
-                    hero = true,
+
+                val publishedBestMcv = insights.bestMcvMps
+                if (publishedBestMcv == null) {
+                    // Sin repeticiones válidas no se pinta un guion gigante que compita con
+                    // las cifras: un único estado vacío en texto secundario. Ver F-019.
+                    Text(
+                        stringResource(R.string.common_no_valid_reps),
+                        style = OpenJumpTypes.Body,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    MetricValueWithUnit(
+                        value = MeasurementFormatting.formatValue(
+                            publishedBestMcv,
+                            MeasurementQuantity.SPEED_MPS,
+                            unitSystem,
+                            locale,
+                        ),
+                        unit = speedUnit.symbol,
+                        hero = true,
+                    )
+                    if (insights.setVelocityLossPercent != null || insights.rirEstimate != null) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                        ) {
+                            insights.setVelocityLossPercent?.let { loss ->
+                                VelocityLossBadge(lossPercent = loss)
+                            }
+                            insights.rirEstimate?.let { rir ->
+                                val rirText = if (rir.cappedPlus) {
+                                    stringResource(R.string.encoder_summary_rir_plus, rir.rirCount)
+                                } else {
+                                    stringResource(R.string.encoder_summary_rir_exact, rir.rirCount)
+                                }
+                                StatusPill(
+                                    text = rirText,
+                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+                // Clean, noise-free repetition summary (only surfaces uncertain/invalid when > 0)
+                val validSummary = pluralStringResource(
+                    R.plurals.history_valid_repetitions,
+                    insights.validCount,
+                    insights.validCount,
                 )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                ) {
+                    Text(
+                        text = validSummary,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (insights.uncertainCount > 0) {
+                        Text(
+                            text = "· ${insights.uncertainCount} ${stringResource(R.string.encoder_chart_uncertain_marker).lowercase(locale)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = OpenJumpTheme.colors.warning,
+                        )
+                    }
+                    if (insights.invalidCount > 0) {
+                        Text(
+                            text = "· ${insights.invalidCount} ${stringResource(R.string.encoder_chart_invalid_marker).lowercase(locale)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+
+                if (uncertainNumbers.isNotEmpty()) {
+                    Text(
+                        stringResource(
+                            if (uncertainNumbers.size == 1) R.string.encoder_uncertain_repetition_notice
+                            else R.string.encoder_uncertain_repetitions_notice,
+                            uncertainNumbers.joinToString(", ") { String.format(locale, "%d", it) },
+                        ),
+                        modifier = Modifier.testTag("encoder-uncertain-repetitions-notice"),
+                        style = OpenJumpTypes.Secondary,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            // Power and 1RM are kinematic estimates from the declared load + measured velocity:
-            // they update instantly when the load is corrected, without retracking the video.
-            EncoderSummaryMetricRow(
+        }
+
+        // 2. Smart, fontScale-adaptive KPI grid (never wastes a whole card on an empty 1RM dash)
+        val rangeSubtitle = if (
+            insights.validCount >= 2 &&
+            insights.firstValidMcvMps != null &&
+            insights.lastValidMcvMps != null
+        ) {
+            MeasurementFormatting.formatValue(insights.firstValidMcvMps, MeasurementQuantity.SPEED_MPS, unitSystem, locale) +
+                " → " +
+                MeasurementFormatting.formatValue(insights.lastValidMcvMps, MeasurementQuantity.SPEED_MPS, unitSystem, locale)
+        } else {
+            null
+        }
+        val romSubtitle = insights.meanRomM?.let { rom ->
+            stringResource(R.string.encoder_metric_rom_short) + " " +
+                MeasurementFormatting.format(rom, MeasurementQuantity.DISPLACEMENT_M, unitSystem, locale)
+        }
+        val peakPowerSubtitle = derived.power?.peakPowerWatts?.let { peakW ->
+            stringResource(R.string.encoder_summary_peak_power_hint) + " " +
+                MeasurementFormatting.format(peakW, MeasurementQuantity.POWER_W, unitSystem, locale)
+        }
+        val oneRmLabel = stringResource(
+            if (analysis.setup.exercise == EncoderExercise.PULL_UP) R.string.lvp_estimated_1rm_pull_up
+            else R.string.lvp_estimated_1rm,
+        )
+        val hasEstimated1Rm = derived.estimated1RmKg != null
+
+        val kpiCard1: @Composable (Modifier) -> Unit = { mod ->
+            EncoderSummaryKpiCard(
+                label = stringResource(R.string.encoder_summary_mean_mcv),
+                value = insights.meanMcvMps?.let {
+                    MeasurementFormatting.formatValue(it, MeasurementQuantity.SPEED_MPS, unitSystem, locale)
+                },
+                unit = insights.meanMcvMps?.let { speedUnit.symbol },
+                subtitle = rangeSubtitle,
+                modifier = mod.testTag("encoder-summary-mean-mcv"),
+            )
+        }
+        val kpiCard2: @Composable (Modifier) -> Unit = { mod ->
+            EncoderSummaryKpiCard(
+                label = stringResource(R.string.encoder_summary_best_peak_velocity),
+                value = insights.bestPeakVelocityMps?.let {
+                    MeasurementFormatting.formatValue(it, MeasurementQuantity.SPEED_MPS, unitSystem, locale)
+                },
+                unit = insights.bestPeakVelocityMps?.let { speedUnit.symbol },
+                subtitle = romSubtitle,
+                modifier = mod.testTag("encoder-summary-peak-velocity"),
+            )
+        }
+        val kpiCard3: @Composable (Modifier) -> Unit = { mod ->
+            EncoderSummaryKpiCard(
                 label = stringResource(R.string.encoder_live_power_label),
                 value = derived.power?.meanPowerWatts?.let {
                     MeasurementFormatting.formatValue(it, MeasurementQuantity.POWER_W, unitSystem, locale)
                 },
                 unit = derived.power?.let { powerUnit.symbol },
-                testTag = "encoder-summary-power",
+                subtitle = peakPowerSubtitle,
+                modifier = mod.testTag("encoder-summary-power"),
             )
-            EncoderSummaryMetricRow(
-                label = stringResource(
-                    if (analysis.setup.exercise == EncoderExercise.PULL_UP) R.string.lvp_estimated_1rm_pull_up
-                    else R.string.lvp_estimated_1rm,
-                ),
-                value = derived.estimated1RmKg?.let {
-                    MeasurementFormatting.formatValue(it, MeasurementQuantity.MASS_KG, unitSystem, locale)
-                },
-                unit = derived.estimated1RmKg?.let { massUnit.symbol },
-                testTag = "encoder-summary-estimated-1rm",
-            )
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(Spacing.md),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    stringResource(R.string.encoder_velocity_loss),
-                    modifier = Modifier.weight(1f),
-                    style = OpenJumpTypes.MetricLabel,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+        }
+        val kpiCard4: @Composable (Modifier) -> Unit = { mod ->
+            if (hasEstimated1Rm) {
+                EncoderSummaryKpiCard(
+                    label = oneRmLabel,
+                    value = MeasurementFormatting.formatValue(
+                        derived.estimated1RmKg,
+                        MeasurementQuantity.MASS_KG,
+                        unitSystem,
+                        locale,
+                    ),
+                    unit = massUnit.symbol,
+                    modifier = mod.testTag("encoder-summary-estimated-1rm"),
                 )
-                val velocityLoss = analysis.setVelocityLoss?.takeIf {
-                    analysis.validRepetitions.lastOrNull()?.metric(EncoderMetricKey.VELOCITY_LOSS)?.validity != MetricValidity.INVALID
-                }
-                MetricValueWithUnit(
-                    value = velocityLoss?.let {
-                        MeasurementFormatting.formatValue(
-                            it,
-                            MeasurementQuantity.PERCENT,
-                            unitSystem,
-                            locale,
-                        )
-                    } ?: "—",
-                    unit = velocityLoss?.let { "%" },
+            } else {
+                EncoderSummaryKpiCard(
+                    label = stringResource(R.string.encoder_summary_mean_concentric),
+                    value = insights.meanConcentricTimeSec?.let {
+                        MeasurementFormatting.formatValue(it, MeasurementQuantity.DURATION_S, unitSystem, locale)
+                    },
+                    unit = insights.meanConcentricTimeSec?.let { durationUnit.symbol },
+                    subtitle = romSubtitle,
+                    modifier = mod.testTag("encoder-summary-mean-concentric"),
                 )
             }
+        }
+
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val singleColumn = maxWidth < 330.dp || LocalDensity.current.fontScale >= 1.3f
+            if (singleColumn) {
+                Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                    kpiCard1(Modifier.fillMaxWidth())
+                    kpiCard2(Modifier.fillMaxWidth())
+                    kpiCard3(Modifier.fillMaxWidth())
+                    kpiCard4(Modifier.fillMaxWidth())
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    ) {
+                        kpiCard1(Modifier.weight(1f))
+                        kpiCard2(Modifier.weight(1f))
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    ) {
+                        kpiCard3(Modifier.weight(1f))
+                        kpiCard4(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+
+        // Compact 1-line 1RM hint when unavailable (keeps testTag contract without wasting a KPI quadrant)
+        if (!hasEstimated1Rm) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("encoder-summary-estimated-1rm"),
+                shape = ShapeTokens.medium,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = Spacing.md, vertical = Spacing.xs),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = oneRmLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = if (insights.hasValidRepetitions) {
+                            stringResource(R.string.encoder_summary_1rm_needs_loads)
+                        } else {
+                            "—"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EncoderSummaryKpiCard(
+    label: String,
+    value: String?,
+    unit: String?,
+    subtitle: String? = null,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier.heightIn(min = 92.dp),
+        shape = ShapeTokens.large,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier.padding(Spacing.md),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
             Text(
-                stringResource(
-                    R.string.encoder_repetition_summary,
-                    analysis.repetitions.size,
-                    valid,
-                    uncertain,
-                    invalid,
-                ),
-                style = OpenJumpTypes.Secondary,
+                text = label,
+                style = OpenJumpTypes.MetricLabel,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
-            if (uncertainNumbers.isNotEmpty()) {
+            MetricValueWithUnit(
+                value = value ?: "—",
+                unit = value?.let { unit },
+            )
+            if (!subtitle.isNullOrBlank()) {
                 Text(
-                    stringResource(
-                        if (uncertainNumbers.size == 1) R.string.encoder_uncertain_repetition_notice
-                        else R.string.encoder_uncertain_repetitions_notice,
-                        uncertainNumbers.joinToString(", ") { String.format(locale, "%d", it) },
-                    ),
-                    modifier = Modifier.testTag("encoder-uncertain-repetitions-notice"),
-                    style = OpenJumpTypes.Secondary,
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -1564,24 +2512,108 @@ private fun EncoderSetSummary(analysis: EncoderAnalysis, derived: EncoderResultD
 }
 
 @Composable
-private fun EncoderSummaryMetricRow(
-    label: String,
-    value: String?,
-    unit: String?,
-    testTag: String,
+private fun VelocityLossBadge(
+    lossPercent: Double,
+    modifier: Modifier = Modifier,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth().testTag(testTag),
-        horizontalArrangement = Arrangement.spacedBy(Spacing.md),
-        verticalAlignment = Alignment.CenterVertically,
+    val unitSystem = LocalUnitSystem.current
+    val locale = currentAppLocale()
+    val colors = OpenJumpTheme.colors
+    val (container, content) = when (classifyVelocityLoss(lossPercent)) {
+        VelocityLossSeverity.LOW -> colors.positiveContainer to MaterialTheme.colorScheme.onSurface
+        VelocityLossSeverity.MODERATE -> colors.warningContainer to MaterialTheme.colorScheme.onSurface
+        VelocityLossSeverity.HIGH -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+    }
+    val formatted = "−" + MeasurementFormatting.formatValue(
+        lossPercent,
+        MeasurementQuantity.PERCENT,
+        unitSystem,
+        locale,
+    ) + "%"
+    StatusPill(
+        text = formatted,
+        containerColor = container,
+        contentColor = content,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun EncoderRepetitionsSummaryStrip(insights: EncoderSetInsights) {
+    val unitSystem = LocalUnitSystem.current
+    val locale = currentAppLocale()
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("encoder-repetitions-summary-strip"),
+        shape = ShapeTokens.large,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Spacing.md, vertical = Spacing.sm),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+        ) {
+            RepSummaryStripCell(
+                label = stringResource(R.string.encoder_chart_best_marker),
+                value = insights.bestMcvMps?.let {
+                    MeasurementFormatting.format(it, MeasurementQuantity.SPEED_MPS, unitSystem, locale)
+                } ?: "—",
+                valueColor = OpenJumpTheme.colors.positive,
+                modifier = Modifier.weight(1f),
+            )
+            RepSummaryStripCell(
+                label = stringResource(R.string.encoder_summary_mean_mcv_short),
+                value = insights.meanMcvMps?.let {
+                    MeasurementFormatting.format(it, MeasurementQuantity.SPEED_MPS, unitSystem, locale)
+                } ?: "—",
+                valueColor = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f),
+            )
+            RepSummaryStripCell(
+                label = stringResource(R.string.encoder_summary_loss_short),
+                value = insights.setVelocityLossPercent?.let { loss ->
+                    "−" + MeasurementFormatting.formatValue(loss, MeasurementQuantity.PERCENT, unitSystem, locale) + "%"
+                } ?: "—",
+                valueColor = insights.setVelocityLossPercent?.let { loss ->
+                    when (classifyVelocityLoss(loss)) {
+                        VelocityLossSeverity.LOW -> OpenJumpTheme.colors.positive
+                        VelocityLossSeverity.MODERATE -> OpenJumpTheme.colors.warning
+                        VelocityLossSeverity.HIGH -> MaterialTheme.colorScheme.error
+                    }
+                } ?: MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+@Composable
+private fun RepSummaryStripCell(
+    label: String,
+    value: String,
+    valueColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(
-            label,
-            modifier = Modifier.weight(1f),
-            style = OpenJumpTypes.MetricLabel,
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
-        MetricValueWithUnit(value = value ?: "—", unit = value?.let { unit })
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleSmall.copy(
+                fontWeight = FontWeight.Bold,
+                fontFeatureSettings = "tnum",
+            ),
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1590,22 +2622,39 @@ private fun MetricValueWithUnit(
     value: String,
     unit: String?,
     hero: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
     Row(
+        modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
         verticalAlignment = Alignment.Bottom,
     ) {
-        Text(
-            value,
-            style = if (hero) OpenJumpTypes.MetricHero else OpenJumpTypes.MetricValue,
-            fontWeight = FontWeight.Bold,
-        )
+        if (hero) {
+            Text(
+                text = value,
+                style = OpenJumpTypes.MetricHero.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                autoSize = TextAutoSize.StepBased(minFontSize = 24.sp, maxFontSize = 44.sp, stepSize = 2.sp),
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        } else {
+            Text(
+                text = value,
+                style = OpenJumpTypes.MetricValue.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                autoSize = TextAutoSize.StepBased(minFontSize = 15.sp, maxFontSize = 24.sp, stepSize = 1.sp),
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        }
         unit?.let {
             Text(
                 it,
-                modifier = Modifier.padding(bottom = Spacing.xs),
+                modifier = Modifier.padding(bottom = if (hero) Spacing.xs else 2.dp),
                 style = OpenJumpTypes.MetricUnit,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
             )
         }
     }
@@ -1623,60 +2672,97 @@ private fun EncoderDisclosure(
     val stateText = stringResource(
         if (expanded) R.string.encoder_result_disclosure_collapse else R.string.encoder_result_disclosure_expand,
     )
-    Column(modifier = Modifier.fillMaxWidth()) {
-        TextButton(
-            onClick = onToggle,
-            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag(testTag).semantics {
-                stateDescription = stateText
-            },
-        ) {
-            Column(Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(title, modifier = Modifier.weight(1f), textAlign = TextAlign.Start,
-                        style = MaterialTheme.typography.titleMedium)
-                    Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.rotate(if (expanded) 90f else 0f))
-                }
-                preview?.let {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = ShapeTokens.large,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clickable(onClick = onToggle, role = Role.Button)
+                    .padding(horizontal = Spacing.md, vertical = Spacing.sm)
+                    .testTag(testTag)
+                    .semantics { stateDescription = stateText },
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        it,
-                        modifier = Modifier.fillMaxWidth(),
-                        maxLines = 1,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Start,
+                        title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
+                    preview?.let {
+                        Text(
+                            it,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Icon(
+                    painterResource(R.drawable.ic_chevron_right),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.rotate(if (expanded) 90f else 0f),
+                )
+            }
+            if (expanded) {
+                HorizontalDivider(
+                    modifier = Modifier.padding(horizontal = Spacing.md),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                )
+                Box(modifier = Modifier.padding(Spacing.md)) {
+                    content()
                 }
             }
         }
-        if (expanded) content()
     }
 }
 
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 @Composable
 private fun RepetitionRow(
+    analysis: EncoderAnalysis,
     repetition: EncoderRepetition,
+    bestMcvMps: Double?,
+    bodyWeightKg: Double?,
     selected: Boolean,
     isBest: Boolean,
+    useFlowMetrics: Boolean,
+    flowMetricWidth: androidx.compose.ui.unit.Dp,
     onClick: () -> Unit,
+    onDeleteClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val unitSystem = LocalUnitSystem.current
+    val locale = currentAppLocale()
     val contentColor = MaterialTheme.colorScheme.onSurface
+    val mcvMetric = repetition.metric(EncoderMetricKey.MCV)
+    val peakMetric = repetition.metric(EncoderMetricKey.PEAK_VELOCITY)
+    val romMetric = repetition.metric(EncoderMetricKey.ROM)
+    val concTimeMetric = repetition.metric(EncoderMetricKey.CONCENTRIC_TIME)
+    val mcvVal = mcvMetric?.takeIf { it.validity != MetricValidity.INVALID }?.value
+    val lossPercent = EncoderSummaryInsights.repVelocityLossPercent(repetition, bestMcvMps)
+    val repPowerW = EncoderSummaryInsights.repMeanPowerWatts(analysis, repetition, bodyWeightKg)
+
     val mcvDescription = metricAccessibleDescription(
-        stringResource(R.string.encoder_metric_mcv), repetition.metric(EncoderMetricKey.MCV),
+        stringResource(R.string.encoder_metric_mcv),
+        mcvMetric,
     )
     val peakDescription = metricAccessibleDescription(
-        stringResource(R.string.encoder_metric_peak_velocity), repetition.metric(EncoderMetricKey.PEAK_VELOCITY),
+        stringResource(R.string.encoder_metric_peak_velocity),
+        peakMetric,
     )
     val romDescription = metricAccessibleDescription(
-        stringResource(R.string.encoder_metric_rom), repetition.metric(EncoderMetricKey.ROM),
+        stringResource(R.string.encoder_metric_rom),
+        romMetric,
     )
     val rowDescription = listOfNotNull(
         stringResource(R.string.encoder_repetition, repetition.ordinal + 1),
@@ -1689,6 +2775,29 @@ private fun RepetitionRow(
     val selectedDescription = stringResource(
         if (selected) R.string.encoder_result_repetition_selected else R.string.encoder_result_repetition_select,
     )
+
+    val barFraction = if (
+        repetition.quality != RepetitionQuality.INVALID &&
+        mcvVal != null &&
+        bestMcvMps != null &&
+        bestMcvMps > 0.0
+    ) {
+        (mcvVal / bestMcvMps).toFloat().coerceIn(0.08f, 1f)
+    } else {
+        0f
+    }
+    val barColor = when {
+        repetition.quality == RepetitionQuality.INVALID -> MaterialTheme.colorScheme.error
+        repetition.quality == RepetitionQuality.UNCERTAIN -> OpenJumpTheme.colors.warning
+        isBest -> OpenJumpTheme.colors.positive
+        lossPercent != null -> when (classifyVelocityLoss(lossPercent)) {
+            VelocityLossSeverity.LOW -> MaterialTheme.colorScheme.primary
+            VelocityLossSeverity.MODERATE -> OpenJumpTheme.colors.warning
+            VelocityLossSeverity.HIGH -> MaterialTheme.colorScheme.error
+        }
+        else -> MaterialTheme.colorScheme.primary
+    }
+
     Surface(
         modifier = modifier
             .fillMaxWidth()
@@ -1702,34 +2811,128 @@ private fun RepetitionRow(
                 contentDescription = rowDescription
                 stateDescription = selectedDescription
             },
-        color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else Color.Transparent,
-        shape = ShapeTokens.medium,
+        color = if (selected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        border = if (selected) {
+            BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f))
+        } else {
+            null
+        },
+        shape = ShapeTokens.large,
         contentColor = contentColor,
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.sm),
+            modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.md),
             verticalArrangement = Arrangement.spacedBy(Spacing.sm),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier.weight(1f).padding(end = Spacing.sm),
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
-                    verticalAlignment = Alignment.CenterVertically,
+                Surface(
+                    modifier = Modifier.size(32.dp),
+                    shape = CircleShape,
+                    color = when {
+                        isBest -> OpenJumpTheme.colors.positiveContainer
+                        repetition.quality == RepetitionQuality.INVALID -> MaterialTheme.colorScheme.errorContainer
+                        repetition.quality == RepetitionQuality.UNCERTAIN -> OpenJumpTheme.colors.warningContainer
+                        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                    },
                 ) {
-                    if (isBest) Icon(painterResource(R.drawable.ic_trophy),
-                        contentDescription = stringResource(R.string.encoder_chart_best_marker),
-                        tint = OpenJumpTheme.colors.positive, modifier = Modifier.size(18.dp))
+                    Box(contentAlignment = Alignment.Center) {
+                        if (isBest) {
+                            Icon(
+                                painterResource(R.drawable.ic_trophy),
+                                contentDescription = stringResource(R.string.encoder_chart_best_marker),
+                                tint = OpenJumpTheme.colors.positive,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        } else {
+                            Text(
+                                text = "${repetition.ordinal + 1}",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    fontFeatureSettings = "tnum",
+                                ),
+                                color = contentColor,
+                            )
+                        }
+                    }
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        stringResource(R.string.encoder_repetition, repetition.ordinal + 1),
-                        style = MaterialTheme.typography.titleMedium,
+                        text = stringResource(R.string.encoder_repetition, repetition.ordinal + 1),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (repetition.quality != RepetitionQuality.VALID) {
+                        Text(
+                            text = stringResource(repetition.quality.titleResource()),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (repetition.quality == RepetitionQuality.INVALID) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                OpenJumpTheme.colors.warning
+                            },
+                        )
+                    }
+                }
+                when {
+                    isBest -> StatusPill(
+                        text = stringResource(R.string.encoder_chart_best_marker),
+                        containerColor = OpenJumpTheme.colors.positiveContainer,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                    )
+                    lossPercent != null && lossPercent > 0.05 -> VelocityLossBadge(lossPercent = lossPercent)
+                    repetition.quality != RepetitionQuality.VALID -> QualityPill(repetition.quality)
+                }
+                if (onDeleteClick != null) {
+                    IconButton(
+                        onClick = onDeleteClick,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .testTag("encoder-repetition-delete-${repetition.ordinal + 1}"),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_delete_outline),
+                            contentDescription = stringResource(R.string.encoder_delete_repetition_action, repetition.ordinal + 1),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+                Icon(
+                    painter = painterResource(R.drawable.ic_chevron_right),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+
+            if (barFraction > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(ShapeTokens.full)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(barFraction)
+                            .fillMaxHeight()
+                            .clip(ShapeTokens.full)
+                            .background(barColor),
                     )
                 }
-                QualityPill(repetition.quality)
             }
+
             if (repetition.quality != RepetitionQuality.VALID && repetition.reasons.isNotEmpty()) {
                 Text(
                     repetition.reasons.map { stringResource(it.titleResource()) }.joinToString(" · "),
@@ -1737,22 +2940,17 @@ private fun RepetitionRow(
                     color = contentColor.copy(alpha = 0.80f),
                 )
             }
-            BoxWithConstraints(Modifier.fillMaxWidth().testTag("encoder-metric-layout-${repetition.ordinal + 1}")) {
-                val fontScale = LocalDensity.current.fontScale
-                val useFlow = maxWidth < 300.dp || (fontScale >= 1.3f && maxWidth < 400.dp)
-                val mcv = repetition.metric(EncoderMetricKey.MCV)
-                val peak = repetition.metric(EncoderMetricKey.PEAK_VELOCITY)
-                val rom = repetition.metric(EncoderMetricKey.ROM)
-                if (useFlow) {
-                    val metricWidth = (maxWidth - Spacing.sm) / 2
+
+            Box(Modifier.fillMaxWidth().testTag("encoder-metric-layout-${repetition.ordinal + 1}")) {
+                if (useFlowMetrics) {
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                         verticalArrangement = Arrangement.spacedBy(Spacing.sm),
                     ) {
-                        CompactMetric(stringResource(R.string.encoder_metric_mcv_short), stringResource(R.string.encoder_metric_mcv), mcv, Modifier.width(metricWidth), contentColor)
-                        CompactMetric(stringResource(R.string.encoder_metric_peak_velocity_short), stringResource(R.string.encoder_metric_peak_velocity), peak, Modifier.width(metricWidth), contentColor)
-                        CompactMetric(stringResource(R.string.encoder_metric_rom_short), stringResource(R.string.encoder_metric_rom), rom, Modifier.width(metricWidth), contentColor)
+                        CompactMetric(stringResource(R.string.encoder_metric_mcv_short), stringResource(R.string.encoder_metric_mcv), mcvMetric, Modifier.width(flowMetricWidth), contentColor)
+                        CompactMetric(stringResource(R.string.encoder_metric_peak_velocity_short), stringResource(R.string.encoder_metric_peak_velocity), peakMetric, Modifier.width(flowMetricWidth), contentColor)
+                        CompactMetric(stringResource(R.string.encoder_metric_rom_short), stringResource(R.string.encoder_metric_rom), romMetric, Modifier.width(flowMetricWidth), contentColor)
                     }
                 } else {
                     Row(
@@ -1760,11 +2958,35 @@ private fun RepetitionRow(
                         horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                         verticalAlignment = Alignment.Top,
                     ) {
-                        CompactMetric(stringResource(R.string.encoder_metric_mcv_short), stringResource(R.string.encoder_metric_mcv), mcv, Modifier.weight(1f), contentColor)
-                        CompactMetric(stringResource(R.string.encoder_metric_peak_velocity_short), stringResource(R.string.encoder_metric_peak_velocity), peak, Modifier.weight(1f), contentColor)
-                        CompactMetric(stringResource(R.string.encoder_metric_rom_short), stringResource(R.string.encoder_metric_rom), rom, Modifier.weight(1f), contentColor)
+                        CompactMetric(stringResource(R.string.encoder_metric_mcv_short), stringResource(R.string.encoder_metric_mcv), mcvMetric, Modifier.weight(1f), contentColor)
+                        CompactMetric(stringResource(R.string.encoder_metric_peak_velocity_short), stringResource(R.string.encoder_metric_peak_velocity), peakMetric, Modifier.weight(1f), contentColor)
+                        CompactMetric(stringResource(R.string.encoder_metric_rom_short), stringResource(R.string.encoder_metric_rom), romMetric, Modifier.weight(1f), contentColor)
                     }
                 }
+            }
+
+            val extraParts = buildList {
+                concTimeMetric?.takeIf { it.validity != MetricValidity.INVALID }?.value?.let { sec ->
+                    add(
+                        "${stringResource(R.string.encoder_tempo_concentric_short)} " +
+                            MeasurementFormatting.format(sec, MeasurementQuantity.DURATION_S, unitSystem, locale),
+                    )
+                }
+                repPowerW?.let { watts ->
+                    add(
+                        "${stringResource(R.string.encoder_summary_power_short)} " +
+                            MeasurementFormatting.format(watts, MeasurementQuantity.POWER_W, unitSystem, locale),
+                    )
+                }
+            }
+            if (extraParts.isNotEmpty()) {
+                Text(
+                    text = extraParts.joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -1782,46 +3004,57 @@ private fun CompactMetric(
     val lowConfidenceText = if (formatted.lowConfidence) {
         stringResource(R.string.encoder_low_confidence_suffix).trim(' ', '·')
     } else null
-    val confidenceDescription = lowConfidenceText
     val metricDescription = listOfNotNull(
         fullLabel,
         formatted.value,
         formatted.unit?.removeSuffix("†"),
-        confidenceDescription,
+        lowConfidenceText,
     ).joinToString(", ")
     Column(
         modifier = modifier.clearAndSetSemantics {
             contentDescription = metricDescription
         },
-        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Text(
             shortLabel,
             style = OpenJumpTypes.MetricLabel,
             color = contentColor.copy(alpha = 0.72f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
-        Text(
-            formatted.value,
-            style = OpenJumpTypes.Timestamp,
-            fontWeight = FontWeight.SemiBold,
-            color = if (metric?.validity == MetricValidity.INVALID) {
-                contentColor.copy(alpha = 0.72f)
-            } else {
-                contentColor
-            },
-        )
-        formatted.unit?.let {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.Bottom,
+        ) {
             Text(
-                it,
-                style = OpenJumpTypes.MetricUnit,
-                color = contentColor.copy(alpha = 0.72f),
+                formatted.value,
+                style = OpenJumpTypes.Timestamp.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.SemiBold,
+                color = if (metric?.validity == MetricValidity.INVALID) {
+                    contentColor.copy(alpha = 0.72f)
+                } else {
+                    contentColor
+                },
+                maxLines = 1,
             )
+            formatted.unit?.let {
+                Text(
+                    it,
+                    modifier = Modifier.padding(bottom = 1.dp),
+                    style = OpenJumpTypes.MetricUnit,
+                    color = contentColor.copy(alpha = 0.72f),
+                    maxLines = 1,
+                )
+            }
         }
         lowConfidenceText?.let {
             Text(
                 it,
                 style = OpenJumpTypes.MetricUnit,
                 color = contentColor.copy(alpha = 0.72f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -1829,43 +3062,15 @@ private fun CompactMetric(
 
 @Composable
 private fun SelectedRepetitionDetails(repetition: EncoderRepetition) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = ShapeTokens.large,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-    ) {
-        Column(Modifier.padding(Spacing.lg)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    stringResource(R.string.encoder_repetition, repetition.ordinal + 1),
-                    modifier = Modifier.weight(1f).padding(end = Spacing.sm),
-                    style = OpenJumpTypes.SectionTitle,
-                )
-                QualityPill(repetition.quality)
-            }
-            if (repetition.reasons.isNotEmpty()) {
-                Text(
-                    repetition.reasons.map { stringResource(it.titleResource()) }.joinToString(" · "),
-                    modifier = Modifier.padding(top = Spacing.sm),
-                    style = OpenJumpTypes.Secondary,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                RepetitionQualityExplanation(
-                    repetition = repetition,
-                    modifier = Modifier.padding(top = Spacing.xs),
-                )
-            }
-            repetition.metrics.forEachIndexed { index, metric ->
+    Column(modifier = Modifier.fillMaxWidth()) {
+        repetition.metrics.forEachIndexed { index, metric ->
+            if (index > 0) {
                 HorizontalDivider(
-                    modifier = Modifier.padding(vertical = if (index == 0) Spacing.md else Spacing.sm),
-                    color = MaterialTheme.colorScheme.outlineVariant,
+                    modifier = Modifier.padding(vertical = Spacing.sm),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
                 )
-                MetricDetailRow(metric)
             }
+            MetricDetailRow(metric)
         }
     }
 }
@@ -1877,12 +3082,11 @@ private fun MetricDetailRow(metric: EncoderMetric) {
     val lowConfidenceText = if (formatted.lowConfidence) {
         stringResource(R.string.encoder_low_confidence_suffix).trim(' ', '·')
     } else null
-    val confidenceDescription = lowConfidenceText
     val description = listOfNotNull(
         label,
         formatted.value,
         formatted.unit?.removeSuffix("†"),
-        confidenceDescription,
+        lowConfidenceText,
     ).joinToString(", ")
     Row(
         modifier = Modifier.fillMaxWidth().testTag("encoder-metric-detail-${metric.key.name.lowercase()}")
@@ -1890,7 +3094,7 @@ private fun MetricDetailRow(metric: EncoderMetric) {
                 contentDescription = description
             },
         horizontalArrangement = Arrangement.spacedBy(Spacing.md),
-        verticalAlignment = Alignment.Top,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             label,
@@ -1898,25 +3102,31 @@ private fun MetricDetailRow(metric: EncoderMetric) {
             style = OpenJumpTypes.Body,
         )
         Column(
-            modifier = Modifier.weight(1f),
             horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(
-                formatted.value,
-                style = OpenJumpTypes.Timestamp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (metric.validity == MetricValidity.INVALID) {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                } else {
-                    MaterialTheme.colorScheme.onSurface
-                },
-            )
-            formatted.unit?.let {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.Bottom,
+            ) {
                 Text(
-                    it,
-                    style = OpenJumpTypes.MetricUnit,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    formatted.value,
+                    style = OpenJumpTypes.Timestamp.copy(fontFeatureSettings = "tnum"),
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (metric.validity == MetricValidity.INVALID) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    },
                 )
+                formatted.unit?.let {
+                    Text(
+                        it,
+                        modifier = Modifier.padding(bottom = 1.dp),
+                        style = OpenJumpTypes.MetricUnit,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
             lowConfidenceText?.let {
                 Text(
@@ -1980,7 +3190,7 @@ internal fun QualityPill(quality: RepetitionQuality) {
     val colors = OpenJumpTheme.colors
     val (containerColor, contentColor) = when (quality) {
         RepetitionQuality.VALID -> colors.positiveContainer to MaterialTheme.colorScheme.onSurface
-        RepetitionQuality.UNCERTAIN -> colors.warningContainer to colors.warning
+        RepetitionQuality.UNCERTAIN -> colors.warningContainer to MaterialTheme.colorScheme.onSurface
         RepetitionQuality.INVALID -> MaterialTheme.colorScheme.errorContainer to
             MaterialTheme.colorScheme.onErrorContainer
     }
@@ -2216,7 +3426,8 @@ private fun EncoderShareStudioHost(
     }
 
     val repPrefix = stringResource(R.string.video_hud_rep_prefix)
-    val videoExportSource = remember(
+    val videoExportSource by androidx.compose.runtime.produceState<com.openjump.app.ui.result.VideoExportSource?>(
+        initialValue = null,
         videoUri,
         videoIndex,
         baseCardData,
@@ -2228,18 +3439,20 @@ private fun EncoderShareStudioHost(
         velocityLossLabel,
         romLabel,
     ) {
-        buildEncoderVideoExportSource(
-            videoUri = videoUri,
-            videoIndex = videoIndex,
-            cardData = baseCardData,
-            analysis = analysis,
-            unitSystem = unitSystem,
-            locale = locale,
-            repPrefix = repPrefix,
-            peakVelocityLabel = peakVelocityLabel,
-            velocityLossLabel = velocityLossLabel,
-            romLabel = romLabel,
-        )
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            buildEncoderVideoExportSource(
+                videoUri = videoUri,
+                videoIndex = videoIndex,
+                cardData = baseCardData,
+                analysis = analysis,
+                unitSystem = unitSystem,
+                locale = locale,
+                repPrefix = repPrefix,
+                peakVelocityLabel = peakVelocityLabel,
+                velocityLossLabel = velocityLossLabel,
+                romLabel = romLabel,
+            )
+        }
     }
 
     ResultShareStudioSheet(

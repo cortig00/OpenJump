@@ -12,10 +12,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.assertIsOff
-import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -113,64 +114,53 @@ class JumpMarkingSettingsInstrumentedTest {
         compose.waitForIdle()
     }
 
-    private fun scrollToToggle() {
-        compose.onNodeWithTag("settings-screen-list")
-            .performScrollToNode(hasTestTag(TOGGLE_TAG))
+    private fun openMarking() {
+        compose.onNodeWithTag("settings-screen-list").performScrollToNode(hasTestTag(ENTRY_TAG))
+        compose.onNodeWithTag(ENTRY_TAG).assertHeightIsAtLeast(48.dp).performClick()
+        compose.waitUntil(5_000) { compose.onAllNodesWithTag(BASIC).fetchSemanticsNodes().isNotEmpty() }
+        compose.waitForIdle()
     }
 
     @Test
-    fun oneTapTogglesOnceAndTheValueSurvivesAFreshComposition() {
+    fun selectingAnAnalysisModePersistsAcrossFreshCompositions() {
         val productionBefore = productionSettingsSnapshot()
         render(JumpSettings(prefs))
-
-        scrollToToggle()
-        compose.onNodeWithTag(TOGGLE_TAG).assertIsDisplayed().assertIsOff()
-        // A single tap on the merged row must flip the value exactly once.
-        compose.onNodeWithTag(TOGGLE_TAG).performClick()
-        compose.onNodeWithTag(TOGGLE_TAG).assertIsOn()
+        openMarking()
+        compose.onNodeWithTag(BASIC).assertIsSelected()
+        assertFalse(JumpSettings(prefs).markMovementStart)
+        compose.onNodeWithTag(ADVANCED).performClick()
+        compose.waitForIdle()
         assertTrue(JumpSettings(prefs).markMovementStart)
 
-        // Fresh preferences instance plus fresh composition: the stored value is restored.
         render(JumpSettings(prefs))
-        scrollToToggle()
-        compose.onNodeWithTag(TOGGLE_TAG).assertIsOn()
-
-        compose.onNodeWithTag(TOGGLE_TAG).performClick()
-        compose.onNodeWithTag(TOGGLE_TAG).assertIsOff()
+        openMarking()
+        compose.onNodeWithTag(ADVANCED).assertIsSelected()
+        compose.onNodeWithTag(BASIC).performClick()
+        compose.waitForIdle()
         assertFalse(JumpSettings(prefs).markMovementStart)
-
         assertEquals(productionBefore, productionSettingsSnapshot())
     }
 
     @Test
-    fun largeFontDarkAndLightKeepTheExactTitleAccessibleTargetAndToggle() {
-        render(JumpSettings(prefs), language = "es", dark = true, fontScale = 1.5f)
-        val title = strings.getString(R.string.settings_jump_mark_start_title)
-        assertEquals("Marcar inicio del movimiento", title)
-
-        scrollToToggle()
-        compose.onNodeWithText(title).assertIsDisplayed()
-        compose.onNodeWithText(strings.getString(R.string.settings_jump_mark_start_description))
-            .assertIsDisplayed()
-        // The whole row is the toggle target and stays above the 48 dp minimum at 150 % font.
-        compose.onNodeWithTag(TOGGLE_TAG).assertHeightIsAtLeast(48.dp)
-        compose.onNodeWithTag(TOGGLE_TAG).performClick()
-        compose.onNodeWithTag(TOGGLE_TAG).assertIsOn()
-        assertTrue(JumpSettings(prefs).markMovementStart)
-
-        render(JumpSettings(prefs), language = "es", dark = false, fontScale = 1.5f)
-        scrollToToggle()
-        compose.onNodeWithText(title).assertIsDisplayed()
-        compose.onNodeWithTag(TOGGLE_TAG).assertHeightIsAtLeast(48.dp)
-        compose.onNodeWithTag(TOGGLE_TAG).assertIsOn()
-        compose.onNodeWithTag(TOGGLE_TAG).performClick()
-        compose.onNodeWithTag(TOGGLE_TAG).assertIsOff()
-        assertFalse(JumpSettings(prefs).markMovementStart)
+    fun largeFontDarkAndLightKeepBothEventSequencesReachable() {
+        for (dark in listOf(true, false)) {
+            render(JumpSettings(prefs), language = "es", dark = dark, fontScale = 1.5f)
+            openMarking()
+            compose.onNodeWithText(strings.getString(R.string.settings_jump_mark_start_description))
+                .performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag(BASIC).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            compose.onNodeWithTag(ADVANCED).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            compose.onNodeWithTag(if (dark) ADVANCED else BASIC).performScrollTo().performClick()
+            compose.waitForIdle()
+            assertEquals(dark, JumpSettings(prefs).markMovementStart)
+        }
     }
 
     private companion object {
         const val SANDBOX_NAME = "jump-marking-sandbox-ui"
         const val CAMERA_SANDBOX_NAME = "jump-marking-camera-sandbox-ui"
-        const val TOGGLE_TAG = "settings-jump-mark-start"
+        const val BASIC = "settings-jump-basic"
+        const val ADVANCED = "settings-jump-advanced"
+        const val ENTRY_TAG = "settings-jump-mark-start"
     }
 }

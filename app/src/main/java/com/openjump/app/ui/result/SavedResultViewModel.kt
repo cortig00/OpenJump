@@ -55,7 +55,7 @@ class SavedResultViewModel(
                 _state.value = if (measurement == null) {
                     SavedResultState.Missing
                 } else {
-                    val primaryAttempt = measurement.attempts.firstOrNull()
+                    val primaryAttempt = measurement.attempts.minByOrNull { it.ordinal }
                     SavedResultState.Content(
                         model = ResultPresenter.presentStored(measurement),
                         athleteName = measurement.athleteName,
@@ -117,10 +117,10 @@ class SavedResultViewModel(
         }
     }
 
-    fun retryNote() {
+    fun retryNote(onSuccess: () -> Unit = {}) {
         when (_noteState.value.pendingAction) {
-            ResultNotesAction.SAVE -> saveNote()
-            ResultNotesAction.DELETE -> deleteNote()
+            ResultNotesAction.SAVE -> saveNote(onSuccess)
+            ResultNotesAction.DELETE -> deleteNote(onSuccess)
             null -> Unit
         }
     }

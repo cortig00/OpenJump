@@ -57,6 +57,10 @@ sealed interface ManualBackupState {
 enum class ManualBackupError { INVALID_CONTRACT, UNSUPPORTED_VERSION, CORRUPT_OR_INCOHERENT, TOO_LARGE, READ_FAILED, WRITE_FAILED, PARTIAL, REVERTED, STATE_UNVERIFIED }
 
 class ManualBackupViewModel(private val repository: ManualBackupRepository, private val context: Context) : ViewModel() {
+    private val history by lazy { context.getSharedPreferences("manual_backup_history", Context.MODE_PRIVATE) }
+    val lastCreatedMillis: Long?
+        get() = history.getLong("created_at", 0L).takeIf { it > 0L }
+
     private val _state = MutableStateFlow<ManualBackupState>(ManualBackupState.Idle)
     val state: StateFlow<ManualBackupState> = _state.asStateFlow()
 
@@ -108,6 +112,8 @@ class ManualBackupViewModel(private val repository: ManualBackupRepository, priv
                     destinationOpened = true
                     repository.export(it)
                 } ?: throw IOException("Unable to open destination")
+                // Only record a completed write, after close. History is optional and contains no URI.
+                runCatching { history.edit().putLong("created_at", System.currentTimeMillis()).apply() }
                 _state.value = ManualBackupState.CreateSuccess(exported.summary)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 // Cancelacion: el destino puede contener un documento del usuario y se deja como

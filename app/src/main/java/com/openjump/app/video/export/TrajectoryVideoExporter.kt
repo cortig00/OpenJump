@@ -14,10 +14,13 @@ import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.Clock
+import androidx.media3.common.util.ExperimentalApi
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
+import androidx.media3.effect.SpeedChangeEffect
 import androidx.media3.effect.TextureOverlay
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.transformer.Composition
@@ -159,15 +162,27 @@ class TrajectoryVideoExporter(context: Context) {
             videoEffects += Presentation.createForShortSide(CompatibleExportProfile.MAX_SHORT_SIDE_PX)
         }
         videoEffects += OverlayEffect(overlays)
+        val playbackSpeed = exportOptions.playbackSpeed
+        if (playbackSpeed.isSlowMotion) {
+            // Apply AFTER OverlayEffect so HUD flight timers, live telemetry curves, and barbell
+            // trajectories render at exact physical source PTS before timestamps stretch cleanly.
+            val constantSpeed = object : SpeedProvider {
+                override fun getSpeed(timeUs: Long): Float = playbackSpeed.multiplier
+                override fun getNextSpeedChangeTimeUs(timeUs: Long): Long = C.TIME_UNSET
+            }
+            videoEffects += SpeedChangeEffect(constantSpeed)
+        }
+        val wantAudio = sourceIndex.hasAudio && !playbackSpeed.isSlowMotion
 
         launchTransformer(
             sourceUri = sourceUri,
             sourceIndex = sourceIndex,
             profile = profile,
             videoEffects = videoEffects,
-            includeAudio = sourceIndex.hasAudio,
-            allowAudioFallback = sourceIndex.hasAudio,
+            includeAudio = wantAudio,
+            allowAudioFallback = wantAudio,
             clipRange = clipRange,
+            playbackSpeed = playbackSpeed,
             listener = listener,
         )
     }
@@ -186,6 +201,7 @@ class TrajectoryVideoExporter(context: Context) {
         preferSoftwareEncoder: Boolean = false,
         cachedSourceFile: File? = null,
         clipRange: VideoExportClipRange? = null,
+        playbackSpeed: VideoExportPlaybackSpeed = VideoExportPlaybackSpeed.NORMAL_1X,
         listener: Listener,
     ) {
         val output = File(exportDirectory, "openjump_trayectoria_${System.currentTimeMillis()}.mp4")
@@ -256,17 +272,20 @@ class TrajectoryVideoExporter(context: Context) {
             }
             .build()
 
-        val clipOutputDurationUs = clipOutputDurationUs(sourceIndex, clipRange)
+        val clipOutputDurationUs = clipOutputDurationUs(sourceIndex, clipRange, playbackSpeed)
         // A clipped export decodes a slightly longer input window so reordered B-frames can be
-        // presented; the output muxing window still ends exactly at the clip boundary. The
-        // unclipped path keeps using DefaultMuxer unchanged.
+        // presented; the output muxing window still ends exactly at the clip boundary (scaled by
+        // 1 / playbackSpeed when slow-motion is enabled). The unclipped path keeps using
+        // DefaultMuxer with the equivalently scaled video duration.
         val muxerFactory = if (clipOutputDurationUs != null) {
             clipWindowMuxerFactory(
                 videoDurationUs = clipOutputDurationUs,
                 outputDurationUs = clipOutputDurationUs,
             )
         } else {
-            DefaultMuxer.Factory().setVideoDurationUs(muxerVideoDurationUs(sourceIndex, null))
+            DefaultMuxer.Factory().setVideoDurationUs(
+                muxerVideoDurationUs(sourceIndex, null, playbackSpeed),
+            )
         }
         // El audio se muxea sin recomprimir, así que solo sobreviven los mime que el muxer MP4 de la
         // app sabe escribir. El selector descarta el resto (p. ej. el APAC espacial de un .MOV de
@@ -366,6 +385,7 @@ class TrajectoryVideoExporter(context: Context) {
                             preferSoftwareEncoder = nextPreferSoftwareEncoder,
                             cachedSourceFile = nextCachedSourceFile,
                             clipRange = clipRange,
+                            playbackSpeed = playbackSpeed,
                             listener = listener,
                         )
                     }
@@ -410,6 +430,7 @@ class TrajectoryVideoExporter(context: Context) {
                                     preferSoftwareEncoder = preferSoftwareEncoder,
                                     cachedSourceFile = copiedFile,
                                     clipRange = clipRange,
+                                    playbackSpeed = playbackSpeed,
                                     listener = listener,
                                 )
                             }
@@ -519,6 +540,7 @@ class TrajectoryVideoExporter(context: Context) {
                         preferSoftwareEncoder = preferSoftwareEncoder,
                         cachedSourceFile = cachedSourceFile,
                         clipRange = clipRange,
+                        playbackSpeed = playbackSpeed,
                         listener = listener,
                     )
                 } else {
@@ -617,21 +639,31 @@ class TrajectoryVideoExporter(context: Context) {
     }
 
     /** Exact clip output duration: from the first selected frame to the exact next real frame boundary. */
-    private fun clipOutputDurationUs(sourceIndex: VideoFrameIndex, clipRange: VideoExportClipRange?): Long? =
-        clipRange?.let { computeClipOutputDurationUs(sourceIndex, it) }
+    private fun clipOutputDurationUs(
+        sourceIndex: VideoFrameIndex,
+        clipRange: VideoExportClipRange?,
+        playbackSpeed: VideoExportPlaybackSpeed = VideoExportPlaybackSpeed.NORMAL_1X,
+    ): Long? = clipRange?.let { computeClipOutputDurationUs(sourceIndex, it, playbackSpeed) }
 
-    private fun muxerVideoDurationUs(sourceIndex: VideoFrameIndex, clipRange: VideoExportClipRange?): Long {
-        if (clipRange != null) {
+    private fun muxerVideoDurationUs(
+        sourceIndex: VideoFrameIndex,
+        clipRange: VideoExportClipRange?,
+        playbackSpeed: VideoExportPlaybackSpeed = VideoExportPlaybackSpeed.NORMAL_1X,
+    ): Long {
+        val baseDurationUs = if (clipRange != null) {
             // Clipped output only carries the selected frames: advertise exactly that span so the
             // muxed duration matches the clip-aware validation source.
-            return sourceIndex.subRange(clipRange.firstFrameIndex, clipRange.lastFrameIndex).playbackDurationUs
+            sourceIndex.subRange(clipRange.firstFrameIndex, clipRange.lastFrameIndex).playbackDurationUs
+        } else {
+            // A full export is not clipped, so the muxer compares this deadline against SOURCE PTS:
+            // the policy keeps the .MOV `elst` protection but never ends before the last indexed
+            // sample (see FullExportMuxerEnd).
+            FullExportMuxerEnd.durationUs(sourceIndex)
         }
-        // A full export is not clipped, so the muxer compares this deadline against SOURCE PTS:
-        // the policy keeps the .MOV `elst` protection but never ends before the last indexed
-        // sample (see FullExportMuxerEnd).
-        return FullExportMuxerEnd.durationUs(sourceIndex)
+        return playbackSpeed.scaleDurationUs(baseDurationUs)
     }
 
+    @OptIn(ExperimentalApi::class)
     private fun nextHdrModeFallback(currentHdrMode: Int, isHdrSource: Boolean): Int? {
         if (!isHdrSource) return null
         return when (currentHdrMode) {
@@ -722,10 +754,11 @@ class TrajectoryVideoExporter(context: Context) {
 internal fun computeClipOutputDurationUs(
     sourceIndex: VideoFrameIndex,
     clipRange: VideoExportClipRange,
+    playbackSpeed: VideoExportPlaybackSpeed = VideoExportPlaybackSpeed.NORMAL_1X,
 ): Long {
     val startPtsUs = VideoExportClipSelector.clipStartPtsUs(sourceIndex, clipRange)
     val endPtsUsExclusive = VideoExportClipSelector.clipEndPtsUsExclusive(sourceIndex, clipRange)
-    return (endPtsUsExclusive - startPtsUs).coerceAtLeast(1L)
+    return playbackSpeed.scaleDurationUs((endPtsUsExclusive - startPtsUs).coerceAtLeast(1L))
 }
 
 /**

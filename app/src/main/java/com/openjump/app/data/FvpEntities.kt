@@ -141,7 +141,6 @@ data class FvpAssessmentEntity(
         ),
     ],
     indices = [
-        Index("assessmentId"),
         Index(value = ["assessmentId", "ordinal"], unique = true),
         Index(value = ["assessmentId", "conditionKey"], unique = true),
     ],
@@ -177,7 +176,6 @@ data class FvpConditionEntity(
         ),
     ],
     indices = [
-        Index("conditionId"),
         Index(value = ["conditionId", "ordinal"], unique = true),
     ],
 )

@@ -50,6 +50,52 @@ fun bestEncoderRecords(records: List<AthleteEncoderRecord>): List<AthleteEncoder
         }.copy(loadKg = cluster.first().loadKg)
     }
 
+/**
+ * Greedy cluster anchor for [exercise] that contains [loadKg], or [loadKg] itself when no stored
+ * cluster matches. Cluster membership never depends on MCV or on the requested representation.
+ */
+fun encoderClusterAnchorLoad(records: List<AthleteEncoderRecord>, exercise: String, loadKg: Double): Double {
+    if (!loadKg.isFinite() || loadKg < 0.0) return loadKg
+    val candidates = records.filter { it.exercise == exercise }
+    if (candidates.isEmpty()) return loadKg
+    return encoderRecordClusters(candidates)
+        .firstOrNull { cluster -> cluster.any { sameEncoderLoad(it.loadKg, loadKg) } }
+        ?.first()
+        ?.loadKg
+        ?: loadKg
+}
+
+/**
+ * Full-history stats for the resolved anchor of [loadKg], using exactly the rows the SQL aggregate
+ * counts: same exercise, `loadKg >= anchor` and the strict load tolerance. [AthleteSeriesStats.count],
+ * recent/best/mean and the coefficient of variation all come from that identical eligible subset, so
+ * the CV can never describe a different snapshot than `n` and the mean. The anchor policy itself is
+ * unchanged: it is the smallest load of the greedy cluster that contains the requested load.
+ */
+fun encoderSeriesStats(
+    records: List<AthleteEncoderRecord>,
+    exercise: String,
+    loadKg: Double,
+): AthleteSeriesStats {
+    val anchor = encoderClusterAnchorLoad(records, exercise, loadKg)
+    val eligible = records.filter { record ->
+        record.exercise == exercise && record.loadKg >= anchor && sameEncoderLoad(record.loadKg, anchor)
+    }
+    val latest = eligible.maxWithOrNull(
+        compareBy<AthleteEncoderRecord> { it.dateTime }.thenBy { it.sessionId },
+    )
+    val values = eligible.map { it.bestMcv }
+    return AthleteSeriesStats(
+        count = eligible.size,
+        recent = latest?.bestMcv,
+        best = values.maxOrNull(),
+        average = values.takeIf { it.isNotEmpty() }?.average(),
+        recentDateTime = latest?.dateTime,
+        recentId = latest?.sessionId,
+        coefficientOfVariationPercent = seriesVariability(values)?.coefficientOfVariationPercent,
+    )
+}
+
 /** Stable exact representation for an already deduplicated in-memory series. */
 fun encoderLoadIdentity(loadKg: Double): String = loadKg.toBits().toString(16)
 
@@ -76,6 +122,7 @@ data class AthleteJumpRecord(
     val value: Double,
     val unit: String,
     val dateTime: Long,
+    val dropHeightCm: Double? = null,
 )
 
 data class AthleteEncoderRecord(
@@ -84,6 +131,18 @@ data class AthleteEncoderRecord(
     val loadKg: Double,
     val bestMcv: Double,
     val dateTime: Long,
+)
+
+data class AthleteSeriesAggregateRow(
+    val count: Int,
+    val average: Double?,
+    val best: Double?,
+)
+
+data class AthleteSeriesRecentRow(
+    val recent: Double?,
+    val recentDateTime: Long?,
+    val recentId: Long?,
 )
 
 /** A complete, query-backed summary of a homogeneous series. */
@@ -95,6 +154,12 @@ data class AthleteSeriesStats(
     /** The timestamp/id pair used to choose [recent] deterministically. */
     val recentDateTime: Long? = null,
     val recentId: Long? = null,
+    /**
+     * Coefficient of variation (percent) of the same eligible subset that produced [count] and
+     * [average]; `null` when the series has fewer than two values, a non-positive mean or an
+     * unrepresentable ratio. Room projections keep their columns and read the default `null`.
+     */
+    val coefficientOfVariationPercent: Double? = null,
 )
 
 /** A point in a homogeneous longitudinal series. */
@@ -122,6 +187,7 @@ data class AthleteHistoryPage(
     val validRepetitions: Int? = null,
     val bestMcv: Double? = null,
     val hasNotes: Boolean = false,
+    val hasVideo: Boolean = false,
 )
 
 data class AthleteHistoryCursor(
@@ -134,7 +200,7 @@ data class AthleteHistoryCursor(
      * distintas pueden compartir número. Por eso `'ANGLE'` (raíz legacy de `angle_analyses`) y
      * `'ANGLE_V2'` (raíz multi-fotograma de `angle_analysis_v2_roots`) son posiciones distintas del
      * orden global y una no puede consumir la página de la otra. El orden es
-     * `ENCODER` < `JUMP` < `ANGLE` < `ANGLE_V2` y debe coincidir con los literales de las fronteras
+     * `ENCODER` < `JUMP` < `ANGLE` < `ANGLE_V2` < `MOBILITY` y debe coincidir con los literales de las fronteras
      * SQL de `JumpDao`.
      */
     val kind: String,
@@ -151,4 +217,5 @@ data class HistoryQuery(
     val dateTo: Long? = null,
     val metricMin: Double? = null,
     val metricMax: Double? = null,
+    val matchingSeries: List<String> = emptyList(),
 )

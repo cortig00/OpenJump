@@ -1,6 +1,12 @@
 package com.openjump.app.data
 
 import android.content.Context
+import com.openjump.app.data.mobility.ImportMobilityV1
+import com.openjump.app.data.mobility.MobilityDao
+import com.openjump.app.data.mobility.MobilityEvaluation
+import com.openjump.app.data.mobility.MobilityImportState
+import com.openjump.app.data.mobility.MobilityRow
+import kotlinx.serialization.json.Json
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
@@ -17,9 +23,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AttemptSpatialMarkEntity::class,
         EncoderSessionEntity::class,
         EncoderSampleEntity::class,
+        EncoderSessionTraceEntity::class,
         EncoderRepetitionEntity::class,
         EncoderRepMetricEntity::class,
         AthleteEntity::class,
+        MobilityRow::class,
+        MobilityImportState::class,
         GroupEntity::class,
         AthleteGroupCrossRef::class,
         TestingSessionEntity::class,
@@ -33,13 +42,14 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AngleAnalysisV2FrameEntity::class,
         AngleAnalysisV2MarkEntity::class,
     ],
-    version = 14,
+    version = 17,
     exportSchema = true,
 )
 abstract class JumpDatabase : RoomDatabase() {
 
     abstract fun jumpDao(): JumpDao
     abstract fun encoderDao(): EncoderDao
+    abstract fun mobilityDao(): MobilityDao
     abstract fun athleteDao(): AthleteDao
     abstract fun groupDao(): GroupDao
     abstract fun testingDao(): TestingDao
@@ -1090,6 +1100,211 @@ abstract class JumpDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_14_15 = object : Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE mobility_evaluations (id TEXT NOT NULL PRIMARY KEY, " +
+                        "athleteId INTEGER NOT NULL, athleteCreatedAt INTEGER NOT NULL, payload TEXT NOT NULL, " +
+                        "FOREIGN KEY(athleteId) REFERENCES athletes(id) ON UPDATE NO ACTION ON DELETE CASCADE)",
+                )
+                db.execSQL("CREATE INDEX index_mobility_evaluations_athleteId ON mobility_evaluations(athleteId)")
+                db.execSQL("CREATE TABLE mobility_import (id INTEGER NOT NULL PRIMARY KEY, complete INTEGER NOT NULL)")
+            }
+        }
+
+        val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // 1. Retirar 14 índices redundantes que ya quedan cubiertos por PK compuestas / índices únicos
+                // o que pasan a ser sustituidos por índices compuestos más específicos.
+                listOf(
+                    "index_attempts_assessmentId",
+                    "index_attempt_events_attemptId",
+                    "index_attempt_metrics_attemptId",
+                    "index_attempt_spatial_marks_attemptId",
+                    "index_encoder_samples_sessionId",
+                    "index_encoder_repetitions_sessionId",
+                    "index_encoder_rep_metrics_repetitionId",
+                    "index_angle_marks_analysisId",
+                    "index_angle_analysis_v2_frames_rootId",
+                    "index_angle_analysis_v2_marks_frameId",
+                    "index_athlete_group_cross_ref_groupId",
+                    "index_fvp_conditions_assessmentId",
+                    "index_fvp_attempts_conditionId",
+                    "index_mobility_evaluations_athleteId",
+                ).forEach { indexName ->
+                    db.execSQL("DROP INDEX IF EXISTS $indexName")
+                }
+
+                // 2. Columna normalizada indexada en athletes (elimina las 4 CTEs ath_norm en historial).
+                db.execSQL("ALTER TABLE athletes ADD COLUMN normalizedDisplayName TEXT NOT NULL DEFAULT ''")
+                db.query("SELECT id, displayName FROM athletes").use { cursor ->
+                    val stmt = db.compileStatement("UPDATE athletes SET normalizedDisplayName = ? WHERE id = ?")
+                    try {
+                        while (cursor.moveToNext()) {
+                            val id = cursor.getLong(0)
+                            val normalized = cursor.getString(1).normalizeForSearch()
+                            stmt.clearBindings()
+                            stmt.bindString(1, normalized)
+                            stmt.bindLong(2, id)
+                            stmt.executeUpdateDelete()
+                        }
+                    } finally {
+                        stmt.close()
+                    }
+                }
+
+                // 3. Columna createdAt indexada en mobility_evaluations + backfill desde el JSON existente.
+                db.execSQL("ALTER TABLE mobility_evaluations ADD COLUMN createdAt INTEGER NOT NULL DEFAULT 0")
+                val migrationJson = Json { ignoreUnknownKeys = true }
+                val createdAtRegex = Regex("\"createdAt\"\\s*:\\s*(-?\\d+)")
+                db.query("SELECT id, payload FROM mobility_evaluations").use { cursor ->
+                    val stmt = db.compileStatement("UPDATE mobility_evaluations SET createdAt = ? WHERE id = ?")
+                    try {
+                        while (cursor.moveToNext()) {
+                            val id = cursor.getString(0)
+                            val payload = cursor.getString(1)
+                            val createdAt = runCatching {
+                                migrationJson.decodeFromString(MobilityEvaluation.serializer(), payload).createdAt
+                            }.getOrElse {
+                                createdAtRegex.find(payload)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                            }
+                            stmt.clearBindings()
+                            stmt.bindLong(1, createdAt)
+                            stmt.bindString(2, id)
+                            stmt.executeUpdateDelete()
+                        }
+                    } finally {
+                        stmt.close()
+                    }
+                }
+
+                // 4. Crear los 11 índices compuestos y de búsqueda específicos.
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_assessments_athleteId_protocolId_dateTime_id " +
+                        "ON assessments (athleteId, protocolId, dateTime, id)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_assessments_testingSessionId_athleteId " +
+                        "ON assessments (testingSessionId, athleteId)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_attempts_videoUri ON attempts (videoUri)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_encoder_sessions_athleteId_exercise_loadKg_dateTime_id " +
+                        "ON encoder_sessions (athleteId, exercise, loadKg, dateTime, id)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_encoder_sessions_testingSessionId_athleteId " +
+                        "ON encoder_sessions (testingSessionId, athleteId)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_encoder_sessions_videoUri " +
+                        "ON encoder_sessions (videoUri)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_angle_analyses_videoUri " +
+                        "ON angle_analyses (videoUri)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_angle_analysis_v2_roots_analysisFormat_athleteId_createdAt_id " +
+                        "ON angle_analysis_v2_roots (analysisFormat, athleteId, createdAt, id)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_angle_analysis_v2_roots_analysisFormat_createdAt_id " +
+                        "ON angle_analysis_v2_roots (analysisFormat, createdAt, id)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_athletes_normalizedDisplayName " +
+                        "ON athletes (normalizedDisplayName)",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_mobility_evaluations_athleteId_athleteCreatedAt_createdAt " +
+                        "ON mobility_evaluations (athleteId, athleteCreatedAt, createdAt)",
+                )
+                db.execSQL("ANALYZE")
+            }
+        }
+
+        val MIGRATION_16_17 = object : Migration(16, 17) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS encoder_session_traces (
+                        sessionId INTEGER NOT NULL PRIMARY KEY,
+                        codec INTEGER NOT NULL,
+                        sampleCount INTEGER NOT NULL,
+                        payload BLOB NOT NULL,
+                        FOREIGN KEY (sessionId) REFERENCES encoder_sessions (id)
+                            ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent(),
+                )
+                val sessionIds = ArrayList<Long>()
+                db.query("SELECT DISTINCT sessionId FROM encoder_samples ORDER BY sessionId").use { cursor ->
+                    while (cursor.moveToNext()) {
+                        sessionIds.add(cursor.getLong(0))
+                    }
+                }
+                if (sessionIds.isNotEmpty()) {
+                    val insertStmt = db.compileStatement(
+                        "INSERT OR REPLACE INTO encoder_session_traces (sessionId, codec, sampleCount, payload) VALUES (?, ?, ?, ?)",
+                    )
+                    try {
+                        for (sessionId in sessionIds) {
+                            val samples = ArrayList<EncoderSampleEntity>()
+                            db.query(
+                                "SELECT sessionId, ordinal, frameIndex, sourcePtsUs, physicalTimeUs, " +
+                                    "rawPixelX, rawPixelY, rawMetricX, rawMetricY, smoothedMetricX, smoothedMetricY, " +
+                                    "velocityXMps, velocityYMps, confidence, trackingStatus, observationKind, " +
+                                    "fitResidualM, gapBeforeUs " +
+                                    "FROM encoder_samples WHERE sessionId = ? ORDER BY ordinal ASC",
+                                arrayOf(sessionId.toString()),
+                            ).use { c ->
+                                while (c.moveToNext()) {
+                                    samples.add(
+                                        EncoderSampleEntity(
+                                            sessionId = c.getLong(0),
+                                            ordinal = c.getInt(1),
+                                            frameIndex = c.getInt(2),
+                                            sourcePtsUs = c.getLong(3),
+                                            physicalTimeUs = if (c.isNull(4)) null else c.getLong(4),
+                                            rawPixelX = if (c.isNull(5)) null else c.getDouble(5),
+                                            rawPixelY = if (c.isNull(6)) null else c.getDouble(6),
+                                            rawMetricX = if (c.isNull(7)) null else c.getDouble(7),
+                                            rawMetricY = if (c.isNull(8)) null else c.getDouble(8),
+                                            smoothedMetricX = if (c.isNull(9)) null else c.getDouble(9),
+                                            smoothedMetricY = if (c.isNull(10)) null else c.getDouble(10),
+                                            velocityXMps = if (c.isNull(11)) null else c.getDouble(11),
+                                            velocityYMps = if (c.isNull(12)) null else c.getDouble(12),
+                                            confidence = c.getDouble(13),
+                                            trackingStatus = c.getString(14),
+                                            observationKind = c.getString(15),
+                                            fitResidualM = if (c.isNull(16)) null else c.getDouble(16),
+                                            gapBeforeUs = if (c.isNull(17)) null else c.getLong(17),
+                                        ),
+                                    )
+                                }
+                            }
+                            if (samples.isNotEmpty()) {
+                                val trace = EncoderTraceCodec.encode(sessionId, samples)
+                                insertStmt.clearBindings()
+                                insertStmt.bindLong(1, trace.sessionId)
+                                insertStmt.bindLong(2, trace.codec.toLong())
+                                insertStmt.bindLong(3, trace.sampleCount.toLong())
+                                insertStmt.bindBlob(4, trace.payload)
+                                insertStmt.executeInsert()
+                            }
+                        }
+                    } finally {
+                        insertStmt.close()
+                    }
+                    db.execSQL("DELETE FROM encoder_samples")
+                }
+                db.execSQL("ANALYZE")
+            }
+        }
+
         @Volatile
         private var instance: JumpDatabase? = null
 
@@ -1113,9 +1328,47 @@ abstract class JumpDatabase : RoomDatabase() {
                     MIGRATION_11_12,
                     MIGRATION_12_13,
                     MIGRATION_13_14,
+                    MIGRATION_14_15,
+                    MIGRATION_15_16,
+                    MIGRATION_16_17,
                 )
+                    .addCallback(ImportMobilityV1(context.noBackupFilesDir.resolve("mobility-evaluations-v1.json")))
+                    .addCallback(PERFORMANCE_PRAGMA_CALLBACK)
+                    .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
                     .build()
                     .also { instance = it }
             }
+
+        private val PERFORMANCE_PRAGMA_CALLBACK = object : RoomDatabase.Callback() {
+            override fun onOpen(db: SupportSQLiteDatabase) {
+                db.query("PRAGMA synchronous = NORMAL").use { it.moveToFirst() }
+                db.query("PRAGMA temp_store = MEMORY").use { it.moveToFirst() }
+                db.query("PRAGMA busy_timeout = 5000").use { it.moveToFirst() }
+            }
+        }
+    }
+}
+
+/** Mantenimiento fuera de transacción tras borrados masivos o restauraciones. */
+internal object DatabaseMaintenance {
+    fun compactAfterBulkMutation(db: SupportSQLiteDatabase) {
+        if (db.inTransaction()) return
+        val autoVacuumMode = db.query("PRAGMA auto_vacuum").use { cursor ->
+            if (cursor.moveToFirst()) cursor.getInt(0) else 0
+        }
+        if (autoVacuumMode != 2) {
+            // 2 = INCREMENTAL; un único VACUUM lo activa permanentemente sin reescribir la BD en futuros borrados.
+            db.execSQL("PRAGMA auto_vacuum = INCREMENTAL")
+            db.execSQL("VACUUM")
+        } else {
+            val freelist = db.query("PRAGMA freelist_count").use { cursor ->
+                if (cursor.moveToFirst()) cursor.getInt(0) else 0
+            }
+            if (freelist > 32) {
+                db.query("PRAGMA incremental_vacuum(128)").use { it.moveToFirst() }
+            }
+        }
+        db.query("PRAGMA wal_checkpoint(TRUNCATE)").use { it.moveToFirst() }
+        db.query("PRAGMA optimize").use { it.moveToFirst() }
     }
 }

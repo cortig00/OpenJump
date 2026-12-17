@@ -151,6 +151,9 @@ internal object CameraHorizonLevelMath {
 @Composable
 internal fun rememberCameraHorizonReading(enabled: Boolean): CameraHorizonLevelMath.HorizonReading? {
     val context = LocalContext.current
+    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
+    val displayRotation = remember(context, configuration) { context.currentDisplayRotation() }
+    val latestDisplayRotation by androidx.compose.runtime.rememberUpdatedState(displayRotation)
     var reading by remember { mutableStateOf<CameraHorizonLevelMath.HorizonReading?>(null) }
 
     DisposableEffect(context, enabled) {
@@ -168,20 +171,27 @@ internal fun rememberCameraHorizonReading(enabled: Boolean): CameraHorizonLevelM
 
         val smoother = CameraHorizonLevelMath.GravitySmoother()
         var lastLeveled = false
+        var lastQuantizedRoll = Float.NaN
+        var lastFlat = false
         val listener = object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
                 if (event.values.size < 3) return
                 val (fx, fy, fz) = smoother.filter(event.values[0], event.values[1], event.values[2])
-                val rotation = context.currentDisplayRotation()
                 val next = CameraHorizonLevelMath.evaluate(
                     gx = fx,
                     gy = fy,
                     gz = fz,
-                    displayRotation = rotation,
+                    displayRotation = latestDisplayRotation,
                     previouslyLeveled = lastLeveled,
                 )
-                lastLeveled = next.isLeveled
-                reading = next
+                // Quantize roll to 0.2 deg so sub-pixel sensor jitter doesn't trigger 60Hz recompositions.
+                val qRoll = (kotlin.math.round(next.rollDegrees * 5f) / 5f)
+                if (qRoll != lastQuantizedRoll || next.isLeveled != lastLeveled || next.isFlat != lastFlat) {
+                    lastQuantizedRoll = qRoll
+                    lastLeveled = next.isLeveled
+                    lastFlat = next.isFlat
+                    reading = next.copy(rollDegrees = qRoll)
+                }
             }
 
             override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit

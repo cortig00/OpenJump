@@ -537,16 +537,23 @@ class PlateDetectionTest {
         ellipses.forEach { ellipse ->
             val cosine = cos(ellipse.angleRadians)
             val sine = sin(ellipse.angleRadians)
-            for (y in 0 until height) {
-                for (x in 0 until width) {
+            val invRxSq = 1.0 / (ellipse.radiusX * ellipse.radiusX)
+            val invRySq = 1.0 / (ellipse.radiusY * ellipse.radiusY)
+            val bound = maxOf(ellipse.radiusX, ellipse.radiusY) + 1.0
+            val minY = (ellipse.centerY - bound).toInt().coerceIn(0, height - 1)
+            val maxY = (ellipse.centerY + bound).toInt().coerceIn(0, height - 1)
+            val minX = (ellipse.centerX - bound).toInt().coerceIn(0, width - 1)
+            val maxX = (ellipse.centerX + bound).toInt().coerceIn(0, width - 1)
+            val grayByte = ellipse.gray.toByte()
+            for (y in minY..maxY) {
+                val dy = y - ellipse.centerY
+                val row = y * width
+                for (x in minX..maxX) {
                     val dx = x - ellipse.centerX
-                    val dy = y - ellipse.centerY
                     val localX = dx * cosine + dy * sine
                     val localY = -dx * sine + dy * cosine
-                    if (localX * localX / (ellipse.radiusX * ellipse.radiusX) +
-                        localY * localY / (ellipse.radiusY * ellipse.radiusY) <= 1.0
-                    ) {
-                        pixels[y * width + x] = ellipse.gray.toByte()
+                    if (localX * localX * invRxSq + localY * localY * invRySq <= 1.0) {
+                        pixels[row + x] = grayByte
                     }
                 }
             }

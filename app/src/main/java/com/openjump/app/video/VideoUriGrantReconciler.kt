@@ -120,6 +120,7 @@ internal class VideoUriGrantReconciler(
             return@withLock
         }
 
+        var liveCache: Set<String>? = null
         for (uri in candidates) {
             if (uri in saved) continue
 
@@ -133,9 +134,9 @@ internal class VideoUriGrantReconciler(
             }
 
             // AppSession changes on the main thread; producers register an owner before publishing
-            // a URI there. Query outside ownerLock, then reserve against the owner generation.
-            val live = try {
-                liveReferences()
+            // a URI there. Query outside ownerLock once per sweep (ownerGeneration guards mutations).
+            val live = liveCache ?: try {
+                liveReferences().also { liveCache = it }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -204,11 +205,12 @@ internal class VideoUriGrantReconciler(
 
     private data class ReleaseReservation(val uri: String, val generation: Long)
 
-    private fun isContentUri(value: String): Boolean = try {
-        URI(value).scheme == "content"
-    } catch (_: URISyntaxException) {
-        false
-    }
+    private fun isContentUri(value: String): Boolean =
+        value.startsWith("content:", ignoreCase = true) && try {
+            URI(value).scheme == "content"
+        } catch (_: URISyntaxException) {
+            false
+        }
 
     internal class Lease internal constructor(private val release: () -> Unit) : AutoCloseable {
         private val closed = AtomicBoolean(false)

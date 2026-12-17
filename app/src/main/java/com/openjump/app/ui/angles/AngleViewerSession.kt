@@ -178,7 +178,13 @@ internal interface AngleViewerViewer {
 
     /** Suelta el player. */
     fun release()
+
+    val playbackSpeed: StateFlow<Float> get() = DEFAULT_PLAYBACK_SPEED
+
+    fun setPlaybackSpeed(speed: Float) = Unit
 }
+
+private val DEFAULT_PLAYBACK_SPEED: StateFlow<Float> = MutableStateFlow(1.0f)
 
 /** Adaptador de producción: el transporte común del visor, sin semántica añadida. */
 internal class TransportAngleViewerViewer(
@@ -192,6 +198,10 @@ internal class TransportAngleViewerViewer(
     override val loading: StateFlow<Boolean> get() = transport.loading
 
     override val error: StateFlow<String?> get() = transport.error
+
+    override val playbackSpeed: StateFlow<Float> get() = transport.playbackSpeed
+
+    override fun setPlaybackSpeed(speed: Float) = transport.setPlaybackSpeed(speed)
 
     override fun start() = transport.start()
 

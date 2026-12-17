@@ -288,6 +288,14 @@ fun PlateCalibrationOverlay(
             }
         },
     ) {
+        val density = androidx.compose.ui.platform.LocalDensity.current
+        val axisDash = remember(density) {
+            with(density) { PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx())) }
+        }
+        val outerRingStroke = remember(density) { Stroke(with(density) { 4.dp.toPx() }) }
+        val innerRingStroke = remember(density) { Stroke(with(density) { 2.dp.toPx() }) }
+        val crosshairCasingStroke = remember(density) { Stroke(with(density) { 2.8.dp.toPx() }) }
+        val crosshairLineStroke = remember(density) { Stroke(with(density) { 1.4.dp.toPx() }) }
         Canvas(Modifier.fillMaxSize()) {
             val c = Offset(center.x.toFloat(), center.y.toFloat())
             val h = Offset(handle.x.toFloat(), handle.y.toFloat())
@@ -297,7 +305,6 @@ fun PlateCalibrationOverlay(
                 val topLeft = Offset(c.x - majR, c.y - minR)
                 val ovalSize = Size(majR * 2f, minR * 2f)
                 rotate(screenAngleDegrees, c) {
-                    val dash = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx()))
                     val draggingPrimary = activeDragMode == PlateDragMode.HANDLE
                     val draggingMinor = activeDragMode == PlateDragMode.MINOR_HANDLE
                     if (draggingPrimary || draggingMinor) {
@@ -306,14 +313,14 @@ fun PlateCalibrationOverlay(
                             start = Offset(c.x - majR, c.y),
                             end = Offset(c.x + majR, c.y),
                             strokeWidth = if (draggingPrimary) 1.8.dp.toPx() else 1.dp.toPx(),
-                            pathEffect = dash,
+                            pathEffect = axisDash,
                         )
                         drawLine(
                             color = Color.White.copy(alpha = if (draggingMinor) 0.85f else 0.35f),
                             start = Offset(c.x, c.y - minR),
                             end = Offset(c.x, c.y + minR),
                             strokeWidth = if (draggingMinor) 1.8.dp.toPx() else 1.dp.toPx(),
-                            pathEffect = dash,
+                            pathEffect = axisDash,
                         )
                     } else if (supportsFullEllipse) {
                         // Subtle axis cues at rest so the user immediately sees what each handle controls.
@@ -322,22 +329,22 @@ fun PlateCalibrationOverlay(
                             start = Offset(c.x, c.y),
                             end = Offset(c.x + majR, c.y),
                             strokeWidth = 1.dp.toPx(),
-                            pathEffect = dash,
+                            pathEffect = axisDash,
                         )
                         drawLine(
                             color = Color.White.copy(alpha = 0.28f),
                             start = Offset(c.x, c.y),
                             end = Offset(c.x, c.y - minR),
                             strokeWidth = 1.dp.toPx(),
-                            pathEffect = dash,
+                            pathEffect = axisDash,
                         )
                     }
-                    drawOval(Color.Black.copy(alpha = 0.8f), topLeft, ovalSize, style = Stroke(4.dp.toPx()))
-                    drawOval(color, topLeft, ovalSize, style = Stroke(2.dp.toPx()))
+                    drawOval(Color.Black.copy(alpha = 0.8f), topLeft, ovalSize, style = outerRingStroke)
+                    drawOval(color, topLeft, ovalSize, style = innerRingStroke)
                 }
             } else {
-                drawCircle(Color.Black.copy(alpha = 0.8f), screenRadius.toFloat(), c, style = Stroke(4.dp.toPx()))
-                drawCircle(color, screenRadius.toFloat(), c, style = Stroke(2.dp.toPx()))
+                drawCircle(Color.Black.copy(alpha = 0.8f), screenRadius.toFloat(), c, style = outerRingStroke)
+                drawCircle(color, screenRadius.toFloat(), c, style = innerRingStroke)
             }
             // Primary handle (major axis + rotation): bold amber core
             val primaryScale = if (activeDragMode == PlateDragMode.HANDLE) 1.18f else 1.0f
@@ -358,18 +365,18 @@ fun PlateCalibrationOverlay(
             val tickOuter = 11.dp.toPx()
             val casing = 2.8.dp.toPx()
             val lineW = 1.4.dp.toPx()
-            drawCircle(Color.Black.copy(alpha = 0.8f), ringRadius, c, style = Stroke(casing))
-            drawCircle(Color.White, ringRadius, c, style = Stroke(lineW))
-            val ticks = listOf(
-                Offset(c.x - tickOuter, c.y) to Offset(c.x - tickInner, c.y),
-                Offset(c.x + tickInner, c.y) to Offset(c.x + tickOuter, c.y),
-                Offset(c.x, c.y - tickOuter) to Offset(c.x, c.y - tickInner),
-                Offset(c.x, c.y + tickInner) to Offset(c.x, c.y + tickOuter),
-            )
-            ticks.forEach { (start, end) ->
-                drawLine(Color.Black.copy(alpha = 0.8f), start, end, strokeWidth = casing, cap = StrokeCap.Round)
-                drawLine(Color.White, start, end, strokeWidth = lineW, cap = StrokeCap.Round)
-            }
+            val black80 = Color.Black.copy(alpha = 0.8f)
+            drawCircle(black80, ringRadius, c, style = crosshairCasingStroke)
+            drawCircle(Color.White, ringRadius, c, style = crosshairLineStroke)
+            // Left, right, top, bottom crosshair ticks (unrolled to avoid 4 Pair + List allocs/frame)
+            drawLine(black80, Offset(c.x - tickOuter, c.y), Offset(c.x - tickInner, c.y), strokeWidth = casing, cap = StrokeCap.Round)
+            drawLine(Color.White, Offset(c.x - tickOuter, c.y), Offset(c.x - tickInner, c.y), strokeWidth = lineW, cap = StrokeCap.Round)
+            drawLine(black80, Offset(c.x + tickInner, c.y), Offset(c.x + tickOuter, c.y), strokeWidth = casing, cap = StrokeCap.Round)
+            drawLine(Color.White, Offset(c.x + tickInner, c.y), Offset(c.x + tickOuter, c.y), strokeWidth = lineW, cap = StrokeCap.Round)
+            drawLine(black80, Offset(c.x, c.y - tickOuter), Offset(c.x, c.y - tickInner), strokeWidth = casing, cap = StrokeCap.Round)
+            drawLine(Color.White, Offset(c.x, c.y - tickOuter), Offset(c.x, c.y - tickInner), strokeWidth = lineW, cap = StrokeCap.Round)
+            drawLine(black80, Offset(c.x, c.y + tickInner), Offset(c.x, c.y + tickOuter), strokeWidth = casing, cap = StrokeCap.Round)
+            drawLine(Color.White, Offset(c.x, c.y + tickInner), Offset(c.x, c.y + tickOuter), strokeWidth = lineW, cap = StrokeCap.Round)
         }
     }
 }

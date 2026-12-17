@@ -58,4 +58,21 @@ class AthleteProfileHistoryTest {
         assertEquals(40L, page.first().id)
         assertEquals(21L, page.last().id)
     }
+
+    @Test
+    fun `merge includes angle families in ENCODER JUMP ANGLE ANGLE_V2 tie order`() {
+        val jump = AthleteHistoryPage(7, 100, "JUMP", 1, "Athlete")
+        val encoder = AthleteHistoryPage(7, 100, "ENCODER", 1, "Athlete")
+        val angleLegacy = AthleteHistoryPage(7, 100, "ANGLE", 1, "Athlete", exercise = "Flexión de cadera")
+        val angleV2 = AthleteHistoryPage(7, 100, "ANGLE_V2", 1, "Athlete", exercise = "Flexión de hombro")
+
+        val page = mergeAthleteHistory(
+            jumps = listOf(jump),
+            encoder = listOf(encoder),
+            limit = 4,
+            angles = listOf(angleV2, angleLegacy),
+        )
+
+        assertEquals(listOf("ENCODER", "JUMP", "ANGLE", "ANGLE_V2"), page.map { it.kind })
+    }
 }

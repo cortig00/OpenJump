@@ -125,6 +125,7 @@ fun LiveEncoderConfigSheet(
     var speakRomAlerts by remember { mutableStateOf(initial.speakRomAlerts) }
     var eccentricPauseCueSeconds by remember { mutableStateOf(initial.eccentricPauseCueSeconds) }
     var advancedMetricsMode by remember { mutableStateOf(initial.advancedMetricsMode) }
+    var recordVideo by remember { mutableStateOf(initial.recordVideo) }
 
     fun currentConfig(): LiveEncoderAlertConfig {
         val safeMax = targetMaxVelocity?.takeIf { maxV ->
@@ -146,6 +147,7 @@ fun LiveEncoderConfigSheet(
             speakRomAlerts = speakRomAlerts,
             eccentricPauseCueSeconds = eccentricPauseCueSeconds,
             advancedMetricsMode = advancedMetricsMode,
+            recordVideo = recordVideo,
         )
     }
 
@@ -169,6 +171,7 @@ fun LiveEncoderConfigSheet(
         speakRomAlerts = defaults.speakRomAlerts
         eccentricPauseCueSeconds = defaults.eccentricPauseCueSeconds
         advancedMetricsMode = defaults.advancedMetricsMode
+        recordVideo = defaults.recordVideo
         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         onApply(defaults)
     }
@@ -477,7 +480,7 @@ fun LiveEncoderConfigSheet(
                                     }
                                 }
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                                    items(velocityPresets) { preset ->
+                                    items(velocityPresets, key = { it?.toString() ?: "off" }) { preset ->
                                         val selected = targetMaxVelocity == null && (
                                             (preset == null && minVelocity == null) ||
                                                 (preset != null && minVelocity != null && abs(minVelocity!! - preset) < 0.005)
@@ -522,7 +525,7 @@ fun LiveEncoderConfigSheet(
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                 )
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                                    items(lossPresets) { preset ->
+                                    items(lossPresets, key = { it?.toString() ?: "off" }) { preset ->
                                         val selected = (preset == null && maxLoss == null) ||
                                             (preset != null && maxLoss != null && abs(maxLoss!! - preset) < 0.1)
                                         FilterChip(
@@ -681,6 +684,20 @@ fun LiveEncoderConfigSheet(
                         ConfigSectionHeading(stringResource(R.string.encoder_live_config_display_section))
 
                         ConfigGroupCard {
+                            ConfigToggleRow(
+                                icon = R.drawable.ic_videocam,
+                                title = stringResource(R.string.encoder_live_record_video_label),
+                                body = stringResource(R.string.encoder_live_record_video_body),
+                                checked = recordVideo,
+                                onCheckedChange = {
+                                    recordVideo = it
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    applyConfig()
+                                },
+                            )
+
+                            ConfigCardDivider()
+
                             // Smart hands-free auto-stop
                             Column(
                                 modifier = Modifier.padding(Spacing.md),

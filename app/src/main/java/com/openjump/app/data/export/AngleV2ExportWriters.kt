@@ -45,7 +45,10 @@ internal const val ANGLE_V2_MEASUREMENT_FAMILY = "angleV2"
  * marcas salen en su orden estable y con los grados derivados aunque el llamador entregue otro
  * orden.
  */
-internal fun angleV2Observations(analysis: ExportAngleV2Analysis): List<CsvObservation> {
+internal fun angleV2Observations(
+    analysis: ExportAngleV2Analysis,
+    athlete: ExportAthlete? = null,
+): List<CsvObservation> {
     fun row(
         type: String,
         key: String,
@@ -62,9 +65,9 @@ internal fun angleV2Observations(analysis: ExportAngleV2Analysis): List<CsvObser
         measurementId = analysis.id,
         dateTimeUtc = analysis.createdAtUtc,
         athleteId = analysis.athleteId,
-        athleteName = null,
-        athleteBirthDate = null,
-        athleteSex = null,
+        athleteName = athlete?.name,
+        athleteBirthDate = athlete?.birthDate,
+        athleteSex = athlete?.sex,
         testingSessionId = null,
         testingGroupName = null,
         protocolId = null,

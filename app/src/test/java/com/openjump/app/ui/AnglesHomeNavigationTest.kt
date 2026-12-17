@@ -168,7 +168,7 @@ class AnglesHomeNavigationTest {
     // --- entrada de Home --------------------------------------------------------------------------
 
     @Test
-    fun `home ofrece la entrada de angulos junto a saltos con el selector existente`() {
+    fun `home muestra saltos, fuerza y velocidad, y movilidad y tecnica en ese orden`() {
         val home = block(homeScreenSource, "fun HomeScreen(")
         assertTrue(
             "HomeScreen debe exponer la intención de ángulos",
@@ -178,10 +178,9 @@ class AnglesHomeNavigationTest {
         val jumpsEntry = body.indexOf("JumpEntry(onJumpsSelected)")
         val anglesEntry = body.indexOf("AnglesEntry(onAnglesSelected)")
         val encoderEntry = body.indexOf("EncoderEntry(onEncoderSelected)")
-        assertTrue("La entrada de ángulos debe existir", anglesEntry > 0)
         assertTrue(
-            "Ángulos va justo después de Saltos",
-            anglesEntry in (jumpsEntry + 1) until encoderEntry,
+            "El orden debe ser Saltos, Fuerza y velocidad, Movilidad y técnica",
+            jumpsEntry >= 0 && jumpsEntry < encoderEntry && encoderEntry < anglesEntry,
         )
         assertTrue(
             "La fila debe usar los textos nuevos",

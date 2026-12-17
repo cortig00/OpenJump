@@ -9,6 +9,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -20,6 +21,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -43,6 +45,7 @@ fun TrackingOverlay(
     onTargetSelected: (ImagePoint) -> Unit,
     modifier: Modifier = Modifier,
     trackedPerspective: PlanePerspectiveModel? = null,
+    showStatusLabel: Boolean = true,
 ) {
     val status = current?.result?.sample?.status
     // Phase-aware: READY (and other non-IDLE phases) must read as the phase,
@@ -117,22 +120,38 @@ fun TrackingOverlay(
                 }
             },
     ) {
-        androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
-            val validPoints = recent.mapNotNull { it.result.sample.point }.takeLast(60)
-            if (validPoints.size >= 2) {
-                val path = Path()
-                validPoints.forEachIndexed { index, point ->
-                    val mapped = mapper.videoToView(point)
-                    if (index == 0) path.moveTo(mapped.x.toFloat(), mapped.y.toFloat())
-                    else path.lineTo(mapped.x.toFloat(), mapped.y.toFloat())
-                }
-                drawPath(path, Color.Black.copy(alpha = 0.45f), style = Stroke(width = 5f, cap = StrokeCap.Round))
-                drawPath(path, color.copy(alpha = 0.78f), style = Stroke(width = 3f, cap = StrokeCap.Round))
+        val trailPath = remember { Path() }
+        val trailHaloStroke = remember { Stroke(width = 5f, cap = StrokeCap.Round) }
+        val trailMainStroke = remember { Stroke(width = 3f, cap = StrokeCap.Round) }
+        val referenceOvalStroke = remember { Stroke(width = 4f) }
+        val density = LocalDensity.current
+        val ellipseHaloStroke = remember(density) { Stroke(width = with(density) { 4.dp.toPx() }) }
+        val ellipseMainStroke = remember(density) { Stroke(width = with(density) { 2.dp.toPx() }) }
+        val roiRectStroke = remember { Stroke(width = 5f) }
+        val reticleHaloStroke = remember(density) { Stroke(width = with(density) { 3.dp.toPx() }) }
+        val reticleMainStroke = remember(density) { Stroke(width = with(density) { 1.5.dp.toPx() }) }
+        val mappedTrail = remember(recent, mapper) {
+            val pts = ArrayList<Offset>(minOf(recent.size, 60))
+            val start = (recent.size - 60).coerceAtLeast(0)
+            for (i in start until recent.size) {
+                recent[i].result.sample.point?.let { pts.add(mapper.videoToView(it).offset()) }
             }
-            validPoints.forEachIndexed { idx, point ->
-                val frac = (idx + 1).toFloat() / validPoints.size.coerceAtLeast(1)
-                val mapped = mapper.videoToView(point)
-                drawCircle(color.copy(alpha = 0.18f + 0.42f * frac), radius = 2.5f, center = mapped.offset())
+            pts
+        }
+        androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
+            val n = mappedTrail.size
+            if (n >= 2) {
+                trailPath.rewind()
+                trailPath.moveTo(mappedTrail[0].x, mappedTrail[0].y)
+                for (i in 1 until n) {
+                    trailPath.lineTo(mappedTrail[i].x, mappedTrail[i].y)
+                }
+                drawPath(trailPath, Color.Black.copy(alpha = 0.45f), style = trailHaloStroke)
+                drawPath(trailPath, color.copy(alpha = 0.78f), style = trailMainStroke)
+            }
+            for (i in 0 until n) {
+                val frac = (i + 1).toFloat() / n.coerceAtLeast(1)
+                drawCircle(color.copy(alpha = 0.18f + 0.42f * frac), radius = 2.5f, center = mappedTrail[i])
             }
 
             plateDetection?.let { plate ->
@@ -163,7 +182,7 @@ fun TrackingOverlay(
                         color = referenceColor,
                         topLeft = Offset(center.x - majorRadius, center.y - minorRadius),
                         size = Size(majorRadius * 2f, minorRadius * 2f),
-                        style = Stroke(width = 4f),
+                        style = referenceOvalStroke,
                     )
                 }
             }
@@ -195,8 +214,8 @@ fun TrackingOverlay(
                 rotate(angleDegrees, center) {
                     val topLeft = Offset(center.x - majorRadius, center.y - minorRadius)
                     val ovalSize = Size(majorRadius * 2f, minorRadius * 2f)
-                    drawOval(Color.Black.copy(alpha = 0.65f), topLeft, ovalSize, style = Stroke(width = 4.dp.toPx()))
-                    drawOval(color, topLeft, ovalSize, style = Stroke(width = 2.dp.toPx()))
+                    drawOval(Color.Black.copy(alpha = 0.65f), topLeft, ovalSize, style = ellipseHaloStroke)
+                    drawOval(color, topLeft, ovalSize, style = ellipseMainStroke)
                 }
             } else {
                 // Non-plate ROI rectangle stays prominent for manual A–B / arbitrary zones.
@@ -210,7 +229,7 @@ fun TrackingOverlay(
                             (bottomRight.x - topLeft.x).toFloat(),
                             (bottomRight.y - topLeft.y).toFloat(),
                         ),
-                        style = Stroke(width = 5f),
+                        style = roiRectStroke,
                     )
                 }
             }
@@ -226,22 +245,21 @@ fun TrackingOverlay(
                 val outerTick = 12.dp.toPx()
                 val casing = 3.dp.toPx()
                 val stroke = 1.5.dp.toPx()
-                drawCircle(Color.Black.copy(alpha = 0.78f), radius = ringRadius, center = mapped, style = Stroke(width = casing))
-                drawCircle(color, radius = ringRadius, center = mapped, style = Stroke(width = stroke))
-                val ticks = listOf(
-                    Offset(mapped.x - outerTick, mapped.y) to Offset(mapped.x - innerGap, mapped.y),
-                    Offset(mapped.x + innerGap, mapped.y) to Offset(mapped.x + outerTick, mapped.y),
-                    Offset(mapped.x, mapped.y - outerTick) to Offset(mapped.x, mapped.y - innerGap),
-                    Offset(mapped.x, mapped.y + innerGap) to Offset(mapped.x, mapped.y + outerTick),
-                )
-                ticks.forEach { (start, end) ->
-                    drawLine(Color.Black.copy(alpha = 0.78f), start, end, strokeWidth = casing, cap = StrokeCap.Round)
-                    drawLine(Color.White, start, end, strokeWidth = stroke, cap = StrokeCap.Round)
-                }
+                drawCircle(Color.Black.copy(alpha = 0.78f), radius = ringRadius, center = mapped, style = reticleHaloStroke)
+                drawCircle(color, radius = ringRadius, center = mapped, style = reticleMainStroke)
+                val haloColor = Color.Black.copy(alpha = 0.78f)
+                drawLine(haloColor, Offset(mapped.x - outerTick, mapped.y), Offset(mapped.x - innerGap, mapped.y), strokeWidth = casing, cap = StrokeCap.Round)
+                drawLine(Color.White, Offset(mapped.x - outerTick, mapped.y), Offset(mapped.x - innerGap, mapped.y), strokeWidth = stroke, cap = StrokeCap.Round)
+                drawLine(haloColor, Offset(mapped.x + innerGap, mapped.y), Offset(mapped.x + outerTick, mapped.y), strokeWidth = casing, cap = StrokeCap.Round)
+                drawLine(Color.White, Offset(mapped.x + innerGap, mapped.y), Offset(mapped.x + outerTick, mapped.y), strokeWidth = stroke, cap = StrokeCap.Round)
+                drawLine(haloColor, Offset(mapped.x, mapped.y - outerTick), Offset(mapped.x, mapped.y - innerGap), strokeWidth = casing, cap = StrokeCap.Round)
+                drawLine(Color.White, Offset(mapped.x, mapped.y - outerTick), Offset(mapped.x, mapped.y - innerGap), strokeWidth = stroke, cap = StrokeCap.Round)
+                drawLine(haloColor, Offset(mapped.x, mapped.y + innerGap), Offset(mapped.x, mapped.y + outerTick), strokeWidth = casing, cap = StrokeCap.Round)
+                drawLine(Color.White, Offset(mapped.x, mapped.y + innerGap), Offset(mapped.x, mapped.y + outerTick), strokeWidth = stroke, cap = StrokeCap.Round)
             }
         }
 
-        if (trackingPhase != TrackingPhase.IDLE) {
+        if (showStatusLabel && trackingPhase != TrackingPhase.IDLE) {
             Text(
                 text = statusLabel,
                 modifier = Modifier

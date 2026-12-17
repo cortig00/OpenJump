@@ -303,21 +303,25 @@ object WeightRulerMath {
         else -> 0
     }
 
+    private data class RulerFormatKey(val locale: Locale, val minDecimals: Int, val maxDecimals: Int)
+    private val formatCache = ThreadLocal.withInitial { HashMap<RulerFormatKey, NumberFormat>() }
+
+    private fun cachedFormat(locale: Locale, minDecimals: Int, maxDecimals: Int): NumberFormat =
+        formatCache.get()!!.getOrPut(RulerFormatKey(locale, minDecimals, maxDecimals)) {
+            NumberFormat.getNumberInstance(locale).apply {
+                isGroupingUsed = false
+                minimumFractionDigits = minDecimals
+                maximumFractionDigits = maxDecimals
+            }
+        }
+
     fun formatHeroNumber(value: Double, step: Double, locale: Locale): String {
         val decimals = heroDecimalsFor(step, value)
-        return NumberFormat.getNumberInstance(locale).apply {
-            isGroupingUsed = false
-            minimumFractionDigits = decimals
-            maximumFractionDigits = decimals
-        }.format(cleanDecimal(value))
+        return cachedFormat(locale, decimals, decimals).format(cleanDecimal(value))
     }
 
     fun formatCompactNumber(value: Double, locale: Locale): String =
-        NumberFormat.getNumberInstance(locale).apply {
-            isGroupingUsed = false
-            minimumFractionDigits = 0
-            maximumFractionDigits = 2
-        }.format(cleanDecimal(value))
+        cachedFormat(locale, 0, 2).format(cleanDecimal(value))
 
     fun isValidManualDisplay(value: Double?, allowZero: Boolean): Boolean =
         value != null && value.isFinite() && if (allowZero) value >= 0.0 else value > 0.0
@@ -1265,6 +1269,7 @@ fun HorizontalRulerPicker(
             items(
                 count = totalTicks,
                 key = { it },
+                contentType = { WeightRulerMath.tickKind(it, step, majorEvery) },
             ) { index ->
                 val kind = WeightRulerMath.tickKind(index, step, majorEvery)
                 val tickHeight = when (kind) {
@@ -1331,14 +1336,14 @@ fun HorizontalRulerPicker(
             modifier = Modifier.padding(top = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            val needlePath = remember { Path() }
             Canvas(modifier = Modifier.size(width = 12.dp, height = 7.dp)) {
-                val triangle = Path().apply {
-                    moveTo(0f, 0f)
-                    lineTo(size.width, 0f)
-                    lineTo(size.width / 2f, size.height)
-                    close()
-                }
-                drawPath(triangle, color = needleColor)
+                needlePath.reset()
+                needlePath.moveTo(0f, 0f)
+                needlePath.lineTo(size.width, 0f)
+                needlePath.lineTo(size.width / 2f, size.height)
+                needlePath.close()
+                drawPath(needlePath, color = needleColor)
             }
             Spacer(Modifier.height(3.dp))
             Box(

@@ -75,10 +75,8 @@ import com.openjump.app.tracking.VideoPresentationGeometry
 import com.openjump.app.ui.Formatting
 import com.openjump.app.ui.angles.AngleSourceZoomControls
 import com.openjump.app.ui.encoder.encoderToolButtonColors
-import com.openjump.app.ui.components.OpenJumpTopAppBar
 import com.openjump.app.tracking.TrackingStatus
 import com.openjump.app.ui.components.VideoPreparationOverlay
-import com.openjump.app.ui.components.VideoSourceInfoAction
 import com.openjump.app.ui.theme.OpenJumpTheme
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
@@ -107,6 +105,7 @@ internal fun EncoderReferenceScreen(
     val player by viewModel.player.collectAsStateWithLifecycle()
     val index by AppSession.frameIndex.collectAsStateWithLifecycle()
     val display by viewModel.displayState.collectAsStateWithLifecycle()
+    val playbackSpeed by viewModel.playbackSpeed.collectAsStateWithLifecycle()
     val plate by viewModel.plateDetectionState.collectAsStateWithLifecycle()
     val tracking by viewModel.trackingState.collectAsStateWithLifecycle()
     val trimDraft by viewModel.trimDraft.collectAsStateWithLifecycle()
@@ -278,7 +277,7 @@ internal fun EncoderReferenceScreen(
         jumpFitZoomMapper(geometry, viewport.width.toDouble(), viewport.height.toDouble(), fitZoomState)
     }
     val fitZoomControlsEnabled = !loading && !plate.isBusy && !tracking.isBusy && !abBusy &&
-        index != null && liveVideoUri != null && mapper != null && display.canMark &&
+        index != null && liveVideoUri != null && mapper != null && isJumpFitZoomFrameReady(display) &&
         precisionBitmap == null && abBitmap == null
     fun applyFitZoomGesture(centroid: ImagePoint, zoomChange: Double, panDx: Double, panDy: Double) {
         fitZoomState = jumpFitZoomStateAfterGesture(
@@ -529,60 +528,32 @@ internal fun EncoderReferenceScreen(
     )
     val showMoreOptionsAction = chosen && !plate.isBusy && !tracking.isBusy && !fourPointMode &&
         (reviewing || plate.acceptsAssistedTap || manualAB || tracking.phase == TrackingPhase.READY)
-    Scaffold(
-        topBar = {
-            OpenJumpTopAppBar(
-                title = stringResource(headerTitleRes),
-                subtitle = listOfNotNull(
-                    stringResource(draft.setup.exercise.titleResource()),
-                    athleteName,
-                    "$headerStepNumber/$headerStepTotal",
-                ).joinToString(" · "),
-                onNavigationClick = {
-                    viewModel.pausePlayback()
-                    when {
-                        !tracking.isBusy && preTrimRange != null && !chosen && trimStepCompleted -> {
-                            trimStepCompleted = false
-                        }
-                        !tracking.isBusy && preTrimRange != null && chosen && draft.calibration == null &&
-                            plate.phase in setOf(
-                                PlateDetectionPhase.ASSISTED_REQUIRED,
-                                PlateDetectionPhase.ASSISTED_FAILED,
-                                PlateDetectionPhase.REVIEW,
-                                PlateDetectionPhase.MANUAL,
-                            ) -> {
-                            pendingAutoDetectPlate = false
-                            fourPointMode = false
-                            fourPoints = emptyList()
-                            fourPointDegenerate = false
-                            reviewFineOpen = false
-                            chosen = false
-                            trimStepCompleted = false
-                            viewModel.resetPlateDetectionAutomation()
-                        }
-                        else -> onBack()
-                    }
-                },
-                navigationContentDescription = stringResource(R.string.common_back),
-                actions = {
-                    if (showMoreOptionsAction) {
-                        IconButton(
-                            onClick = { showMoreOptionsSheet = true },
-                            modifier = Modifier.size(48.dp).testTag("reference-more-options"),
-                        ) {
-                            MoreOptionsDotsIcon(
-                                contentDescription = stringResource(R.string.encoder_reference_more_options),
-                            )
-                        }
-                    }
-                    VideoSourceInfoAction(
-                        videoUri = liveVideoUri?.toString(),
-                        index = index,
-                    )
-                },
-            )
-        },
-    ) { padding ->
+    val handleBack: () -> Unit = {
+        viewModel.pausePlayback()
+        when {
+            !tracking.isBusy && preTrimRange != null && !chosen && trimStepCompleted -> {
+                trimStepCompleted = false
+            }
+            !tracking.isBusy && preTrimRange != null && chosen && draft.calibration == null &&
+                plate.phase in setOf(
+                    PlateDetectionPhase.ASSISTED_REQUIRED,
+                    PlateDetectionPhase.ASSISTED_FAILED,
+                    PlateDetectionPhase.REVIEW,
+                    PlateDetectionPhase.MANUAL,
+                ) -> {
+                pendingAutoDetectPlate = false
+                fourPointMode = false
+                fourPoints = emptyList()
+                fourPointDegenerate = false
+                reviewFineOpen = false
+                chosen = false
+                trimStepCompleted = false
+                viewModel.resetPlateDetectionAutomation()
+            }
+            else -> onBack()
+        }
+    }
+    Scaffold { padding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(padding)) {
             val wide = maxWidth > maxHeight || maxWidth >= 840.dp
             val paneWidth = (maxWidth * 0.42f).coerceIn(192.dp, 400.dp)
@@ -762,6 +733,7 @@ internal fun EncoderReferenceScreen(
                     compactCalibrationChrome = true,
                     fineExpanded = reviewFineOpen,
                     onFineExpandedChange = { reviewFineOpen = it },
+                    wrapContentHeight = !wide && trimStepActive,
                     onMoment = {
                         if (reviewing) viewModel.requestPlateTap()
                         else if (draft.calibration != null) {
@@ -850,6 +822,7 @@ internal fun EncoderReferenceScreen(
                                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                                     setShutterBackgroundColor(android.graphics.Color.BLACK)
                                     setKeepContentOnPlayerReset(true)
+                                    tag = findViewById<View>(Media3UiR.id.exo_content_frame)
                                     this.player = player
                                     val pv = this
                                     renderedView = pv
@@ -864,13 +837,17 @@ internal fun EncoderReferenceScreen(
                                 }
                             },
                             update = { pv ->
-                                val contentFrame = pv.findViewById<View>(Media3UiR.id.exo_content_frame)
+                                val contentFrame = (pv.tag as? View)
+                                    ?: pv.findViewById<View>(Media3UiR.id.exo_content_frame)?.also { pv.tag = it }
                                 val translation = mapper?.contentTranslation
+                                val desiredScale = mapper?.nativeScale?.toFloat() ?: 1f
+                                val desiredTx = translation?.x?.toFloat() ?: 0f
+                                val desiredTy = translation?.y?.toFloat() ?: 0f
                                 contentFrame?.apply {
-                                    scaleX = mapper?.nativeScale?.toFloat() ?: 1f
-                                    scaleY = mapper?.nativeScale?.toFloat() ?: 1f
-                                    translationX = translation?.x?.toFloat() ?: 0f
-                                    translationY = translation?.y?.toFloat() ?: 0f
+                                    if (scaleX != desiredScale) scaleX = desiredScale
+                                    if (scaleY != desiredScale) scaleY = desiredScale
+                                    if (translationX != desiredTx) translationX = desiredTx
+                                    if (translationY != desiredTy) translationY = desiredTy
                                 }
                                 if (pv.player !== player) { pv.player = player; pv.post { viewModel.refreshCurrentFrame() } }
                             },
@@ -929,6 +906,7 @@ internal fun EncoderReferenceScreen(
                                 current = current,
                                 recent = if (tracking.phase == TrackingPhase.PROCESSING) tracking.results.takeLast(45) else emptyList(),
                                 trackingPhase = tracking.phase,
+                                showStatusLabel = false, // The reference pane already describes each phase.
                                 // Once scale is confirmed the reference oval would compete with the
                                 // followed ROI: hide it and keep the ROI primary. Scale geometry
                                 // stays in the draft/technical details; no data change.
@@ -952,38 +930,100 @@ internal fun EncoderReferenceScreen(
                             )
                         }
                     }
-                    if (playheadOutsideActiveRange && !loading && precisionBitmap == null && abBitmap == null) {
-                        Surface(
-                            color = Color.Black.copy(alpha = 0.76f),
-                            shape = CircleShape,
+                    // Only show playback transport over the video while the user is actively
+                    // trimming (Step 1, or when they explicitly expand "Adjust trim" in READY).
+                    // Never show Play on collapsed READY, where it invites scrubbing an unanalyzed ROI.
+                    val showFloatingVideoTransport = index != null && !loading &&
+                        !plate.isBusy && !tracking.isBusy && !tracking.reanchoringStart &&
+                        precisionBitmap == null && abBitmap == null &&
+                        !reviewing && !fourPointMode && !manualAB &&
+                        !tracking.awaitingManualStartTap &&
+                        (trimStepActive || (tracking.phase == TrackingPhase.READY && effectiveReadyTrimExpanded))
+                    if (precisionBitmap == null && abBitmap == null) {
+                        Column(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
                                 .padding(Spacing.sm)
-                                .zIndex(2f)
-                                .testTag("reference-outside-range-badge"),
+                                .zIndex(3f),
+                            verticalArrangement = Arrangement.spacedBy(Spacing.xs),
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Box(
-                                    Modifier
-                                        .size(7.dp)
-                                        .background(OpenJumpTheme.colors.warning, CircleShape),
+                                ImmersiveBackButton(onClick = handleBack)
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color(0xFF141916).copy(alpha = 0.78f),
+                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.20f)),
+                                ) {
+                                    Text(
+                                        text = "$headerStepNumber/$headerStepTotal",
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    )
+                                }
+                                if (showMoreOptionsAction) {
+                                    Surface(
+                                        onClick = { showMoreOptionsSheet = true },
+                                        shape = CircleShape,
+                                        color = Color(0xFF141916).copy(alpha = 0.84f),
+                                        contentColor = Color.White,
+                                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("reference-more-options"),
+                                    ) {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            MoreOptionsDotsIcon(
+                                                contentDescription = stringResource(R.string.encoder_reference_more_options),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (showFloatingVideoTransport) {
+                                FloatingPlaybackSpeedDial(
+                                    speed = playbackSpeed,
+                                    enabled = !plate.isBusy && !tracking.isBusy && !tracking.reanchoringStart,
+                                    onSelectSpeed = viewModel::setPlaybackSpeed,
+                                    tag = "encoder-playback-speed",
                                 )
-                                Text(
-                                    text = stringResource(R.string.encoder_reference_outside_range),
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                )
+                            }
+                            if (playheadOutsideActiveRange && !loading) {
+                                Surface(
+                                    color = Color.Black.copy(alpha = 0.76f),
+                                    shape = CircleShape,
+                                    modifier = Modifier.testTag("reference-outside-range-badge"),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Box(
+                                            Modifier
+                                                .size(7.dp)
+                                                .background(OpenJumpTheme.colors.warning, CircleShape),
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.encoder_reference_outside_range),
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                     if (index != null && liveVideoUri != null && !loading && !tracking.isBusy &&
                         precisionBitmap == null && abBitmap == null
                     ) {
+                        val viewportWidthDp = with(LocalDensity.current) { viewport.width.toDp() }
+                        val verticalZoom = viewportWidthDp > 0.dp && viewportWidthDp < 360.dp
                         AngleSourceZoomControls(
                             zoom = fitZoomState.zoom,
                             enabled = fitZoomControlsEnabled,
@@ -992,6 +1032,7 @@ internal fun EncoderReferenceScreen(
                             onZoomOut = { stepFitZoom(-JUMP_FIT_ZOOM_STEP) },
                             onZoomIn = { stepFitZoom(JUMP_FIT_ZOOM_STEP) },
                             onReset = { fitZoomState = CropViewportState() },
+                            vertical = verticalZoom,
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
                                 .padding(Spacing.sm)
@@ -1049,15 +1090,6 @@ internal fun EncoderReferenceScreen(
                                 .padding(Spacing.md).semantics { liveRegion = LiveRegionMode.Polite },
                         )
                     }
-                    // Only show playback transport over the video while the user is actively
-                    // trimming (Step 1, or when they explicitly expand "Adjust trim" in READY).
-                    // Never show Play on collapsed READY, where it invites scrubbing an unanalyzed ROI.
-                    val showFloatingVideoTransport = index != null && !loading &&
-                        !plate.isBusy && !tracking.isBusy && !tracking.reanchoringStart &&
-                        precisionBitmap == null && abBitmap == null &&
-                        !reviewing && !fourPointMode && !manualAB &&
-                        !tracking.awaitingManualStartTap &&
-                        (trimStepActive || (tracking.phase == TrackingPhase.READY && effectiveReadyTrimExpanded))
                     if (showFloatingVideoTransport) {
                         FloatingVideoTransportOverlay(
                             isPlaying = display.isPlaying,
@@ -1067,6 +1099,7 @@ internal fun EncoderReferenceScreen(
                             onNextFrame = { viewModel.stepFrames(1) },
                             fps = index?.detectedFps?.takeIf { it > 0 }?.toDouble(),
                             onStepFrames = viewModel::stepFrames,
+                            jumpPrecision = true,
                             containerTag = "reference-video-transport",
                             playTag = "reference-video-play",
                             modifier = Modifier
@@ -1101,7 +1134,11 @@ internal fun EncoderReferenceScreen(
                 pane(Modifier.width(paneWidth).fillMaxHeight())
             } else Column(Modifier.fillMaxSize()) {
                 video(Modifier.weight(1f).fillMaxWidth())
-                pane(Modifier.fillMaxWidth().height(paneHeight))
+                pane(
+                    Modifier
+                        .fillMaxWidth()
+                        .then(if (trimStepActive) Modifier.heightIn(max = paneHeight) else Modifier.height(paneHeight)),
+                )
             }
             if (showMoreOptionsSheet && showMoreOptionsAction) {
                 ModalBottomSheet(
@@ -1411,6 +1448,7 @@ internal fun EncoderReferencePane(
     compactCalibrationChrome: Boolean = false,
     fineExpanded: Boolean? = null,
     onFineExpandedChange: ((Boolean) -> Unit)? = null,
+    wrapContentHeight: Boolean = false,
     trimTimeline: @Composable (range: EncoderTrackingRange, allowDragStart: Boolean, allowDragEnd: Boolean) -> Unit = { _, _, _ -> },
 ) {
     val review = plate.phase == PlateDetectionPhase.REVIEW
@@ -1435,7 +1473,7 @@ internal fun EncoderReferencePane(
         .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm).testTag("reference-pane")) {
         // Only the primary action is pinned. Even the summary may scroll on a compact side pane.
         Column(
-            modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()),
+            modifier = Modifier.weight(1f, fill = !wrapContentHeight).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(Spacing.sm),
         ) {
             if (showStepHeading) {
@@ -2363,41 +2401,59 @@ private fun EncoderTrimSection(
     Column(
         modifier = Modifier.fillMaxWidth().testTag(sectionTestTag),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
     ) {
-        Box(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(
-                modifier = Modifier.align(Alignment.Center),
+                modifier = Modifier.weight(1f),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = Formatting.usToClock(range.startPtsUs),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary,
+                Surface(
+                    onClick = { onJumpToFrame(range.startFrameIndex) },
+                    enabled = editable,
+                    shape = ShapeTokens.small,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier
-                        .clickable(enabled = editable) { onJumpToFrame(range.startFrameIndex) }
                         .semantics { contentDescription = "$startA11y · ${Formatting.usToClock(range.startPtsUs)}" }
-                        .padding(horizontal = 4.dp, vertical = 4.dp)
                         .testTag("reference-range-jump-start"),
-                )
+                ) {
+                    Text(
+                        text = Formatting.usToClock(range.startPtsUs),
+                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
                 Text(
                     text = "→",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Text(
-                    text = Formatting.usToClock(range.endPtsUs),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary,
+                Surface(
+                    onClick = { onJumpToFrame(range.endFrameIndex) },
+                    enabled = editable,
+                    shape = ShapeTokens.small,
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
                     modifier = Modifier
-                        .clickable(enabled = editable) { onJumpToFrame(range.endFrameIndex) }
                         .semantics { contentDescription = "$endA11y · ${Formatting.usToClock(range.endPtsUs)}" }
-                        .padding(horizontal = 4.dp, vertical = 4.dp)
                         .testTag("reference-range-jump-end"),
-                )
+                ) {
+                    Text(
+                        text = Formatting.usToClock(range.endPtsUs),
+                        style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
                 Text(
                     text = "·",
                     style = MaterialTheme.typography.labelMedium,
@@ -2405,9 +2461,11 @@ private fun EncoderTrimSection(
                 )
                 Text(
                     text = Formatting.usToClockMs(range.durationUs),
-                    style = MaterialTheme.typography.labelLarge,
+                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .semantics { contentDescription = durationA11y }
                         .testTag("reference-range-duration"),
@@ -2419,7 +2477,6 @@ private fun EncoderTrimSection(
                     enabled = editable,
                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                     modifier = Modifier
-                        .align(Alignment.CenterEnd)
                         .heightIn(min = 36.dp)
                         .testTag("reference-range-done"),
                 ) {
@@ -2429,19 +2486,43 @@ private fun EncoderTrimSection(
                         maxLines = 1,
                     )
                 }
+            } else if (canReset) {
+                TextButton(
+                    onClick = onClear,
+                    enabled = editable,
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.heightIn(min = 36.dp).testTag(clearTestTag),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_refresh),
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = stringResource(R.string.encoder_reference_range_reset),
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                    )
+                }
             }
         }
         trimTimeline(range, allowDragStart, allowDragEnd)
-        FlowRow(
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(Spacing.xs, Alignment.CenterHorizontally),
-            verticalArrangement = Arrangement.Center,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            TextButton(
+            FilledTonalButton(
                 onClick = onSetStart,
                 enabled = canSetStart && !reanchoringStart,
+                colors = encoderToolButtonColors(),
                 contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs),
-                modifier = Modifier.heightIn(min = 48.dp).testTag(setStartTestTag),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag(setStartTestTag),
             ) {
                 if (reanchoringStart) {
                     CircularProgressIndicator(
@@ -2456,11 +2537,15 @@ private fun EncoderTrimSection(
                     )
                 }
             }
-            TextButton(
+            FilledTonalButton(
                 onClick = onSetEnd,
                 enabled = canSetEnd && !reanchoringStart,
+                colors = encoderToolButtonColors(),
                 contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs),
-                modifier = Modifier.heightIn(min = 48.dp).testTag(setEndTestTag),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag(setEndTestTag),
             ) {
                 Text(
                     text = "${stringResource(R.string.encoder_reference_range_set_end)} ⇥",
@@ -2468,19 +2553,19 @@ private fun EncoderTrimSection(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            if (canReset) {
-                TextButton(
-                    onClick = onClear,
-                    enabled = editable,
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
-                    contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs),
-                    modifier = Modifier.heightIn(min = 48.dp).testTag(clearTestTag),
-                ) {
-                    Text(
-                        text = stringResource(R.string.encoder_reference_range_reset),
-                        maxLines = 1,
-                    )
-                }
+        }
+        if (onDone != null && canReset) {
+            TextButton(
+                onClick = onClear,
+                enabled = editable,
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                contentPadding = PaddingValues(horizontal = Spacing.sm, vertical = Spacing.xs),
+                modifier = Modifier.heightIn(min = 40.dp).testTag(clearTestTag),
+            ) {
+                Text(
+                    text = stringResource(R.string.encoder_reference_range_reset),
+                    maxLines = 1,
+                )
             }
         }
     }

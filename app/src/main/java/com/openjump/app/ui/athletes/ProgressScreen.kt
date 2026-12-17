@@ -60,6 +60,7 @@ import com.openjump.app.data.ProgressPoint
 import com.openjump.app.data.ProgressSeries
 import com.openjump.app.data.PROGRESS_POINT_LIMIT
 import com.openjump.app.data.progressXPositions
+import com.openjump.app.data.progressVariability
 import com.openjump.app.data.encoderSeriesRepresentatives
 import com.openjump.app.encoder.EncoderExercise
 import com.openjump.app.protocol.MeasurementSide
@@ -302,6 +303,8 @@ private fun ProgressContent(
     val units = LocalUnitSystem.current
     val locale = currentAppLocale()
     fun display(value: Double): String = MeasurementFormatting.format(value, quantity, units, locale, decimals = 2)
+    // Variability of exactly the plotted window (never the full history or the all-time PR).
+    val variability = remember(points) { progressVariability(points) }
     val change = if (points.size > 1 && points.first().dateTime != points.last().dateTime)
         points.last().value - points.first().value else null
     LazyColumn(contentPadding = PaddingValues(Spacing.screenHorizontal, Spacing.md),
@@ -318,6 +321,22 @@ private fun ProgressContent(
                         val signed = if (change > 0) "+$absolute" else if (change < 0) "−$absolute" else absolute
                         SummaryValue(stringResource(R.string.progress_change_shown), signed)
                     }
+                    val coefficient = variability?.coefficientOfVariationPercent
+                    Text(
+                        if (coefficient != null) {
+                            stringResource(
+                                R.string.progress_variability,
+                                MeasurementFormatting.format(
+                                    coefficient, MeasurementQuantity.PERCENT, units, locale,
+                                ),
+                                points.size,
+                            )
+                        } else {
+                            stringResource(R.string.progress_variability_n, points.size)
+                        },
+                        style = OpenJumpTypes.Secondary,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
@@ -372,17 +391,20 @@ private fun ProgressChart(points: List<ProgressPoint>, quantity: MeasurementQuan
     selected: Int, bestIndex: Int, onSelect: (Int) -> Unit) {
     val units = LocalUnitSystem.current
     val locale = currentAppLocale()
-    val values = points.map { MeasurementFormatting.toDisplay(it.value, quantity, units) }
-    val min = values.minOrNull() ?: return
-    val max = values.maxOrNull() ?: return
+    val values = remember(points, quantity, units) {
+        points.map { MeasurementFormatting.toDisplay(it.value, quantity, units) }
+    }
+    val min = remember(values) { values.minOrNull() } ?: return
+    val max = remember(values) { values.maxOrNull() } ?: return
     val span = (max - min).takeIf { it > 0.0 } ?: 1.0
-    val xs = progressXPositions(points.map { it.dateTime })
+    val xs = remember(points) { progressXPositions(points.map { it.dateTime }) }
     val unit = MeasurementFormatting.unit(quantity, units).symbol
     val summary = stringResource(R.string.progress_chart_description, points.size,
         MeasurementFormatting.format(points.first().value, quantity, units, locale, decimals = 2),
         MeasurementFormatting.format(points.last().value, quantity, units, locale, decimals = 2))
     val color = MaterialTheme.colorScheme.primary
     val accent = MaterialTheme.colorScheme.tertiary
+    val chartPath = remember { Path() }
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.width(66.dp).height(190.dp), verticalArrangement = Arrangement.SpaceBetween) {
@@ -403,17 +425,21 @@ private fun ProgressChart(points: List<ProgressPoint>, quantity: MeasurementQuan
                 val width = (size.width - 2 * left).coerceAtLeast(1f)
                 val top = 12.dp.toPx()
                 val height = (size.height - 2 * top).coerceAtLeast(1f)
-                val offsets = values.mapIndexed { i, v -> Offset(left + xs[i] * width,
-                    top + ((max - v) / span * height).toFloat().let { if (max == min) height / 2 else it }) }
-                val path = Path()
-                offsets.forEachIndexed { i, p -> if (i == 0) path.moveTo(p.x, p.y) else path.lineTo(p.x, p.y) }
-                if (offsets.size > 1) drawPath(path, color, style = Stroke(width = 2.dp.toPx()))
-                offsets.forEachIndexed { i, p ->
-                    drawCircle(if (i == bestIndex) accent else color, if (i == selected) 6.dp.toPx() else 3.dp.toPx(), p)
+                chartPath.reset()
+                for (i in values.indices) {
+                    val px = left + xs[i] * width
+                    val py = top + if (max == min) height / 2f else ((max - values[i]) / span * height).toFloat()
+                    if (i == 0) chartPath.moveTo(px, py) else chartPath.lineTo(px, py)
+                }
+                if (values.size > 1) drawPath(chartPath, color, style = Stroke(width = 2.dp.toPx()))
+                for (i in values.indices) {
+                    val px = left + xs[i] * width
+                    val py = top + if (max == min) height / 2f else ((max - values[i]) / span * height).toFloat()
+                    drawCircle(if (i == bestIndex) accent else color, if (i == selected) 6.dp.toPx() else 3.dp.toPx(), Offset(px, py))
                 }
             }
         }
-        val dateFormat = DateTimeFormatter.ofLocalizedDate(FormatStyle.SHORT).withLocale(locale)
+        val dateFormat = remember(locale) { DateTimeFormatter.ofLocalizedDate(FormatStyle.SHORT).withLocale(locale) }
         fun label(time: Long): String = Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault()).toLocalDate().format(dateFormat)
         Row(Modifier.fillMaxWidth().padding(start = 66.dp), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(label(points.first().dateTime), style = OpenJumpTypes.Label)

@@ -33,7 +33,7 @@ object LiveVbtMetrics {
         if (!loadKg.isFinite() || loadKg < 0.0) return null
         val validBw = bodyWeightKg?.takeIf { it.isFinite() && it > 0.0 }
         val mass = when (exercise) {
-            EncoderExercise.PULL_UP -> if (validBw != null) validBw + loadKg else loadKg
+            EncoderExercise.PULL_UP -> if (validBw != null) validBw + loadKg else return null
             else -> loadKg
         }
         return mass.takeIf { it.isFinite() && it > 0.0 }

@@ -9,13 +9,24 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.MirrorMode
 import androidx.camera.core.Preview
 import androidx.camera.core.SessionConfig
+import androidx.camera.core.SurfaceOrientedMeteringPointFactory
+import androidx.camera.core.SurfaceRequest
+import androidx.camera.core.UseCase
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.FileOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.openjump.app.encoder.EncoderAnalysis
@@ -28,6 +39,7 @@ import com.openjump.app.encoder.LiveEncoderEngine
 import com.openjump.app.encoder.LiveEncoderFrameUpdate
 import com.openjump.app.encoder.LiveEncoderRep
 import com.openjump.app.encoder.LiveMovementPhase
+import com.openjump.app.encoder.LiveRecordedVideoAligner
 import com.openjump.app.encoder.MetricCalibrator
 import com.openjump.app.encoder.PlateDetection
 import com.openjump.app.encoder.PlateDetectionOutcome
@@ -43,20 +55,26 @@ import com.openjump.app.ui.encoder.LiveBarPathSnapshot
 import com.openjump.app.ui.selector.fitPlateEllipseFromBoundaryPoints
 import com.openjump.app.video.MediaCodecYPlaneExtractor
 import com.openjump.app.video.TrackingDeviceProfile
+import com.openjump.app.video.VideoFrameIndex
+import com.openjump.app.video.VideoFrameIndexer
+import java.io.File
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal data class AspectCropRect(
     val left: Int,
@@ -83,7 +101,8 @@ internal object LiveAspectCrop {
         if (cropWidth <= 16 || cropHeight <= 16 || previewOrientedWidth <= 0 || previewOrientedHeight <= 0) {
             return AspectCropRect(cropLeft, cropTop, cropWidth, cropHeight)
         }
-        val swaps = (((rotationDegrees % 360) + 360) % 360) in setOf(90, 270)
+        val rot = ((rotationDegrees % 360) + 360) % 360
+        val swaps = rot == 90 || rot == 270
         val analysisOrientedW = if (swaps) cropHeight else cropWidth
         val analysisOrientedH = if (swaps) cropWidth else cropHeight
         val analysisAspect = analysisOrientedW.toDouble() / analysisOrientedH.toDouble()
@@ -191,7 +210,16 @@ data class LiveEncoderStreamState(
     val bottomPauseElapsedSec: Double? = null,
     /** Live X–Y barbell path when LIVE_AND_SUMMARY mode is selected (Phase B). */
     val liveBarPath: LiveBarPathSnapshot? = null,
+    val isRecordingVideo: Boolean = false,
+    val videoRecordingUnavailable: Boolean = false,
     val errorMessage: String? = null,
+)
+
+/** High-frequency 30–60 Hz tracking overlay state collected only by the Canvas overlay leaf. */
+data class LiveTrackingOverlayState(
+    val trackingStatus: TrackingStatus? = null,
+    val currentCenter: ImagePoint? = null,
+    val recentTrail: List<ImagePoint> = emptyList(),
 )
 
 data class LiveCompletedSetResult(
@@ -201,6 +229,8 @@ data class LiveCompletedSetResult(
     val liveReps: List<LiveEncoderRep>,
     val observedFps: Double,
     val isFreePoint: Boolean = false,
+    val recordedVideoFile: File? = null,
+    val recordedVideoIndex: VideoFrameIndex? = null,
 )
 
 /**
@@ -220,9 +250,14 @@ class LiveEncoderCameraController(
     private val onAutoStopRequested: () -> Unit = {},
     private val onEccentricPauseCue: () -> Unit = {},
 ) {
-    val previewView: PreviewView = PreviewView(context).apply {
-        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-        scaleType = PreviewView.ScaleType.FIT_CENTER
+    private val _surfaceRequest = MutableStateFlow<SurfaceRequest?>(null)
+    val surfaceRequest: StateFlow<SurfaceRequest?> = _surfaceRequest.asStateFlow()
+
+    @Volatile
+    private var currentDisplayRotation: Int? = null
+
+    fun updateDisplayRotation(rotation: Int?) {
+        currentDisplayRotation = rotation
     }
 
     private val mainExecutor: Executor = ContextCompat.getMainExecutor(context)
@@ -236,6 +271,9 @@ class LiveEncoderCameraController(
     private val _state = MutableStateFlow(LiveEncoderStreamState())
     val state: StateFlow<LiveEncoderStreamState> = _state.asStateFlow()
 
+    private val _trackingOverlayState = MutableStateFlow(LiveTrackingOverlayState())
+    val trackingOverlayState: StateFlow<LiveTrackingOverlayState> = _trackingOverlayState.asStateFlow()
+
     /**
      * Serializes active `tracker` and `engine` frame execution against stop/reset/unbind.
      * Lock ordering invariant: ALWAYS acquire [trackingExecutionLock] before [stateLock].
@@ -247,12 +285,22 @@ class LiveEncoderCameraController(
     private var boundCamera: Camera? = null
     private var boundPreview: Preview? = null
     private var boundAnalysis: ImageAnalysis? = null
+    private var boundRecorder: Recorder? = null
+    private var boundVideoCapture: VideoCapture<Recorder>? = null
+    private var lastBoundRecordVideo: Boolean = false
+    private var activeRecording: Recording? = null
+    private var activeRecordingFile: File? = null
+    private var recordingFinalizedDeferred: CompletableDeferred<Boolean>? = null
+    private var recordingStartSensorTsUs: Long? = null
+    @Volatile
+    private var lastAnalyzedSensorTsUs: Long = -1L
 
     private var activeLensFacing: Int = CameraSelector.LENS_FACING_BACK
     private var plateDiameterCm: Double = 45.0
     private var activeExercise: EncoderExercise = EncoderExercise.BENCH_PRESS
     private var alertConfig: LiveEncoderAlertConfig = LiveEncoderAlertConfig()
     private var rowScratch: ByteArray? = null
+    private var yOutputScratch: ByteArray? = null
 
     private var lastIdleExtractUs: Long = 0L
     private var lastLumaSampleUs: Long = 0L
@@ -306,6 +354,9 @@ class LiveEncoderCameraController(
                 this.lastTrackingTimestampUs = -1L
                 this.lastLumaSampleUs = 0L
                 this.trailBuffer.clear()
+                this.recordingStartSensorTsUs = null
+                _trackingOverlayState.value = LiveTrackingOverlayState()
+                cleanupCompletedVideoFileLocked()
                 val preservedMode = _state.value.calibrationMode
                 _state.value = LiveEncoderStreamState(
                     stage = LiveEncoderStage.BINDING,
@@ -349,14 +400,20 @@ class LiveEncoderCameraController(
         boundCamera = null
         boundPreview = null
         boundAnalysis = null
+        boundRecorder = null
+        boundVideoCapture = null
+        _surfaceRequest.value = null
 
         val selector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
         val hasLens = runCatching { cameraProvider.hasCamera(selector) }.getOrDefault(false)
         val effectiveSelector = if (hasLens) selector else CameraSelector.DEFAULT_BACK_CAMERA
         val effectiveLens = if (hasLens) lensFacing else CameraSelector.LENS_FACING_BACK
+        val wantVideo: Boolean
         synchronized(stateLock) {
             if (activeGeneration != expectedGen) return
             activeLensFacing = effectiveLens
+            wantVideo = alertConfig.recordVideo
+            lastBoundRecordVideo = wantVideo
         }
 
         val previewSelector = ResolutionSelector.Builder()
@@ -366,7 +423,7 @@ class LiveEncoderCameraController(
             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
             .setResolutionStrategy(
                 ResolutionStrategy(
-                    Size(640, 360),
+                    Size(maxTrackingDim, (maxTrackingDim * 9) / 16),
                     ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
                 ),
             )
@@ -375,7 +432,11 @@ class LiveEncoderCameraController(
         val preview = Preview.Builder()
             .setResolutionSelector(previewSelector)
             .build()
-            .also { it.surfaceProvider = previewView.surfaceProvider }
+            .also { p ->
+                p.setSurfaceProvider(mainExecutor) { request ->
+                    _surfaceRequest.value = request
+                }
+            }
 
         val analysis = ImageAnalysis.Builder()
             .setResolutionSelector(analysisSelector)
@@ -384,21 +445,76 @@ class LiveEncoderCameraController(
             .build()
             .also { it.setAnalyzer(analyzerExecutor, ::analyzeImage) }
 
-        val negotiatedRange = negotiateBestFpsRange(cameraProvider, effectiveSelector, preview, analysis)
-        var camera: Camera? = if (negotiatedRange != null) {
-            runCatching {
-                val config = SessionConfig(listOf(preview, analysis), null, emptyList(), negotiatedRange)
-                cameraProvider.bindToLifecycle(owner, effectiveSelector, config)
-            }.getOrNull()
-        } else {
-            null
+        var candidateRecorder: Recorder? = null
+        var candidateVideoCapture: VideoCapture<Recorder>? = null
+        if (wantVideo) {
+            val qualitySelector = QualitySelector.fromOrderedList(
+                listOf(Quality.HD, Quality.SD),
+                FallbackStrategy.lowerQualityOrHigherThan(Quality.SD),
+            )
+            candidateRecorder = Recorder.Builder()
+                .setQualitySelector(qualitySelector)
+                .build()
+            candidateVideoCapture = VideoCapture.Builder(candidateRecorder)
+                .setMirrorMode(MirrorMode.MIRROR_MODE_ON_FRONT_ONLY)
+                .build()
+        }
+
+        var camera: Camera? = null
+        var negotiatedRange: Range<Int>? = null
+        var activeRecorder: Recorder? = null
+        var activeVideoCapture: VideoCapture<Recorder>? = null
+        var videoUnavailable = false
+
+        if (candidateRecorder != null && candidateVideoCapture != null) {
+            val threeUseCases: List<UseCase> = listOf(preview, analysis, candidateVideoCapture)
+            val threeRange = negotiateBestFpsRange(cameraProvider, effectiveSelector, threeUseCases)
+            camera = if (threeRange != null) {
+                runCatching {
+                    val config = SessionConfig(threeUseCases, null, emptyList(), threeRange)
+                    cameraProvider.bindToLifecycle(owner, effectiveSelector, config)
+                }.getOrNull()
+            } else {
+                null
+            }
+            if (camera != null) {
+                negotiatedRange = threeRange
+                activeRecorder = candidateRecorder
+                activeVideoCapture = candidateVideoCapture
+            } else {
+                camera = runCatching {
+                    cameraProvider.unbindAll()
+                    cameraProvider.bindToLifecycle(owner, effectiveSelector, preview, analysis, candidateVideoCapture)
+                }.getOrNull()
+                if (camera != null) {
+                    activeRecorder = candidateRecorder
+                    activeVideoCapture = candidateVideoCapture
+                } else {
+                    videoUnavailable = true
+                }
+            }
         }
 
         if (camera == null) {
-            camera = runCatching {
-                cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(owner, effectiveSelector, preview, analysis)
-            }.getOrNull()
+            val twoUseCases: List<UseCase> = listOf(preview, analysis)
+            val twoRange = negotiateBestFpsRange(cameraProvider, effectiveSelector, twoUseCases)
+            camera = if (twoRange != null) {
+                runCatching {
+                    cameraProvider.unbindAll()
+                    val config = SessionConfig(twoUseCases, null, emptyList(), twoRange)
+                    cameraProvider.bindToLifecycle(owner, effectiveSelector, config)
+                }.getOrNull()
+            } else {
+                null
+            }
+            if (camera != null) {
+                negotiatedRange = twoRange
+            } else {
+                camera = runCatching {
+                    cameraProvider.unbindAll()
+                    cameraProvider.bindToLifecycle(owner, effectiveSelector, preview, analysis)
+                }.getOrNull()
+            }
         }
 
         if (camera == null) {
@@ -407,6 +523,8 @@ class LiveEncoderCameraController(
                     _state.value = _state.value.copy(
                         stage = LiveEncoderStage.ERROR,
                         lensFacing = effectiveLens,
+                        isRecordingVideo = false,
+                        videoRecordingUnavailable = videoUnavailable,
                         errorMessage = "camera_bind_failed",
                     )
                 }
@@ -417,21 +535,34 @@ class LiveEncoderCameraController(
         boundCamera = camera
         boundPreview = preview
         boundAnalysis = analysis
+        boundRecorder = activeRecorder
+        boundVideoCapture = activeVideoCapture
 
         val hasFlash = effectiveLens == CameraSelector.LENS_FACING_BACK &&
             runCatching { camera.cameraInfo.hasFlashUnit() }.getOrDefault(false)
 
+        val lockedPlate: LivePlateCalibrationState?
+        val lockedW: Int
+        val lockedH: Int
         synchronized(stateLock) {
             if (activeGeneration != expectedGen) return
+            lockedPlate = activePlate
+            lockedW = _state.value.frameWidth
+            lockedH = _state.value.frameHeight
             _state.value = _state.value.copy(
-                stage = LiveEncoderStage.CALIBRATING,
+                stage = if (lockedPlate != null) LiveEncoderStage.READY else LiveEncoderStage.CALIBRATING,
                 lensFacing = effectiveLens,
                 targetFps = negotiatedRange?.upper ?: 30,
                 focusLocked = false,
                 hasFlashUnit = hasFlash,
                 torchEnabled = false,
+                isRecordingVideo = false,
+                videoRecordingUnavailable = videoUnavailable,
                 errorMessage = null,
             )
+        }
+        if (lockedPlate != null && lockedW > 1 && lockedH > 1) {
+            lockFocusOnFramePoint(lockedPlate.center, lockedW, lockedH)
         }
     }
 
@@ -439,8 +570,7 @@ class LiveEncoderCameraController(
     private fun negotiateBestFpsRange(
         cameraProvider: ProcessCameraProvider,
         selector: CameraSelector,
-        preview: Preview,
-        analysis: ImageAnalysis,
+        useCases: List<UseCase>,
     ): Range<Int>? {
         val info = runCatching { cameraProvider.getCameraInfo(selector) }.getOrNull() ?: return null
         // Prefer 30-60 adaptive range first so bright gyms run 60 fps while dim gyms can lengthen
@@ -448,7 +578,7 @@ class LiveEncoderCameraController(
         val preferred = listOf(Range(30, 60), Range(60, 60), Range(30, 30))
         for (range in preferred) {
             val supported = runCatching {
-                val cfg = SessionConfig(listOf(preview, analysis), null, emptyList(), range)
+                val cfg = SessionConfig(useCases, null, emptyList(), range)
                 info.isSessionConfigSupported(cfg) && info.getSupportedFrameRateRanges(cfg).contains(range)
             }.getOrDefault(false)
             if (supported) return range
@@ -469,20 +599,24 @@ class LiveEncoderCameraController(
         mainExecutor.execute {
             if (disposed.get()) return@execute
             val cam = boundCamera ?: return@execute
-            val vw = previewView.width.toFloat()
-            val vh = previewView.height.toFloat()
-            if (vw <= 1f || vh <= 1f) return@execute
-
-            val scale = min(vw / frameWidth.toFloat(), vh / frameHeight.toFloat())
-            val contentW = frameWidth * scale
-            val contentH = frameHeight * scale
-            val left = (vw - contentW) * 0.5f
-            val top = (vh - contentH) * 0.5f
-            val screenX = left + (framePoint.x.toFloat() / (frameWidth - 1f)) * contentW
-            val screenY = top + (framePoint.y.toFloat() / (frameHeight - 1f)) * contentH
-
+            val activePreview = boundPreview
             val started = runCatching {
-                val meteringPoint = previewView.meteringPointFactory.createPoint(screenX, screenY)
+                val meteringFactory = if (activePreview != null) {
+                    SurfaceOrientedMeteringPointFactory(
+                        frameWidth.toFloat(),
+                        frameHeight.toFloat(),
+                        activePreview,
+                    )
+                } else {
+                    SurfaceOrientedMeteringPointFactory(
+                        frameWidth.toFloat(),
+                        frameHeight.toFloat(),
+                    )
+                }
+                val meteringPoint = meteringFactory.createPoint(
+                    framePoint.x.toFloat().coerceIn(0f, (frameWidth - 1).toFloat()),
+                    framePoint.y.toFloat().coerceIn(0f, (frameHeight - 1).toFloat()),
+                )
                 val flags = if (afOnly) {
                     FocusMeteringAction.FLAG_AF
                 } else {
@@ -527,6 +661,32 @@ class LiveEncoderCameraController(
         synchronized(stateLock) {
             alertConfig = updated
             engine?.updateAlertConfig(updated)
+        }
+    }
+
+    /** Rebinds CameraX use cases seamlessly when toggling [recordVideo] while idle. */
+    fun setVideoRecordingEnabled(owner: LifecycleOwner, enabled: Boolean) {
+        val camProvider: ProcessCameraProvider?
+        val lens: Int
+        val gen: Long
+        synchronized(stateLock) {
+            alertConfig = alertConfig.copy(recordVideo = enabled)
+            if (disposed.get() || isTrackingActive || _state.value.stage == LiveEncoderStage.SUMMARY) return
+            if (lastBoundRecordVideo == enabled && (boundRecorder != null || !enabled)) return
+            camProvider = provider
+            lens = activeLensFacing
+            gen = activeGeneration
+        }
+        if (camProvider != null) {
+            mainExecutor.execute {
+                if (disposed.get()) return@execute
+                val stillValid = synchronized(stateLock) {
+                    !isTrackingActive && activeGeneration == gen && _state.value.stage != LiveEncoderStage.SUMMARY
+                }
+                if (stillValid) {
+                    bindCamera(owner, camProvider, lens, gen)
+                }
+            }
         }
     }
 
@@ -858,11 +1018,16 @@ class LiveEncoderCameraController(
         val lockPlate: LivePlateCalibrationState
         val lockW: Int
         val lockH: Int
+        val rec: Recorder?
+        val vidCap: VideoCapture<Recorder>?
+        val wantRecordVideo: Boolean
+        val startedGen: Long
         synchronized(trackingExecutionLock) {
             synchronized(stateLock) {
                 val plate = activePlate ?: return false
                 if (!LiveEncoderEngine.isCalibrationUsable(plate.calibration)) return false
-                activeGeneration++
+                cleanupCompletedVideoFileLocked()
+                startedGen = ++activeGeneration
                 trailBuffer.clear()
                 lastTrackingTimestampUs = -1L
                 lastReacquireAttemptUs = 0L
@@ -878,6 +1043,7 @@ class LiveEncoderCameraController(
                         config = PyramidalKltMotionTracker.Config(
                             targetEllipse = null,
                             enableCircularReanchor = false,
+                            emitFeaturePoints = false,
                         ),
                     )
                 } else {
@@ -886,6 +1052,7 @@ class LiveEncoderCameraController(
                             targetEllipse = plate.ellipseTarget,
                             enableCircularReanchor = true,
                             reanchorIntervalFrames = 2,
+                            emitFeaturePoints = false,
                         ),
                     )
                 }
@@ -903,31 +1070,45 @@ class LiveEncoderCameraController(
                 autoRecenterOnStart = recenterAfterCountdown && !plate.isFreePoint
                 isTrackingActive = true
 
+                rec = boundRecorder
+                vidCap = boundVideoCapture
+                wantRecordVideo = alertConfig.recordVideo
+
                 lockPlate = plate
                 lockW = _state.value.frameWidth
                 lockH = _state.value.frameHeight
 
-                _state.value = _state.value.copy(
-                    stage = LiveEncoderStage.TRACKING,
+                _trackingOverlayState.value = LiveTrackingOverlayState(
                     trackingStatus = TrackingStatus.TRACKING,
                     currentCenter = plate.center,
                     recentTrail = emptyList(),
+                )
+                _state.value = _state.value.copy(
+                    stage = LiveEncoderStage.TRACKING,
+                    trackingStatus = TrackingStatus.TRACKING,
+                    currentCenter = null,
+                    recentTrail = emptyList(),
                     phase = LiveMovementPhase.IDLE,
-                    currentVelocityMps = 0.0,
+                    currentVelocityMps = null,
                     repetitions = emptyList(),
                     bestMcvMps = null,
                     latestVelocityLossPercent = null,
                     autoStopCountdownSec = null,
                     bottomPauseElapsedSec = null,
                     liveBarPath = null,
+                    isRecordingVideo = false,
                     detectingPlate = false,
                     detectionMessage = null,
                 )
             }
         }
         // Freeze ImageAnalysis target rotation to the current display rotation for the whole set.
-        previewView.display?.rotation?.let { rot ->
+        currentDisplayRotation?.let { rot ->
             runCatching { boundAnalysis?.targetRotation = rot }
+            runCatching { vidCap?.targetRotation = rot }
+        }
+        if (wantRecordVideo && rec != null && vidCap != null) {
+            startConcurrentRecordingLockedOut(rec, startedGen)
         }
         if (!_state.value.focusLocked) {
             lockFocusOnFramePoint(lockPlate.center, lockW, lockH)
@@ -935,10 +1116,74 @@ class LiveEncoderCameraController(
         return true
     }
 
+    private fun startConcurrentRecordingLockedOut(recorder: Recorder, expectedGen: Long) {
+        val outDir = File(context.cacheDir, LIVE_RECORDINGS_DIR).apply { mkdirs() }
+        val file = File(outDir, "live_${System.currentTimeMillis()}.mp4")
+        val deferred = CompletableDeferred<Boolean>()
+        val startSensorTs = AtomicLong(-1L)
+        val startedRecording = runCatching {
+            val pending = recorder.prepareRecording(context, FileOutputOptions.Builder(file).build())
+            pending.start(mainExecutor) { event ->
+                when (event) {
+                    is VideoRecordEvent.Start -> {
+                        startSensorTs.compareAndSet(-1L, lastAnalyzedSensorTsUs)
+                        synchronized(stateLock) {
+                            if (activeGeneration == expectedGen && isTrackingActive) {
+                                _state.value = _state.value.copy(isRecordingVideo = true)
+                            }
+                        }
+                    }
+
+                    is VideoRecordEvent.Finalize -> {
+                        val ok = event.error == VideoRecordEvent.Finalize.ERROR_NONE &&
+                            file.isFile && file.length() > 0L
+                        synchronized(stateLock) {
+                            if (activeGeneration == expectedGen) {
+                                _state.value = _state.value.copy(isRecordingVideo = false)
+                            }
+                        }
+                        deferred.complete(ok)
+                    }
+                }
+            }
+        }.getOrNull()
+
+        if (startedRecording == null) {
+            runCatching { file.delete() }
+            deferred.complete(false)
+            return
+        }
+
+        val obsoleteNow: Boolean
+        synchronized(stateLock) {
+            obsoleteNow = activeGeneration != expectedGen || !isTrackingActive || disposed.get()
+            if (!obsoleteNow) {
+                activeRecording = startedRecording
+                activeRecordingFile = file
+                recordingFinalizedDeferred = deferred
+                recordingStartSensorTsUs = startSensorTs.get().takeIf { it >= 0L }
+                // Capture start sensor ref via holder callback on finalize/stop as well
+                recordingStartSensorAtomic = startSensorTs
+            }
+        }
+        if (obsoleteNow) {
+            runCatching { startedRecording.stop() }
+            runCatching { startedRecording.close() }
+        }
+    }
+
+    private var recordingStartSensorAtomic: AtomicLong? = null
+
     private data class DetachedTrackingSnapshot(
         val stopGeneration: Long,
         val engine: LiveEncoderEngine?,
         val plate: LivePlateCalibrationState?,
+        val trackingWidth: Int,
+        val trackingHeight: Int,
+        val recording: Recording?,
+        val recordingFile: File?,
+        val recordingDeferred: CompletableDeferred<Boolean>?,
+        val startSensorTsAtomic: AtomicLong?,
     )
 
     private fun detachActiveTrackingForStop(): DetachedTrackingSnapshot? {
@@ -952,12 +1197,34 @@ class LiveEncoderCameraController(
                 pendingAutoDetect = false
                 val activeEngine = engine
                 val plate = activePlate
+                val tw = trackerWidth
+                val th = trackerHeight
+                val rec = activeRecording
+                val recFile = activeRecordingFile
+                val recDef = recordingFinalizedDeferred
+                val startAtom = recordingStartSensorAtomic
+                activeRecording = null
+                activeRecordingFile = null
+                recordingFinalizedDeferred = null
+                recordingStartSensorTsUs = null
+                recordingStartSensorAtomic = null
                 tracker?.reset()
                 tracker = null
                 trackerWidth = 0
                 trackerHeight = 0
                 engine = null
-                return DetachedTrackingSnapshot(stopGen, activeEngine, plate)
+                _trackingOverlayState.value = LiveTrackingOverlayState()
+                return DetachedTrackingSnapshot(
+                    stopGeneration = stopGen,
+                    engine = activeEngine,
+                    plate = plate,
+                    trackingWidth = tw,
+                    trackingHeight = th,
+                    recording = rec,
+                    recordingFile = recFile,
+                    recordingDeferred = recDef,
+                    startSensorTsAtomic = startAtom,
+                )
             }
         }
     }
@@ -965,58 +1232,153 @@ class LiveEncoderCameraController(
     private fun buildCompletedResult(
         detached: DetachedTrackingSnapshot,
         setup: EncoderSetup,
+        recordingFinalizedOk: Boolean = false,
     ): LiveCompletedSetResult? {
         val activeEngine = detached.engine ?: return null
         val plate = detached.plate ?: return null
+        val snapshotTracking = activeEngine.snapshotTracking()
+        val liveReps = activeEngine.repetitions
+
+        var alignedFile: File? = null
+        var alignedIndex: VideoFrameIndex? = null
+        var finalCalibration = plate.calibration
+        var finalTracking = snapshotTracking
+        var finalAnalysis: EncoderAnalysis? = null
+
+        val candidateFile = detached.recordingFile
+        if (recordingFinalizedOk && candidateFile != null && candidateFile.isFile && candidateFile.length() > 0L) {
+            val videoIndex = runCatching { VideoFrameIndexer.indexFromPath(candidateFile.absolutePath) }.getOrNull()
+            val startSensorTs = detached.startSensorTsAtomic?.get()?.takeIf { it >= 0L }
+            val aligned = if (videoIndex != null) {
+                LiveRecordedVideoAligner.align(
+                    calibration = plate.calibration,
+                    tracking = snapshotTracking,
+                    trackingWidth = detached.trackingWidth,
+                    trackingHeight = detached.trackingHeight,
+                    videoIndex = videoIndex,
+                    recordingStartSensorTsUs = startSensorTs,
+                )
+            } else {
+                null
+            }
+            if (videoIndex != null && aligned != null) {
+                val alignedAnalysis = activeEngine.buildFinalAnalysisFromAligned(
+                    setup = setup,
+                    alignedCalibration = aligned.calibration,
+                    alignedTracking = aligned.tracking,
+                )
+                if (alignedAnalysis != null) {
+                    alignedFile = candidateFile
+                    alignedIndex = videoIndex
+                    finalCalibration = aligned.calibration
+                    finalTracking = aligned.tracking
+                    finalAnalysis = alignedAnalysis
+                }
+            }
+        }
+
+        if (alignedFile == null && candidateFile != null) {
+            runCatching { candidateFile.delete() }
+        }
+        val effectiveAnalysis = finalAnalysis ?: activeEngine.buildFinalAnalysis(setup)
+        val hasAnyReps = liveReps.isNotEmpty() || (effectiveAnalysis?.repetitions?.isNotEmpty() == true)
+        if (!hasAnyReps && alignedFile != null) {
+            runCatching { alignedFile.delete() }
+            alignedFile = null
+            alignedIndex = null
+        }
+
         return LiveCompletedSetResult(
-            calibration = plate.calibration,
-            tracking = activeEngine.snapshotTracking(),
-            analysis = activeEngine.buildFinalAnalysis(setup),
-            liveReps = activeEngine.repetitions,
+            calibration = finalCalibration,
+            tracking = finalTracking,
+            analysis = effectiveAnalysis,
+            liveReps = liveReps,
             observedFps = activeEngine.observedFps,
             isFreePoint = plate.isFreePoint,
+            recordedVideoFile = alignedFile,
+            recordedVideoIndex = alignedIndex,
         )
     }
 
     private fun publishCompletedSet(stopGen: Long, result: LiveCompletedSetResult?): LiveCompletedSetResult? {
         synchronized(stateLock) {
-            if (activeGeneration != stopGen || disposed.get()) return null
-            lastCompletedSet = result
+            if (activeGeneration != stopGen || disposed.get()) {
+                result?.recordedVideoFile?.let { file -> runCatching { file.delete() } }
+                return null
+            }
             val hasReps = result != null &&
                 (result.liveReps.isNotEmpty() || (result.analysis?.repetitions?.isNotEmpty() == true))
+            val sanitizedResult = if (hasReps) {
+                result
+            } else {
+                result?.recordedVideoFile?.let { file -> runCatching { file.delete() } }
+                result?.copy(recordedVideoFile = null, recordedVideoIndex = null)
+            }
+            lastCompletedSet = sanitizedResult
+            _trackingOverlayState.value = LiveTrackingOverlayState()
             _state.value = _state.value.copy(
                 stage = if (hasReps) LiveEncoderStage.SUMMARY else LiveEncoderStage.READY,
                 phase = LiveMovementPhase.IDLE,
                 currentVelocityMps = null,
+                currentCenter = if (!hasReps) activePlate?.center else null,
                 recentTrail = emptyList(),
                 autoStopCountdownSec = null,
                 bottomPauseElapsedSec = null,
                 liveBarPath = null,
+                isRecordingVideo = false,
             )
-            return result
+            return sanitizedResult
         }
     }
 
     /** Stops the live set synchronously (prefer [stopLiveSetAsync] from UI callers). */
     fun stopLiveSet(setup: EncoderSetup): LiveCompletedSetResult? {
         val detached = detachActiveTrackingForStop() ?: return synchronized(stateLock) { lastCompletedSet }
-        val result = buildCompletedResult(detached, setup)
+        detached.recording?.let { rec ->
+            runCatching { rec.stop() }
+            runCatching { rec.close() }
+        }
+        val result = buildCompletedResult(detached, setup, recordingFinalizedOk = false)
         return publishCompletedSet(detached.stopGeneration, result)
     }
 
     /**
-     * Detaches real-time tracking immediately on the caller thread, then runs canonical smoothing,
-     * segmentation, and idle-margin trimming on [Dispatchers.Default] so the UI never stutters.
+     * Detaches real-time tracking immediately on the caller thread, waits briefly for any active
+     * MP4 recording to finalize, aligns timestamps/coordinates, and runs canonical smoothing,
+     * segmentation, and idle-margin trimming on background dispatchers so the UI never stutters.
      */
     suspend fun stopLiveSetAsync(setup: EncoderSetup): LiveCompletedSetResult? {
         val detached = detachActiveTrackingForStop() ?: return synchronized(stateLock) { lastCompletedSet }
-        val result = withContext(Dispatchers.Default) {
-            buildCompletedResult(detached, setup)
+        detached.recording?.let { rec -> runCatching { rec.stop() } }
+        val result = withContext(Dispatchers.IO) {
+            val finalizedOk = if (detached.recordingDeferred != null) {
+                withTimeoutOrNull(RECORDING_FINALIZE_TIMEOUT_MS) {
+                    detached.recordingDeferred.await()
+                } == true
+            } else {
+                false
+            }
+            runCatching { detached.recording?.close() }
+            buildCompletedResult(detached, setup, recordingFinalizedOk = finalizedOk)
         }
         return publishCompletedSet(detached.stopGeneration, result)
     }
 
     fun currentCompletedSet(): LiveCompletedSetResult? = synchronized(stateLock) { lastCompletedSet }
+
+    /** Transfers ownership of the completed temporary MP4 file so later resets do not delete it. */
+    fun consumeCompletedVideoFile(): File? = synchronized(stateLock) {
+        val current = lastCompletedSet ?: return@synchronized null
+        val file = current.recordedVideoFile ?: return@synchronized null
+        lastCompletedSet = current.copy(recordedVideoFile = null)
+        file
+    }
+
+    private fun cleanupCompletedVideoFileLocked() {
+        val current = lastCompletedSet ?: return
+        current.recordedVideoFile?.let { file -> runCatching { file.delete() } }
+        lastCompletedSet = current.copy(recordedVideoFile = null, recordedVideoIndex = null)
+    }
 
     /**
      * Removes one outlier repetition directly from the completed Summary snapshot (Feature #5),
@@ -1086,8 +1448,10 @@ class LiveEncoderCameraController(
                 trackerWidth = 0
                 trackerHeight = 0
                 engine = null
+                cleanupCompletedVideoFileLocked()
                 lastCompletedSet = null
                 trailBuffer.clear()
+                _trackingOverlayState.value = LiveTrackingOverlayState()
                 _state.value = _state.value.copy(
                     stage = if (activePlate != null) LiveEncoderStage.READY else LiveEncoderStage.CALIBRATING,
                     trackingStatus = null,
@@ -1098,6 +1462,7 @@ class LiveEncoderCameraController(
                     repetitions = emptyList(),
                     bestMcvMps = null,
                     latestVelocityLossPercent = null,
+                    isRecordingVideo = false,
                     detectingPlate = false,
                 )
             }
@@ -1105,6 +1470,8 @@ class LiveEncoderCameraController(
     }
 
     fun unbind() {
+        val recToStop: Recording?
+        val fileToDelete: File?
         synchronized(trackingExecutionLock) {
             synchronized(stateLock) {
                 activeGeneration++
@@ -1112,18 +1479,36 @@ class LiveEncoderCameraController(
                 needsTrackerInit = false
                 pendingTapPoint = null
                 pendingAutoDetect = false
+                recToStop = activeRecording
+                fileToDelete = activeRecordingFile
+                activeRecording = null
+                activeRecordingFile = null
+                recordingFinalizedDeferred?.complete(false)
+                recordingFinalizedDeferred = null
+                recordingStartSensorTsUs = null
+                recordingStartSensorAtomic = null
                 tracker?.reset()
                 tracker = null
                 trackerWidth = 0
                 trackerHeight = 0
                 engine = null
-                _state.value = _state.value.copy(torchEnabled = false, detectingPlate = false)
+                cleanupCompletedVideoFileLocked()
+                _trackingOverlayState.value = LiveTrackingOverlayState()
+                _state.value = _state.value.copy(torchEnabled = false, detectingPlate = false, isRecordingVideo = false)
             }
         }
+        recToStop?.let { rec ->
+            runCatching { rec.stop() }
+            runCatching { rec.close() }
+        }
+        fileToDelete?.let { f -> runCatching { f.delete() } }
         runCatching { boundCamera?.cameraControl?.enableTorch(false) }
         boundCamera = null
         boundPreview = null
         boundAnalysis = null
+        boundRecorder = null
+        boundVideoCapture = null
+        _surfaceRequest.value = null
         runCatching { provider?.unbindAll() }
     }
 
@@ -1132,6 +1517,7 @@ class LiveEncoderCameraController(
         unbind()
         provider = null
         runCatching { analyzerExecutor.shutdownNow() }
+        runCatching { File(context.cacheDir, LIVE_RECORDINGS_DIR).deleteRecursively() }
     }
 
     private fun previewOrientedSize(): Pair<Int, Int>? {
@@ -1145,6 +1531,7 @@ class LiveEncoderCameraController(
         try {
             if (disposed.get()) return
             val tsUs = imageProxy.imageInfo.timestamp / 1_000L
+            lastAnalyzedSensorTsUs = tsUs
             val trackingNow: Boolean
             val hasPendingCalib: Boolean
             val needDimensions: Boolean
@@ -1183,6 +1570,8 @@ class LiveEncoderCameraController(
 
             val neededRow = (alignedCrop.width - 1) * yPlane.pixelStride + 1
             val scratch = rowScratch?.takeIf { it.size >= neededRow } ?: ByteArray(neededRow).also { rowScratch = it }
+            // Both idle calibration and active tracking consume `gray` synchronously inside
+            // analyzeImage() without retaining references across frames, so reuse yOutputScratch always.
             val gray = MediaCodecYPlaneExtractor.extractFromByteBuffer(
                 buffer = yPlane.buffer,
                 rowStride = yPlane.rowStride,
@@ -1194,8 +1583,11 @@ class LiveEncoderCameraController(
                 rotationDegrees = rotDeg,
                 maximumDimension = maxTrackingDim,
                 rowScratch = scratch,
+                outputScratch = yOutputScratch,
                 mirrorHorizontal = mirrorX,
-            )
+            ).also {
+                yOutputScratch = it.pixels
+            }
 
             if (!trackingNow) {
                 lastIdleExtractUs = tsUs
@@ -1434,24 +1826,44 @@ class LiveEncoderCameraController(
 
             update = activeEngine.processFrame(tsUs, trackingResult)
 
-            // Publish strictly under stateLock + generation guard so stopLiveSet can never be overwritten.
+            // Publish 60Hz overlay coordinates only to the Canvas host so root UI stays quiet.
+            _trackingOverlayState.value = LiveTrackingOverlayState(
+                trackingStatus = update.trackingStatus,
+                currentCenter = currentPt,
+                recentTrail = trailBuffer.toList(),
+            )
+
+            // Publish low-frequency telemetry strictly under stateLock + generation guard so root HUD
+            // recomposes only when integer FPS, phase, reps, or countdowns actually change.
+            val roundedFps = update.observedFps.roundToInt().toDouble()
+            val roundedPauseSec = update.bottomPauseElapsedSec?.let { (it * 10.0).roundToInt() / 10.0 }
             synchronized(stateLock) {
                 if (!isTrackingActive || activeGeneration != expectedGen) return
-                _state.value = _state.value.copy(
-                    stage = LiveEncoderStage.TRACKING,
-                    observedFps = update.observedFps,
-                    trackingStatus = update.trackingStatus,
-                    currentCenter = currentPt,
-                    recentTrail = trailBuffer.toList(),
-                    phase = update.phase,
-                    currentVelocityMps = update.currentVelocityMps,
-                    repetitions = update.repetitions,
-                    bestMcvMps = update.bestMcvMps,
-                    latestVelocityLossPercent = update.latestVelocityLossPercent,
-                    autoStopCountdownSec = update.autoStopCountdownSec,
-                    bottomPauseElapsedSec = update.bottomPauseElapsedSec,
-                    liveBarPath = update.liveBarPath,
-                )
+                val cur = _state.value
+                if (cur.stage != LiveEncoderStage.TRACKING ||
+                    cur.observedFps != roundedFps ||
+                    cur.trackingStatus != update.trackingStatus ||
+                    cur.phase != update.phase ||
+                    cur.repetitions != update.repetitions ||
+                    cur.bestMcvMps != update.bestMcvMps ||
+                    cur.latestVelocityLossPercent != update.latestVelocityLossPercent ||
+                    cur.autoStopCountdownSec != update.autoStopCountdownSec ||
+                    cur.bottomPauseElapsedSec != roundedPauseSec ||
+                    cur.liveBarPath !== update.liveBarPath
+                ) {
+                    _state.value = cur.copy(
+                        stage = LiveEncoderStage.TRACKING,
+                        observedFps = roundedFps,
+                        trackingStatus = update.trackingStatus,
+                        phase = update.phase,
+                        repetitions = update.repetitions,
+                        bestMcvMps = update.bestMcvMps,
+                        latestVelocityLossPercent = update.latestVelocityLossPercent,
+                        autoStopCountdownSec = update.autoStopCountdownSec,
+                        bottomPauseElapsedSec = roundedPauseSec,
+                        liveBarPath = update.liveBarPath,
+                    )
+                }
             }
         }
 
@@ -1582,5 +1994,10 @@ class LiveEncoderCameraController(
             isAutoDetected = true,
             obliqueWarning = !detection.autoCalibrationAccepted,
         )
+    }
+
+    private companion object {
+        const val LIVE_RECORDINGS_DIR = "live-encoder-recordings"
+        const val RECORDING_FINALIZE_TIMEOUT_MS = 4_000L
     }
 }

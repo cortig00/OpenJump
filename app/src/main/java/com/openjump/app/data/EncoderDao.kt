@@ -15,8 +15,14 @@ interface EncoderDao {
     @Insert
     suspend fun insertSamples(samples: List<EncoderSampleEntity>)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTrace(trace: EncoderSessionTraceEntity)
+
     @Insert
     suspend fun insertRepetition(repetition: EncoderRepetitionEntity): Long
+
+    @Insert
+    suspend fun insertRepetitions(repetitions: List<EncoderRepetitionEntity>): List<Long>
 
     @Insert
     suspend fun insertMetrics(metrics: List<EncoderRepMetricEntity>)
@@ -80,12 +86,7 @@ interface EncoderDao {
     ): Boolean {
         if (encoderSessionId(sessionId) == null) return false
         deleteRepetitionsForSession(sessionId)
-        repetitions.forEach { child ->
-            val repetitionId = insertRepetition(child.repetition.copy(id = 0, sessionId = sessionId))
-            if (child.metrics.isNotEmpty()) {
-                insertMetrics(child.metrics.map { it.copy(repetitionId = repetitionId) })
-            }
-        }
+        insertRepetitionsAndMetrics(sessionId, repetitions)
         return updateRepetitionSummary(sessionId, totalRepetitions, validRepetitions, bestMcv, setVelocityLoss) == 1
     }
 
@@ -156,18 +157,51 @@ interface EncoderDao {
         }
         val sessionId = insertSession(record.session)
         check(sessionId != -1L) { "The encoder session could not be inserted." }
-        if (record.samples.isNotEmpty()) insertSamples(record.samples.map { it.copy(sessionId = sessionId) })
-        record.repetitions.forEach { child ->
-            val repetitionId = insertRepetition(child.repetition.copy(sessionId = sessionId))
-            if (child.metrics.isNotEmpty()) insertMetrics(child.metrics.map { it.copy(repetitionId = repetitionId) })
+        if (record.samples.isNotEmpty()) {
+            insertTrace(EncoderTraceCodec.encode(sessionId, record.samples))
         }
+        insertRepetitionsAndMetrics(sessionId, record.repetitions)
         record.session.testingSessionId?.let { testingId -> autoCompleteTestingSession(testingId) }
         return sessionId
     }
 
+    private suspend fun insertRepetitionsAndMetrics(
+        sessionId: Long,
+        repetitions: List<PersistableEncoderRepetition>,
+    ) {
+        if (repetitions.isEmpty()) return
+        val repetitionIds = insertRepetitions(
+            repetitions.map { it.repetition.copy(id = 0, sessionId = sessionId) },
+        )
+        val allMetrics = ArrayList<EncoderRepMetricEntity>()
+        repetitions.forEachIndexed { index, child ->
+            val repetitionId = repetitionIds[index]
+            child.metrics.forEach { metric -> allMetrics.add(metric.copy(repetitionId = repetitionId)) }
+        }
+        if (allMetrics.isNotEmpty()) insertMetrics(allMetrics)
+    }
+
     @Transaction
     @Query("SELECT * FROM encoder_sessions WHERE id = :sessionId LIMIT 1")
-    suspend fun sessionWithData(sessionId: Long): EncoderSessionWithData?
+    suspend fun sessionSummaryWithRepetitions(sessionId: Long): EncoderSessionSummaryWithRepetitions?
+
+    @Query("SELECT * FROM encoder_samples WHERE sessionId = :sessionId ORDER BY ordinal")
+    suspend fun samplesForSession(sessionId: Long): List<EncoderSampleEntity>
+
+    @Query("SELECT * FROM encoder_session_traces WHERE sessionId = :sessionId LIMIT 1")
+    suspend fun traceForSession(sessionId: Long): EncoderSessionTraceEntity?
+
+    @Transaction
+    suspend fun sessionWithData(sessionId: Long): EncoderSessionWithData? {
+        val summary = sessionSummaryWithRepetitions(sessionId) ?: return null
+        val samples = traceForSession(sessionId)?.let(EncoderTraceCodec::decode)
+            ?: samplesForSession(sessionId)
+        return EncoderSessionWithData(
+            session = summary.session,
+            samples = samples,
+            repetitions = summary.repetitions,
+        )
+    }
 
     @Query("SELECT testingSessionId FROM encoder_sessions WHERE id = :sessionId LIMIT 1")
     suspend fun testingSessionIdForEncoderSession(sessionId: Long): Long?
@@ -201,14 +235,17 @@ interface EncoderDao {
         return deleted
     }
 
+    @Query("SELECT EXISTS(SELECT 1 FROM encoder_sessions)")
+    fun hasAnySessions(): Flow<Boolean>
+
     @Query(
         """
         SELECT s.id, s.dateTime, s.athleteId, a.displayName AS athleteName,
                s.exercise, s.loadKg, s.validRepetitions, s.bestMcv,
-               s.notes IS NOT NULL AS hasNotes
+               s.notes IS NOT NULL AS hasNotes, COALESCE(TRIM(s.videoUri), '') <> '' AS hasVideo
         FROM encoder_sessions AS s
         LEFT JOIN athletes AS a ON a.id = s.athleteId
-        ORDER BY s.dateTime DESC
+        ORDER BY s.dateTime DESC, s.id DESC
         LIMIT 5
         """,
     )
@@ -219,11 +256,11 @@ interface EncoderDao {
         """
         SELECT s.id, s.dateTime, s.athleteId, a.displayName AS athleteName,
                s.exercise, s.loadKg, s.validRepetitions, s.bestMcv,
-               s.notes IS NOT NULL AS hasNotes
+               s.notes IS NOT NULL AS hasNotes, COALESCE(TRIM(s.videoUri), '') <> '' AS hasVideo
         FROM encoder_sessions AS s
         LEFT JOIN athletes AS a ON a.id = s.athleteId
         WHERE s.athleteId = :athleteId
-        ORDER BY s.dateTime DESC
+        ORDER BY s.dateTime DESC, s.id DESC
         LIMIT 5
         """,
     )
@@ -233,10 +270,10 @@ interface EncoderDao {
         """
         SELECT s.id, s.dateTime, s.athleteId, a.displayName AS athleteName,
                s.exercise, s.loadKg, s.validRepetitions, s.bestMcv,
-               s.notes IS NOT NULL AS hasNotes
+               s.notes IS NOT NULL AS hasNotes, COALESCE(TRIM(s.videoUri), '') <> '' AS hasVideo
         FROM encoder_sessions AS s
         LEFT JOIN athletes AS a ON a.id = s.athleteId
-        ORDER BY s.dateTime DESC
+        ORDER BY s.dateTime DESC, s.id DESC
         """,
     )
     fun history(): Flow<List<RecentEncoderSession>>
@@ -248,7 +285,7 @@ interface EncoderDao {
                ath.displayName AS athleteName, NULL AS protocolId, NULL AS side,
                NULL AS primaryMetricKey, NULL AS primaryMetricValue, NULL AS primaryMetricUnit,
                s.exercise, s.loadKg, s.validRepetitions, s.bestMcv,
-               s.notes IS NOT NULL AS hasNotes
+               s.notes IS NOT NULL AS hasNotes, COALESCE(TRIM(s.videoUri), '') <> '' AS hasVideo
         FROM encoder_sessions AS s
         LEFT JOIN athletes AS ath ON ath.id = s.athleteId
         WHERE ((:unassignedOnly = 1 AND s.athleteId IS NULL)
@@ -258,16 +295,9 @@ interface EncoderDao {
               WHERE membership.athleteId = s.athleteId AND membership.groupId = :groupId
           ))
           AND (:search IS NULL OR
-               REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                 REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ath.displayName,
-                   'á', 'a'), 'Á', 'a'), 'é', 'e'), 'É', 'e'), 'í', 'i'), 'Í', 'i'),
-                   'ó', 'o'), 'Ó', 'o'), 'ú', 'u'), 'Ú', 'u'), 'ü', 'u'), 'Ü', 'u'),
-                   'ñ', 'n'), 'Ñ', 'n') LIKE '%' || :search || '%' COLLATE NOCASE
-               OR REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                 REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(s.exercise,
-                   'á', 'a'), 'Á', 'a'), 'é', 'e'), 'É', 'e'), 'í', 'i'), 'Í', 'i'),
-                   'ó', 'o'), 'Ó', 'o'), 'ú', 'u'), 'Ú', 'u'), 'ü', 'u'), 'Ü', 'u'),
-                   'ñ', 'n'), 'Ñ', 'n') LIKE '%' || :search || '%' COLLATE NOCASE)
+               ath.normalizedDisplayName LIKE '%' || :search || '%' ESCAPE '\' COLLATE NOCASE
+               OR s.exercise IN (:matchingSeries)
+               OR s.exercise LIKE '%' || :search || '%' ESCAPE '\' COLLATE NOCASE)
           AND (:protocolOrExercise IS NULL OR s.exercise = :protocolOrExercise)
           AND (:dateFrom IS NULL OR s.dateTime >= :dateFrom)
           AND (:dateTo IS NULL OR s.dateTime <= :dateTo)
@@ -282,8 +312,11 @@ interface EncoderDao {
     suspend fun historyPage(
         search: String?, athleteId: Long?, unassignedOnly: Boolean, groupId: Long?, protocolOrExercise: String?,
         dateFrom: Long?, dateTo: Long?, metricMin: Double?, metricMax: Double?,
-        cursorDateTime: Long?, cursorId: Long, limit: Int,
+        cursorDateTime: Long?, cursorId: Long, limit: Int, matchingSeries: List<String> = emptyList(),
     ): List<AthleteHistoryPage>
+
+    @Query("SELECT exercise FROM encoder_sessions GROUP BY exercise ORDER BY MAX(dateTime) DESC")
+    suspend fun recordedExercises(): List<String>
 
     @Query("SELECT COUNT(*) AS total, MAX(dateTime) AS lastDateTime FROM encoder_sessions WHERE athleteId = :athleteId")
     fun athleteSummary(athleteId: Long): Flow<AthleteEncoderSummary>
@@ -299,35 +332,25 @@ interface EncoderDao {
     )
     fun athleteEncoderRecordCandidates(athleteId: Long): Flow<List<AthleteEncoderRecord>>
 
-    /** Full-history aggregate for a greedy load-cluster anchor. The lower-bound
-     * loadKg >= :loadKg is intentional: removing it makes nearby anchors overlap
-     * and double-count sessions in stats/evolution. Invalid sessions are excluded. */
+    /** Scoped candidate lookup hitting `(athleteId, exercise, loadKg, dateTime, id)` directly. */
+    @Query(
+        """
+        SELECT s.id AS sessionId, s.exercise, s.loadKg, s.bestMcv, s.dateTime
+        FROM encoder_sessions AS s
+        WHERE s.athleteId = :athleteId AND s.exercise = :exercise AND s.bestMcv IS NOT NULL
+        ORDER BY s.loadKg, s.dateTime, s.id
+        """,
+    )
+    suspend fun athleteEncoderRecordCandidatesForExercise(
+        athleteId: Long,
+        exercise: String,
+    ): List<AthleteEncoderRecord>
+
     @Query(
         """
         SELECT COUNT(*) AS count,
                AVG(s.bestMcv) AS average,
-               MAX(s.bestMcv) AS best,
-               (SELECT latest.bestMcv
-                FROM encoder_sessions AS latest
-                WHERE latest.athleteId = :athleteId AND latest.exercise = :exercise
-                  AND latest.loadKg >= :loadKg
-                  AND ABS(latest.loadKg - :loadKg) < 0.000001
-                  AND latest.bestMcv IS NOT NULL
-                ORDER BY latest.dateTime DESC, latest.id DESC LIMIT 1) AS recent,
-               (SELECT latest.dateTime
-                FROM encoder_sessions AS latest
-                WHERE latest.athleteId = :athleteId AND latest.exercise = :exercise
-                  AND latest.loadKg >= :loadKg
-                  AND ABS(latest.loadKg - :loadKg) < 0.000001
-                  AND latest.bestMcv IS NOT NULL
-                ORDER BY latest.dateTime DESC, latest.id DESC LIMIT 1) AS recentDateTime,
-               (SELECT latest.id
-                FROM encoder_sessions AS latest
-                WHERE latest.athleteId = :athleteId AND latest.exercise = :exercise
-                  AND latest.loadKg >= :loadKg
-                  AND ABS(latest.loadKg - :loadKg) < 0.000001
-                  AND latest.bestMcv IS NOT NULL
-                ORDER BY latest.dateTime DESC, latest.id DESC LIMIT 1) AS recentId
+               MAX(s.bestMcv) AS best
         FROM encoder_sessions AS s
         WHERE s.athleteId = :athleteId AND s.exercise = :exercise
           AND s.loadKg >= :loadKg
@@ -335,7 +358,52 @@ interface EncoderDao {
           AND s.bestMcv IS NOT NULL
         """,
     )
-    suspend fun athleteEncoderStats(athleteId: Long, exercise: String, loadKg: Double): AthleteSeriesStats
+    suspend fun athleteEncoderStatsAggregate(
+        athleteId: Long,
+        exercise: String,
+        loadKg: Double,
+    ): AthleteSeriesAggregateRow
+
+    @Query(
+        """
+        SELECT latest.bestMcv AS recent,
+               latest.dateTime AS recentDateTime,
+               latest.id AS recentId
+        FROM encoder_sessions AS latest
+        WHERE latest.athleteId = :athleteId AND latest.exercise = :exercise
+          AND latest.loadKg >= :loadKg
+          AND ABS(latest.loadKg - :loadKg) < 0.000001
+          AND latest.bestMcv IS NOT NULL
+        ORDER BY latest.dateTime DESC, latest.id DESC
+        LIMIT 1
+        """,
+    )
+    suspend fun athleteEncoderStatsRecent(
+        athleteId: Long,
+        exercise: String,
+        loadKg: Double,
+    ): AthleteSeriesRecentRow?
+
+    /** Full-history aggregate for a greedy load-cluster anchor. The lower-bound
+     * loadKg >= :loadKg is intentional: removing it makes nearby anchors overlap
+     * and double-count sessions in stats/evolution. Invalid sessions are excluded. */
+    @Transaction
+    suspend fun athleteEncoderStats(athleteId: Long, exercise: String, loadKg: Double): AthleteSeriesStats {
+        val aggregate = athleteEncoderStatsAggregate(athleteId, exercise, loadKg)
+        val latest = if (aggregate.count > 0) {
+            athleteEncoderStatsRecent(athleteId, exercise, loadKg)
+        } else {
+            null
+        }
+        return AthleteSeriesStats(
+            count = aggregate.count,
+            recent = latest?.recent,
+            best = aggregate.best,
+            average = aggregate.average,
+            recentDateTime = latest?.recentDateTime,
+            recentId = latest?.recentId,
+        )
+    }
 
     @Query(
         """
@@ -358,7 +426,7 @@ interface EncoderDao {
                ath.displayName AS athleteName, NULL AS protocolId, NULL AS side,
                NULL AS primaryMetricKey, NULL AS primaryMetricValue, NULL AS primaryMetricUnit,
                s.exercise, s.loadKg, s.validRepetitions, s.bestMcv,
-               s.notes IS NOT NULL AS hasNotes
+               s.notes IS NOT NULL AS hasNotes, COALESCE(TRIM(s.videoUri), '') <> '' AS hasVideo
         FROM encoder_sessions AS s
         LEFT JOIN athletes AS ath ON ath.id = s.athleteId
         WHERE s.athleteId = :athleteId

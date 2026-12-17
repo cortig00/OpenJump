@@ -593,6 +593,43 @@ class JumpFitZoomInstrumentedTest {
     // --- pruebas --------------------------------------------------------------------------------
 
     @Test
+    fun touchEditOnBothMarkedEventsSeeksSavesAndCancels() {
+        prepareSandboxAndFixture()
+        val vm = mount(ProtocolId.SJ)
+        stepTo(2)
+        val takeoff = markWithProductionCta()
+        stepTo(8)
+        val landing = markWithProductionCta()
+
+        fun touchEdit(mark: EventMark) {
+            val labelText = label(mark.key.type.titleResource())
+            compose.onNodeWithText(labelText).assertIsEnabled().assertIsDisplayed()
+                .performTouchInput { click(Offset(width * 0.85f, centerY)) }
+            compose.onNodeWithText(label(R.string.selector_event_editing, labelText)).assertIsDisplayed()
+            compose.waitUntil(15_000) {
+                val state = vm.displayState.value
+                state.canMark && state.renderedIndex == mark.frameIndex
+            }
+            compose.onNodeWithText(label(R.string.selector_event_save)).assertIsNotEnabled()
+        }
+
+        touchEdit(takeoff)
+        stepTo(3)
+        compose.onNodeWithText(label(R.string.selector_event_save)).assertIsEnabled().performTouchInput { click() }
+        compose.waitUntil(5_000) { AppSession.draft.value?.events?.get(takeoff.key)?.frameIndex == 3 }
+        // A second edit can start immediately. Cancelling it keeps the previous undo action.
+        touchEdit(landing)
+        compose.onNodeWithText(label(R.string.common_cancel)).performTouchInput { click() }
+        compose.onNodeWithText(label(R.string.selector_compute_result)).assertIsDisplayed()
+        compose.mainClock.advanceTimeBy(10_000)
+        val undo = compose.onNodeWithText(label(R.string.selector_event_undo))
+        undo.assertIsDisplayed().performTouchInput { click() }
+        compose.waitUntil(5_000) { AppSession.draft.value?.events?.get(takeoff.key) == takeoff }
+        undo.assertDoesNotExist()
+        assertEquals(landing, AppSession.draft.value?.events?.get(landing.key))
+    }
+
+    @Test
     fun sameFramesMarksAndProductResultWithAndWithoutRealPinchZoom() {
         prepareSandboxAndFixture()
         try {

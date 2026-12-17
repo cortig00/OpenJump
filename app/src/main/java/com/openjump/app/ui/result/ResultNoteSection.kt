@@ -7,11 +7,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -19,15 +21,17 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
 import com.openjump.app.protocol.NoteNormalizer
@@ -36,8 +40,9 @@ import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
 
 /**
- * Shared note section. Live results collapse to a compact "+ Add note" row until tapped
- * (or pre-populated), keeping the result screen uncluttered; saved results use an explicit dialog.
+ * Shared note section. Live results collapse to a compact add-note row until tapped
+ * (or pre-populated); saved results expose a single-tap tonal quick card (matching Encoder)
+ * that opens the note editor dialog (with confirmed delete inside).
  */
 @Composable
 internal fun ResultNotesSection(
@@ -62,11 +67,12 @@ internal fun ResultNotesSection(
                         .clickable(enabled = enabled, role = Role.Button) { expanded = true }
                         .semantics { role = Role.Button }
                         .padding(horizontal = Spacing.lg, vertical = Spacing.md),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "+ ${stringResource(R.string.result_notes_add)}",
+                        stringResource(R.string.result_notes_add),
+                        modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.primary,
@@ -82,7 +88,12 @@ internal fun ResultNotesSection(
                     modifier = Modifier.padding(Spacing.lg),
                     verticalArrangement = Arrangement.spacedBy(Spacing.sm),
                 ) {
-                    Text(stringResource(R.string.result_notes_title), style = OpenJumpTypes.SectionTitle)
+                    Text(
+                        stringResource(R.string.result_notes_title),
+                        modifier = Modifier.semantics { heading() },
+                        style = OpenJumpTypes.SectionTitle,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                     OutlinedTextField(
                         value = note.orEmpty(),
                         onValueChange = { onNoteChange(it.take(NoteNormalizer.MAX_LENGTH)) },
@@ -92,7 +103,10 @@ internal fun ResultNotesSection(
                         label = { Text(stringResource(R.string.result_notes_optional)) },
                         placeholder = { Text(stringResource(R.string.result_notes_hint)) },
                         supportingText = {
-                            Text(stringResource(R.string.result_notes_counter, note.orEmpty().length, NoteNormalizer.MAX_LENGTH))
+                            Text(
+                                stringResource(R.string.result_notes_counter, note.orEmpty().length, NoteNormalizer.MAX_LENGTH),
+                                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                            )
                         },
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Text,
@@ -103,32 +117,50 @@ internal fun ResultNotesSection(
                 }
             }
         }
-    } else if (note == null && onEdit != null) {
+    } else if (onEdit != null) {
+        val hasNote = !note.isNullOrBlank()
         Surface(
-            modifier = Modifier.fillMaxWidth(),
+            onClick = onEdit,
+            enabled = enabled,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp),
             shape = ShapeTokens.large,
             color = MaterialTheme.colorScheme.surfaceContainerLow,
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clickable(enabled = enabled, role = Role.Button, onClick = onEdit)
-                    .semantics { role = Role.Button }
                     .padding(horizontal = Spacing.lg, vertical = Spacing.md),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    "+ ${stringResource(R.string.result_notes_add)}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    stringResource(R.string.result_notes_empty),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.result_notes_title),
+                        modifier = Modifier.semantics { heading() },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = if (hasNote) note else stringResource(R.string.encoder_notes_add_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(
+                    painter = painterResource(R.drawable.ic_edit),
+                    contentDescription = stringResource(
+                        if (hasNote) R.string.result_notes_edit else R.string.result_notes_add,
+                    ),
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }
@@ -142,27 +174,16 @@ internal fun ResultNotesSection(
                 modifier = Modifier.padding(Spacing.lg),
                 verticalArrangement = Arrangement.spacedBy(Spacing.sm),
             ) {
-                Text(stringResource(R.string.result_notes_title), style = OpenJumpTypes.SectionTitle)
+                Text(
+                    stringResource(R.string.result_notes_title),
+                    modifier = Modifier.semantics { heading() },
+                    style = OpenJumpTypes.SectionTitle,
+                    fontWeight = FontWeight.SemiBold,
+                )
                 Text(
                     note ?: stringResource(R.string.result_notes_empty),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (onEdit != null || onDelete != null) {
-                    Row(modifier = Modifier.fillMaxWidth()) {
-                        onEdit?.let { action ->
-                            TextButton(onClick = action, enabled = enabled) {
-                                Text(stringResource(if (note == null) R.string.result_notes_add else R.string.result_notes_edit))
-                            }
-                        }
-                        if (note != null) {
-                            onDelete?.let { action ->
-                                TextButton(onClick = action, enabled = enabled) {
-                                    Text(stringResource(R.string.result_notes_delete), color = MaterialTheme.colorScheme.error)
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
     }

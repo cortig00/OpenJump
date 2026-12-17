@@ -177,6 +177,7 @@ internal fun angleV2SavedMark(mark: AngleAnalysisV2MarkEntity): AngleSavedDetail
         pointBY = mark.pointBY,
         pointCX = mark.pointCX,
         pointCY = mark.pointCY,
+        colorArgb = mark.colorArgb,
     )
 
 /**

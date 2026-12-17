@@ -88,7 +88,7 @@ class EncoderResultLoadMetricsTest {
         val withoutBodyWeight = EncoderResultLoadMetrics.power(analysis, 10.0, bodyWeightKg = null)
 
         assertEquals(80.0 * LiveVbtMetrics.GRAVITY_MPS2 * 0.40, withBodyWeight!!.meanPowerWatts, 1e-9)
-        assertEquals(10.0 * LiveVbtMetrics.GRAVITY_MPS2 * 0.40, withoutBodyWeight!!.meanPowerWatts, 1e-9)
+        assertNull(withoutBodyWeight)
     }
 
     @Test

@@ -9,6 +9,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import com.openjump.app.OpenJumpApp
@@ -26,7 +27,7 @@ fun SavedMeasurementDispatch(
     var protocol by remember(assessmentId) { mutableStateOf<ProtocolId?>(null) }
     var loaded by remember(assessmentId) { mutableStateOf(false) }
     LaunchedEffect(assessmentId) {
-        protocol = runCatching { app.repository.measurementById(assessmentId)?.protocolId }
+        protocol = runCatching { app.repository.protocolIdForAssessment(assessmentId) }
             .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }
             .getOrNull()
         loaded = true
@@ -38,7 +39,7 @@ fun SavedMeasurementDispatch(
             onDeleted = onDeleted,
             onAttemptSelected = onAttemptSelected,
         )
-        !loaded -> Box(Modifier.fillMaxSize()) { CircularProgressIndicator() }
+        !loaded -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         else -> SavedResultScreen(assessmentId, onBack, onDeleted)
     }
 }

@@ -243,6 +243,33 @@ class EncoderCompletedActionsP2InstrumentedTest {
         assertEquals(1, regens)
     }
 
+    @Test fun reviewShowsStatusOnlyInPanelAndFollowsTheRenderedFrame() {
+        val status = androidx.compose.runtime.mutableStateOf(TrackingStatus.TRACKING)
+        wrap {
+            Column {
+                Box(Modifier.size(280.dp, 140.dp)) {
+                    TrackingOverlay(
+                        mapper = testMapper(), current = sample(status.value), recent = emptyList(),
+                        trackingPhase = TrackingPhase.COMPLETED, showStatusLabel = false,
+                        selectionEnabled = false, onTargetSelected = {},
+                    )
+                }
+                EncoderCompletedActions(
+                    TrackingUiState(phase = TrackingPhase.COMPLETED, results = listOf(sample())),
+                    TrajectoryExportUiState(phase = TrajectoryExportPhase.IDLE),
+                    onExport = {}, onCancelExport = {}, onSaveExport = {}, onShareExport = {},
+                    onRequestTargetReselection = {}, onRequestRecalibration = {}, sampleStatus = status.value,
+                )
+            }
+        }
+        compose.onNodeWithText(label(R.string.selector_tracking_status_completed)).assertDoesNotExist()
+        compose.onNodeWithText(label(R.string.selector_tracking_completed_plain)).assertIsDisplayed()
+        compose.runOnIdle { status.value = TrackingStatus.UNCERTAIN }
+        compose.onNodeWithText(label(R.string.selector_tracking_status_uncertain)).assertIsDisplayed()
+        compose.runOnIdle { status.value = TrackingStatus.LOST }
+        compose.onNodeWithText(label(R.string.selector_tracking_status_lost)).assertIsDisplayed()
+    }
+
     @Test fun completedOverlayKeepsUncertainSampleVisible() {
         wrap {
             Box(Modifier.size(320.dp, 240.dp)) {

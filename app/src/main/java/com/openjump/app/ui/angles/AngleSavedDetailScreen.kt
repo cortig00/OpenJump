@@ -1,7 +1,5 @@
 package com.openjump.app.ui.angles
 
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,7 +17,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -35,10 +32,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -117,18 +111,12 @@ fun AngleSavedDetailScreen(
                             IconButton(
                                 onClick = { showOverflowMenu = true },
                                 enabled = !deleting,
-                                modifier = Modifier.semantics { contentDescription = moreDescription },
+                                modifier = Modifier.size(48.dp),
                             ) {
-                                val color = LocalContentColor.current
-                                Canvas(modifier = Modifier.size(20.dp)) {
-                                    val radius = 2.dp.toPx()
-                                    val cx = size.width / 2f
-                                    val cy = size.height / 2f
-                                    val step = 6.dp.toPx()
-                                    drawCircle(color = color, radius = radius, center = Offset(cx, cy - step))
-                                    drawCircle(color = color, radius = radius, center = Offset(cx, cy))
-                                    drawCircle(color = color, radius = radius, center = Offset(cx, cy + step))
-                                }
+                                androidx.compose.material3.Icon(
+                                    painter = androidx.compose.ui.res.painterResource(R.drawable.ic_more_vert),
+                                    contentDescription = moreDescription,
+                                )
                             }
                             DropdownMenu(
                                 expanded = showOverflowMenu,
@@ -139,6 +127,14 @@ fun AngleSavedDetailScreen(
                                         Text(
                                             stringResource(R.string.result_delete_action),
                                             color = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        androidx.compose.material3.Icon(
+                                            painter = androidx.compose.ui.res.painterResource(R.drawable.ic_delete_outline),
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(20.dp),
                                         )
                                     },
                                     enabled = !deleting,
@@ -272,7 +268,6 @@ internal fun SavedMarkCard(mark: AngleSavedDetailMark) {
         modifier = Modifier.fillMaxWidth(),
         shape = ShapeTokens.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
     ) {
         Column(
             Modifier.fillMaxWidth().padding(Spacing.md),

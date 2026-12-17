@@ -2,12 +2,7 @@ package com.openjump.app.data.angles
 
 import com.openjump.app.data.AngleAnalysisV2Dao
 import com.openjump.app.data.AngleAnalysisV2DeleteOutcome
-import com.openjump.app.data.AngleAnalysisV2FrameEntity
-import com.openjump.app.data.AngleAnalysisV2MarkEntity
-import com.openjump.app.data.AngleAnalysisV2OwnedImage
-import com.openjump.app.data.AngleAnalysisV2RootEntity
 import com.openjump.app.data.AngleAnalysisV2StoredAggregate
-import com.openjump.app.data.AngleAnalysisV2StoredFrame
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -51,7 +46,7 @@ class AngleV2DeleteRepositoryTest {
 
     @Test
     fun prepareRejectsAnOldRestoreTokenBeforeReadingTheRoot() = runBlocking {
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         dao.aggregate = snapshot()
         val epoch = AngleMediaRestoreEpoch()
         val repository = repository(dao = dao, epoch = epoch)
@@ -65,7 +60,7 @@ class AngleV2DeleteRepositoryTest {
 
     @Test
     fun prepareCopiesTheFullSnapshotSoLaterChangesCannotAlterTheProof() = runBlocking {
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         val mutableFrames = ArrayList(snapshot().frames)
         dao.aggregate = snapshot().copy(frames = mutableFrames)
         val epoch = AngleMediaRestoreEpoch()
@@ -83,7 +78,7 @@ class AngleV2DeleteRepositoryTest {
 
     @Test
     fun prepareReportsMissingWithoutMutatingAnything() = runBlocking {
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         val epoch = AngleMediaRestoreEpoch()
         val repository = repository(dao = dao, epoch = epoch)
 
@@ -98,9 +93,9 @@ class AngleV2DeleteRepositoryTest {
 
     @Test
     fun databaseFailureBeforeTheDeletePerformsNoFileReclaim() = runBlocking {
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         dao.deleteAction = { throw IllegalStateException("Room no disponible") }
-        val reclaimer = FakeReclaimer()
+        val reclaimer = FakeAngleImageReclaimer()
         val repository = repository(dao = dao, reclaimer = reclaimer)
         val proof = proof(dao)
 
@@ -117,11 +112,11 @@ class AngleV2DeleteRepositoryTest {
 
     @Test
     fun deletedUsesTheExactRowIntegrityForEachReclaim() = runBlocking {
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         val stored = snapshot()
         dao.aggregate = stored
         dao.deleteAction = { AngleAnalysisV2DeleteOutcome.Deleted(ROOT_ID, ownedImagesOf(stored)) }
-        val reclaimer = FakeReclaimer()
+        val reclaimer = FakeAngleImageReclaimer()
         val repository = repository(dao = dao, reclaimer = reclaimer)
 
         val run = repository.execute(proof(dao)) as AngleV2DeleteRun.Deleted
@@ -137,11 +132,11 @@ class AngleV2DeleteRepositoryTest {
 
     @Test
     fun cleanupFailureAfterTheCommitStillReportsTheAggregateAsDeleted() = runBlocking {
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         val stored = snapshot()
         dao.aggregate = stored
         dao.deleteAction = { AngleAnalysisV2DeleteOutcome.Deleted(ROOT_ID, ownedImagesOf(stored)) }
-        val reclaimer = FakeReclaimer()
+        val reclaimer = FakeAngleImageReclaimer()
         reclaimer.action = { key, _ ->
             if (key == KEY_A) throw IllegalStateException("unlink inesperado")
             removed(key, directoryRetained = true, synced = false)
@@ -161,13 +156,13 @@ class AngleV2DeleteRepositoryTest {
 
     @Test
     fun referencedKeyOrFailedLookupRetainsTheImageWithoutGuessing() = runBlocking {
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         val stored = snapshot()
         dao.aggregate = stored
         dao.deleteAction = { AngleAnalysisV2DeleteOutcome.Deleted(ROOT_ID, ownedImagesOf(stored)) }
         dao.referenceCounts[KEY_A] = 2
         dao.referenceFailures[KEY_B] = IllegalStateException("consulta rota")
-        val reclaimer = FakeReclaimer()
+        val reclaimer = FakeAngleImageReclaimer()
         val repository = repository(dao = dao, reclaimer = reclaimer)
 
         val run = repository.execute(proof(dao)) as AngleV2DeleteRun.Deleted
@@ -200,9 +195,9 @@ class AngleV2DeleteRepositoryTest {
             ),
         )
         results.forEachIndexed { index, outcome ->
-            val dao = FakeV2Dao()
+            val dao = FakeAngleAnalysisV2Dao()
             dao.deleteAction = { outcome }
-            val reclaimer = FakeReclaimer()
+            val reclaimer = FakeAngleImageReclaimer()
             val repository = repository(dao = dao, reclaimer = reclaimer)
 
             assertEquals(expected[index], repository.execute(proof(dao)))
@@ -213,7 +208,7 @@ class AngleV2DeleteRepositoryTest {
 
     @Test
     fun restoreEpochInvalidatesAProofPreparedFromAnOlderPage() = runBlocking {
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         val stored = snapshot()
         dao.aggregate = stored
         val epoch = AngleMediaRestoreEpoch()
@@ -235,7 +230,7 @@ class AngleV2DeleteRepositoryTest {
     @Test
     fun theCommitAndCleanupKeepTheCoordinationLockAgainstAnotherWriter() = runBlocking {
         val sequence = ArrayList<String>()
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         val stored = snapshot()
         dao.aggregate = stored
         dao.deleteAction = {
@@ -244,7 +239,7 @@ class AngleV2DeleteRepositoryTest {
         }
         val insideCleanup = CompletableDeferred<Unit>()
         val releaseCleanup = CompletableDeferred<Unit>()
-        val reclaimer = FakeReclaimer()
+        val reclaimer = FakeAngleImageReclaimer()
         reclaimer.action = { key, _ ->
             if (key == KEY_A) {
                 sequence += "cleanup-start"
@@ -290,11 +285,11 @@ class AngleV2DeleteRepositoryTest {
 
     @Test
     fun cancellingWhileWaitingForTheLockMutatesNothing() = runBlocking {
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         val stored = snapshot()
         dao.aggregate = stored
         dao.deleteAction = { AngleAnalysisV2DeleteOutcome.Deleted(ROOT_ID, ownedImagesOf(stored)) }
-        val reclaimer = FakeReclaimer()
+        val reclaimer = FakeAngleImageReclaimer()
         val mutex = Mutex()
         val epoch = AngleMediaRestoreEpoch()
         val repository = repository(dao = dao, epoch = epoch, mutex = mutex, reclaimer = reclaimer)
@@ -374,7 +369,7 @@ class AngleV2DeleteRepositoryTest {
 
     @Test
     fun applicationOwnedRunDeliversTheResultAfterTheUiCoroutineIsCancelled() = runBlocking {
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         val stored = snapshot()
         dao.aggregate = stored
         val releaseDelete = CompletableDeferred<Unit>()
@@ -408,7 +403,7 @@ class AngleV2DeleteRepositoryTest {
 
     @Test
     fun anOwnerWithoutAnActiveScopeRejectsStartWithoutTouchingAnything() = runBlocking {
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         val deadScope = CoroutineScope(Job().apply { cancel() } + Dispatchers.IO)
         val owner = AngleV2DeleteOwnership(deadScope)
         val repository = repository(dao = dao)
@@ -423,7 +418,7 @@ class AngleV2DeleteRepositoryTest {
 
     @Test
     fun aThrowingCallbackDoesNotLoseTheRecordedReport() = runBlocking {
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         val stored = snapshot()
         dao.aggregate = stored
         dao.deleteAction = { AngleAnalysisV2DeleteOutcome.Deleted(ROOT_ID, ownedImagesOf(stored)) }
@@ -447,12 +442,12 @@ class AngleV2DeleteRepositoryTest {
     fun aNegativeReferenceCountIsNotReadAsZeroAndTheImageIsRetained() = runBlocking {
         // `COUNT(*)` no puede ser negativo: si el contador llega así, la consulta no es fiable y la
         // imagen se conserva. Sólo el 0 exacto autoriza reclamar.
-        val dao = FakeV2Dao()
+        val dao = FakeAngleAnalysisV2Dao()
         val stored = snapshot()
         dao.aggregate = stored
         dao.deleteAction = { AngleAnalysisV2DeleteOutcome.Deleted(ROOT_ID, ownedImagesOf(stored)) }
         dao.referenceCounts[KEY_A] = -1
-        val reclaimer = FakeReclaimer()
+        val reclaimer = FakeAngleImageReclaimer()
         val repository = repository(dao = dao, reclaimer = reclaimer)
 
         val run = repository.execute(proof(dao)) as AngleV2DeleteRun.Deleted
@@ -472,7 +467,7 @@ class AngleV2DeleteRepositoryTest {
         dao: AngleAnalysisV2Dao,
         epoch: AngleMediaRestoreEpoch,
         mutex: Mutex = Mutex(),
-        reclaimer: FakeReclaimer = FakeReclaimer(),
+        reclaimer: FakeAngleImageReclaimer = FakeAngleImageReclaimer(),
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     ): AngleV2DeleteRepository = AngleV2DeleteRepository(
         dao = dao,
@@ -485,88 +480,17 @@ class AngleV2DeleteRepositoryTest {
 
     private fun repository(
         dao: AngleAnalysisV2Dao,
-        reclaimer: FakeReclaimer = FakeReclaimer(),
+        reclaimer: FakeAngleImageReclaimer = FakeAngleImageReclaimer(),
     ): AngleV2DeleteRepository = repository(
         dao = dao,
         epoch = AngleMediaRestoreEpoch(),
         reclaimer = reclaimer,
     )
 
-    private fun proof(dao: FakeV2Dao): AngleV2DeleteProof =
+    private fun proof(dao: FakeAngleAnalysisV2Dao): AngleV2DeleteProof =
         AngleV2DeleteProof(snapshot = dao.aggregate ?: snapshot(), restoreToken = 0L)
 
-    private fun snapshot(): AngleAnalysisV2StoredAggregate = AngleAnalysisV2StoredAggregate(
-        root = AngleAnalysisV2RootEntity(
-            id = ROOT_ID,
-            sessionKey = SESSION_KEY,
-            athleteId = 3L,
-            createdAt = 1_000L,
-            updatedAt = 2_000L,
-        ),
-        frames = listOf(
-            storedFrame(ordinal = 0, frameId = 101L, imageKey = KEY_A, byteCount = 600L, sha = SHA_A),
-            storedFrame(ordinal = 1, frameId = 102L, imageKey = KEY_B, byteCount = 700L, sha = SHA_B),
-        ),
-    )
-
-    private fun storedFrame(
-        ordinal: Int,
-        frameId: Long,
-        imageKey: String,
-        byteCount: Long,
-        sha: String,
-    ): AngleAnalysisV2StoredFrame = AngleAnalysisV2StoredFrame(
-        frame = AngleAnalysisV2FrameEntity(
-            id = frameId,
-            rootId = ROOT_ID,
-            ordinal = ordinal,
-            assignedFrameIndex = ordinal * 10,
-            reportedFrameIndex = ordinal * 10,
-            assignedPtsUs = ordinal * 33_333L,
-            reportedPtsUs = ordinal * 33_333L,
-            encodedWidth = 1_920,
-            encodedHeight = 1_080,
-            presentationWidth = 1_920,
-            presentationHeight = 1_080,
-            rotationDegrees = 0,
-            geometryVersion = 1,
-            imageKey = imageKey,
-            imageWidth = 1_920,
-            imageHeight = 1_080,
-            imageByteCount = byteCount,
-            imageSha256 = sha,
-            imageMimeType = "image/png",
-        ),
-        marks = listOf(
-            AngleAnalysisV2MarkEntity(
-                id = frameId * 10,
-                frameId = frameId,
-                ordinal = 0,
-                name = "cadera",
-                colorArgb = 0xFF00FF00.toInt(),
-                visible = true,
-                pointAX = 1.0,
-                pointAY = 2.0,
-                pointBX = 3.0,
-                pointBY = 4.0,
-                pointCX = 5.0,
-                pointCY = 6.0,
-            ),
-        ),
-    )
-
-    private fun ownedImagesOf(stored: AngleAnalysisV2StoredAggregate): List<AngleAnalysisV2OwnedImage> =
-        stored.frames.map { storedFrame ->
-            val frame = storedFrame.frame
-            AngleAnalysisV2OwnedImage(
-                imageKey = frame.imageKey,
-                imageWidth = frame.imageWidth,
-                imageHeight = frame.imageHeight,
-                imageByteCount = frame.imageByteCount,
-                imageSha256 = frame.imageSha256,
-                imageMimeType = frame.imageMimeType,
-            )
-        }
+    private fun snapshot(): AngleAnalysisV2StoredAggregate = sampleAngleV2Aggregate()
 
     private fun removed(
         imageKey: String,
@@ -581,93 +505,11 @@ class AngleV2DeleteRepositoryTest {
         ),
     )
 
-    /**
-     * DAO fake: devuelve los resultados **tipados** que el test guiona y registra las llamadas.
-     *
-     * No simula Room: no compara la prueba, no revierte transacciones ni aplica la cascada (eso ya
-     * está cubierto por los tests instrumentados diferidos). Existe para probar la coordinación sin
-     * dispositivo y para verificar qué pruebas y qué claves recibe la puerta real.
-     */
-    private class FakeV2Dao : AngleAnalysisV2Dao {
-
-        var aggregate: AngleAnalysisV2StoredAggregate? = null
-        var aggregateReads: Int = 0
-        var deleteCalls: Int = 0
-        var lastProof: AngleAnalysisV2StoredAggregate? = null
-        var deleteAction: suspend () -> AngleAnalysisV2DeleteOutcome = {
-            error("el test no guionó deleteConfirmedAggregate")
-        }
-        val referenceCounts = HashMap<String, Int>()
-        val referenceFailures = HashMap<String, RuntimeException>()
-        val referenceQueries = ArrayList<String>()
-
-        override suspend fun aggregateByRootId(rootId: Long): AngleAnalysisV2StoredAggregate? {
-            aggregateReads += 1
-            return aggregate
-        }
-
-        override suspend fun deleteConfirmedAggregate(proof: AngleAnalysisV2StoredAggregate): AngleAnalysisV2DeleteOutcome {
-            deleteCalls += 1
-            lastProof = proof
-            return deleteAction()
-        }
-
-        override suspend fun frameImageReferenceCount(imageKey: String): Int {
-            referenceQueries += imageKey
-            referenceFailures[imageKey]?.let { throw it }
-            return referenceCounts[imageKey] ?: 0
-        }
-
-        override suspend fun rootById(rootId: Long): AngleAnalysisV2RootEntity? = unused()
-
-        override suspend fun rootBySessionKey(sessionKey: String): AngleAnalysisV2RootEntity? = unused()
-
-        override suspend fun framesForRoot(rootId: Long): List<AngleAnalysisV2FrameEntity> = unused()
-
-        override suspend fun frameById(rootId: Long, frameId: Long): AngleAnalysisV2FrameEntity? = unused()
-
-        override suspend fun marksForFrame(frameId: Long): List<AngleAnalysisV2MarkEntity> = unused()
-
-        override suspend fun frameCount(rootId: Long): Int = unused()
-
-        override suspend fun insertRoot(root: AngleAnalysisV2RootEntity): Long = unused()
-
-        override suspend fun insertFrame(frame: AngleAnalysisV2FrameEntity): Long = unused()
-
-        override suspend fun insertMarks(marks: List<AngleAnalysisV2MarkEntity>) = unused()
-
-        override suspend fun deleteRootRow(rootId: Long): Int = unused()
-
-        private fun unused(): Nothing = error("el fake no cubre esta consulta en S3")
-    }
-
-    /** Costura de reclamación: registra (clave, integridad) y devuelve el resultado guionado. */
-    private class FakeReclaimer {
-
-        val calls = ArrayList<Pair<String, AngleImageIntegrity>>()
-        var action: suspend (String, AngleImageIntegrity) -> AngleImageReclaimResult = { key, _ ->
-            AngleImageReclaimResult.Removed(
-                image = StoredAngleImage(imageKey = key, byteCount = 600L, sha256Hex = SHA_A),
-                directoryRetained = false,
-                durability = AngleImageReclaimDurability(
-                    keyDirectory = AngleImageDirectorySync.SYNCED,
-                    imagesDirectory = AngleImageDirectorySync.SYNCED,
-                ),
-            )
-        }
-
-        suspend fun reclaim(imageKey: String, integrity: AngleImageIntegrity): AngleImageReclaimResult {
-            calls += imageKey to integrity
-            return action(imageKey, integrity)
-        }
-    }
-
     private companion object {
-        const val ROOT_ID: Long = 7L
-        const val SESSION_KEY: String = "session-angles-v2"
-        const val KEY_A: String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        const val KEY_B: String = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        const val SHA_A: String = "1111111111111111111111111111111111111111111111111111111111111111"
-        const val SHA_B: String = "2222222222222222222222222222222222222222222222222222222222222222"
+        const val ROOT_ID: Long = ANGLE_V2_TEST_ROOT_ID
+        const val SESSION_KEY: String = ANGLE_V2_TEST_SESSION_KEY
+        const val KEY_A: String = ANGLE_V2_TEST_KEY_A
+        const val KEY_B: String = ANGLE_V2_TEST_KEY_B
+        const val SHA_A: String = ANGLE_V2_TEST_SHA_A
     }
 }

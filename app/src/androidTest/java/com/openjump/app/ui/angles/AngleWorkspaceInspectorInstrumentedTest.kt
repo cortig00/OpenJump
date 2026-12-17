@@ -87,6 +87,8 @@ class AngleWorkspaceInspectorInstrumentedTest {
     }
 
     private fun openInspectorFromButton() {
+        rule.onNodeWithTag(ANGLE_WORKSPACE_OVERFLOW_TAG).performClick()
+        rule.waitForIdle()
         rule.onNodeWithTag(ANGLE_WORKSPACE_PRECISION_TAG).performClick()
         rule.waitForIdle()
         rule.onNodeWithTag(ANGLE_INSPECTOR_TAG).assertExists()

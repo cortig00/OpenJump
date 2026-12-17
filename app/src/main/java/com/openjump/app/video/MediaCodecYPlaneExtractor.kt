@@ -66,7 +66,7 @@ object MediaCodecYPlaneExtractor {
         require(sampleByteOffset in 0 until pixelStride)
         require(maximumDimension >= 1)
         val rot = ((rotationDegrees % 360) + 360) % 360
-        require(rot in setOf(0, 90, 180, 270))
+        require(rot == 0 || rot == 90 || rot == 180 || rot == 270)
 
         val swaps = rot == 90 || rot == 270
         val orientedW = if (swaps) cropHeight else cropWidth
@@ -79,13 +79,23 @@ object MediaCodecYPlaneExtractor {
         }
         val output = ByteArray(Math.multiplyExact(outW, outH))
         val lut = if (expandLimitedRange) LIMITED_RANGE_TO_FULL_LUT else null
+        val xMap = IntArray(outW) { sampleCoord(it, orientedW, outW) }
+        val yMap = IntArray(outH) { sampleCoord(it, orientedH, outH) }
 
         for (y in 0 until outH) {
-            val oy = sampleCoord(y, orientedH, outH)
+            val oy = yMap[y]
             val rowOut = y * outW
             for (x in 0 until outW) {
-                val ox = sampleCoord(x, orientedW, outW)
-                val (sx, sy) = mapToEncoded(ox, oy, cropWidth, cropHeight, rot)
+                val ox = xMap[x]
+                val sx: Int
+                val sy: Int
+                when (rot) {
+                    0 -> { sx = ox; sy = oy }
+                    90 -> { sx = oy; sy = cropHeight - 1 - ox }
+                    180 -> { sx = cropWidth - 1 - ox; sy = cropHeight - 1 - oy }
+                    270 -> { sx = cropWidth - 1 - oy; sy = ox }
+                    else -> { sx = ox; sy = oy }
+                }
                 val idx = bufferOffset + (cropTop + sy) * rowStride + (cropLeft + sx) * pixelStride + sampleByteOffset
                 val raw = yBytes[idx]
                 output[rowOut + x] = if (lut != null) lut[raw.toInt() and 0xFF] else raw
@@ -93,6 +103,106 @@ object MediaCodecYPlaneExtractor {
         }
         return GrayFrame(outW, outH, output)
     }
+
+    private class YPlaneScratch {
+        private var cachedRot = -1
+        private var cachedCropW = -1
+        private var cachedCropH = -1
+        private var cachedOutW = -1
+        private var cachedOutH = -1
+        private var cachedPixelStride = -1
+        private var cachedSampleOffset = -1
+        var primarySrcOffsets = IntArray(0)
+            private set
+        var rowSourceCoords = IntArray(0)
+            private set
+
+        fun ensureExtractMaps(
+            rot: Int,
+            cropWidth: Int,
+            cropHeight: Int,
+            outW: Int,
+            outH: Int,
+            pixelStride: Int,
+            sampleByteOffset: Int,
+        ) {
+            if (cachedRot == rot &&
+                cachedCropW == cropWidth &&
+                cachedCropH == cropHeight &&
+                cachedOutW == outW &&
+                cachedOutH == outH &&
+                cachedPixelStride == pixelStride &&
+                cachedSampleOffset == sampleByteOffset
+            ) {
+                return
+            }
+            cachedRot = rot
+            cachedCropW = cropWidth
+            cachedCropH = cropHeight
+            cachedOutW = outW
+            cachedOutH = outH
+            cachedPixelStride = pixelStride
+            cachedSampleOffset = sampleByteOffset
+
+            val swaps = rot == 90 || rot == 270
+            val orientedW = if (swaps) cropHeight else cropWidth
+            val orientedH = if (swaps) cropWidth else cropHeight
+            if (!swaps) {
+                if (primarySrcOffsets.size < outW) primarySrcOffsets = IntArray(outW)
+                if (rowSourceCoords.size < outH) rowSourceCoords = IntArray(outH)
+                for (x in 0 until outW) {
+                    val ox = sampleCoord(x, orientedW, outW)
+                    val sx = if (rot == 180) cropWidth - 1 - ox else ox
+                    primarySrcOffsets[x] = sx * pixelStride + sampleByteOffset
+                }
+                for (y in 0 until outH) {
+                    val oy = sampleCoord(y, orientedH, outH)
+                    rowSourceCoords[y] = if (rot == 180) cropHeight - 1 - oy else oy
+                }
+            } else {
+                if (primarySrcOffsets.size < outH) primarySrcOffsets = IntArray(outH)
+                if (rowSourceCoords.size < outW) rowSourceCoords = IntArray(outW)
+                for (y in 0 until outH) {
+                    val oy = sampleCoord(y, orientedH, outH)
+                    val sx = if (rot == 90) oy else cropWidth - 1 - oy
+                    primarySrcOffsets[y] = sx * pixelStride + sampleByteOffset
+                }
+                for (x in 0 until outW) {
+                    val ox = sampleCoord(x, orientedW, outW)
+                    rowSourceCoords[x] = if (rot == 90) cropHeight - 1 - ox else ox
+                }
+            }
+        }
+
+        private var cachedPreviewSrcW = -1
+        private var cachedPreviewSrcH = -1
+        private var cachedPreviewOutW = -1
+        private var cachedPreviewOutH = -1
+        var previewXMap = IntArray(0)
+            private set
+        var previewYOffsets = IntArray(0)
+            private set
+
+        fun ensurePreviewMaps(srcW: Int, srcH: Int, w: Int, h: Int) {
+            if (cachedPreviewSrcW == srcW &&
+                cachedPreviewSrcH == srcH &&
+                cachedPreviewOutW == w &&
+                cachedPreviewOutH == h
+            ) {
+                return
+            }
+            cachedPreviewSrcW = srcW
+            cachedPreviewSrcH = srcH
+            cachedPreviewOutW = w
+            cachedPreviewOutH = h
+            if (previewXMap.size < w) previewXMap = IntArray(w)
+            if (previewYOffsets.size < h) previewYOffsets = IntArray(h)
+            for (x in 0 until w) previewXMap[x] = sampleCoord(x, srcW, w)
+            for (y in 0 until h) previewYOffsets[y] = sampleCoord(y, srcH, h) * srcW
+        }
+    }
+
+    private val scratchLocal = ThreadLocal.withInitial { YPlaneScratch() }
 
     /**
      * Direct extraction from a MediaCodec [ByteBuffer] (luma plane `image.planes[0].buffer`).
@@ -109,6 +219,7 @@ object MediaCodecYPlaneExtractor {
         rotationDegrees: Int,
         maximumDimension: Int,
         rowScratch: ByteArray? = null,
+        outputScratch: ByteArray? = null,
         targetWidth: Int? = null,
         targetHeight: Int? = null,
         expandLimitedRange: Boolean = false,
@@ -120,7 +231,7 @@ object MediaCodecYPlaneExtractor {
         require(sampleByteOffset in 0 until pixelStride)
         require(maximumDimension >= 1)
         val rot = ((rotationDegrees % 360) + 360) % 360
-        require(rot in setOf(0, 90, 180, 270))
+        require(rot == 0 || rot == 90 || rot == 180 || rot == 270)
 
         val basePos = buffer.position()
         val swaps = rot == 90 || rot == 270
@@ -132,7 +243,12 @@ object MediaCodecYPlaneExtractor {
         } else {
             outputSize(orientedW, orientedH, maximumDimension)
         }
-        val output = ByteArray(Math.multiplyExact(outW, outH))
+        val outPixelCount = Math.multiplyExact(outW, outH)
+        val output = if (outputScratch != null && outputScratch.size == outPixelCount) {
+            outputScratch
+        } else {
+            ByteArray(outPixelCount)
+        }
         val lut = if (expandLimitedRange) LIMITED_RANGE_TO_FULL_LUT else null
 
         val neededRowBytes = (cropWidth - 1) * pixelStride + sampleByteOffset + 1
@@ -141,51 +257,66 @@ object MediaCodecYPlaneExtractor {
         } else {
             ByteArray(neededRowBytes)
         }
-        val dup = buffer.duplicate()
+        val tlScratch = scratchLocal.get()!!
+        tlScratch.ensureExtractMaps(rot, cropWidth, cropHeight, outW, outH, pixelStride, sampleByteOffset)
+        val primaryOffsets = tlScratch.primarySrcOffsets
+        val rowCoords = tlScratch.rowSourceCoords
 
-        if (!swaps) {
-            for (y in 0 until outH) {
-                val oy = sampleCoord(y, orientedH, outH)
-                val sy = if (rot == 180) cropHeight - 1 - oy else oy
-                val rowStart = basePos + (cropTop + sy) * rowStride + cropLeft * pixelStride
-                dup.position(rowStart)
-                dup.get(scratch, 0, neededRowBytes)
-                val outRow = y * outW
-                if (rot == 0 && pixelStride == 1 && sampleByteOffset == 0 && !mirrorHorizontal) {
-                    if (lut != null) {
-                        for (x in 0 until outW) {
-                            output[outRow + x] = lut[scratch[sampleCoord(x, orientedW, outW)].toInt() and 0xFF]
+        try {
+            if (!swaps) {
+                for (y in 0 until outH) {
+                    val sy = rowCoords[y]
+                    val rowStart = basePos + (cropTop + sy) * rowStride + cropLeft * pixelStride
+                    buffer.position(rowStart)
+                    buffer.get(scratch, 0, neededRowBytes)
+                    val outRow = y * outW
+                    if (!mirrorHorizontal) {
+                        if (lut != null) {
+                            for (x in 0 until outW) {
+                                output[outRow + x] = lut[scratch[primaryOffsets[x]].toInt() and 0xFF]
+                            }
+                        } else {
+                            for (x in 0 until outW) {
+                                output[outRow + x] = scratch[primaryOffsets[x]]
+                            }
                         }
                     } else {
-                        for (x in 0 until outW) {
-                            output[outRow + x] = scratch[sampleCoord(x, orientedW, outW)]
+                        val lastCol = outW - 1
+                        if (lut != null) {
+                            for (x in 0 until outW) {
+                                output[outRow + lastCol - x] = lut[scratch[primaryOffsets[x]].toInt() and 0xFF]
+                            }
+                        } else {
+                            for (x in 0 until outW) {
+                                output[outRow + lastCol - x] = scratch[primaryOffsets[x]]
+                            }
                         }
                     }
-                } else {
-                    for (x in 0 until outW) {
-                        val ox = sampleCoord(x, orientedW, outW)
-                        val sx = if (rot == 180) cropWidth - 1 - ox else ox
-                        val raw = scratch[sx * pixelStride + sampleByteOffset]
-                        val destX = if (mirrorHorizontal) outW - 1 - x else x
-                        output[outRow + destX] = if (lut != null) lut[raw.toInt() and 0xFF] else raw
+                }
+            } else {
+                for (x in 0 until outW) {
+                    val sy = rowCoords[x]
+                    val rowStart = basePos + (cropTop + sy) * rowStride + cropLeft * pixelStride
+                    buffer.position(rowStart)
+                    buffer.get(scratch, 0, neededRowBytes)
+                    val destX = if (mirrorHorizontal) outW - 1 - x else x
+                    if (lut != null) {
+                        var outIdx = destX
+                        for (y in 0 until outH) {
+                            output[outIdx] = lut[scratch[primaryOffsets[y]].toInt() and 0xFF]
+                            outIdx += outW
+                        }
+                    } else {
+                        var outIdx = destX
+                        for (y in 0 until outH) {
+                            output[outIdx] = scratch[primaryOffsets[y]]
+                            outIdx += outW
+                        }
                     }
                 }
             }
-        } else {
-            for (x in 0 until outW) {
-                val ox = sampleCoord(x, orientedW, outW)
-                val sy = if (rot == 90) cropHeight - 1 - ox else ox
-                val rowStart = basePos + (cropTop + sy) * rowStride + cropLeft * pixelStride
-                dup.position(rowStart)
-                dup.get(scratch, 0, neededRowBytes)
-                val destX = if (mirrorHorizontal) outW - 1 - x else x
-                for (y in 0 until outH) {
-                    val oy = sampleCoord(y, orientedH, outH)
-                    val sx = if (rot == 90) oy else cropWidth - 1 - oy
-                    val raw = scratch[sx * pixelStride + sampleByteOffset]
-                    output[y * outW + destX] = if (lut != null) lut[raw.toInt() and 0xFF] else raw
-                }
-            }
+        } finally {
+            buffer.position(basePos)
         }
         return GrayFrame(outW, outH, output)
     }
@@ -198,32 +329,42 @@ object MediaCodecYPlaneExtractor {
         val src = frame.pixels
         val srcW = frame.width
         val srcH = frame.height
+        val xMap = IntArray(targetWidth) { sampleCoord(it, srcW, targetWidth) }
         for (y in 0 until targetHeight) {
             val sy = sampleCoord(y, srcH, targetHeight) * srcW
             val outRow = y * targetWidth
             for (x in 0 until targetWidth) {
-                output[outRow + x] = src[sy + sampleCoord(x, srcW, targetWidth)]
+                output[outRow + x] = src[sy + xMap[x]]
             }
         }
         return GrayFrame(targetWidth, targetHeight, output)
     }
 
     /** Builds a compact RGB_565 preview bitmap directly from a [GrayFrame] (already oriented). */
-    fun toPreviewBitmap(frame: GrayFrame, maxSide: Int = 384): Bitmap {
+    fun toPreviewBitmap(
+        frame: GrayFrame,
+        maxSide: Int = 384,
+        pixelScratch: IntArray? = null,
+    ): Bitmap {
         val (w, h) = outputSize(frame.width, frame.height, maxSide)
-        val pixels = IntArray(w * h)
+        val count = w * h
+        val pixels = if (pixelScratch != null && pixelScratch.size >= count) pixelScratch else IntArray(count)
         val src = frame.pixels
         val srcW = frame.width
         val srcH = frame.height
+        val tlScratch = scratchLocal.get()!!
+        tlScratch.ensurePreviewMaps(srcW, srcH, w, h)
+        val xMap = tlScratch.previewXMap
+        val yOffsets = tlScratch.previewYOffsets
         for (y in 0 until h) {
-            val sy = sampleCoord(y, srcH, h) * srcW
+            val sy = yOffsets[y]
             val outRow = y * w
             for (x in 0 until w) {
-                val luma = src[sy + sampleCoord(x, srcW, w)].toInt() and 0xFF
+                val luma = src[sy + xMap[x]].toInt() and 0xFF
                 pixels[outRow + x] = (0xFF shl 24) or (luma shl 16) or (luma shl 8) or luma
             }
         }
-        return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.RGB_565)
+        return Bitmap.createBitmap(pixels, 0, w, w, h, Bitmap.Config.RGB_565)
     }
 
     private fun outputSize(width: Int, height: Int, maxDim: Int): Pair<Int, Int> {

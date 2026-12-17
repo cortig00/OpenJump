@@ -1,5 +1,9 @@
 package com.openjump.app.data.backup
 
+import com.openjump.app.data.mobility.IMPORT_PENDING
+import com.openjump.app.data.mobility.MobilityRow
+import com.openjump.app.data.mobility.row
+
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
@@ -67,7 +71,16 @@ import java.security.MessageDigest
  */
 @Dao
 interface ManualBackupDao {
-    @Query("SELECT * FROM athletes ORDER BY id") suspend fun athletes(): List<BackupAthlete>
+    @Query(IMPORT_PENDING) suspend fun mobilityImportPending(): Boolean
+    @Query("SELECT * FROM mobility_evaluations ORDER BY id") suspend fun mobilityRows(): List<MobilityRow>
+    @Query("SELECT COUNT(*) FROM mobility_evaluations") suspend fun mobilityCount(): Int
+    @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertMobility(rows: List<MobilityRow>)
+
+    @Query(
+        "SELECT id, displayName, birthDate, sex, notes, createdAt, updatedAt, archivedAt, avatarKey, weightKg, heightCm " +
+            "FROM athletes ORDER BY id",
+    )
+    suspend fun athletes(): List<BackupAthlete>
     @Query("SELECT * FROM athlete_groups ORDER BY id") suspend fun groups(): List<BackupGroup>
     @Query("SELECT * FROM athlete_group_cross_ref ORDER BY groupId, athleteId") suspend fun memberships(): List<BackupMembership>
     @Query("SELECT * FROM testing_sessions ORDER BY id") suspend fun testingSessions(): List<BackupTestingSession>
@@ -81,7 +94,16 @@ interface ManualBackupDao {
     @Query("SELECT * FROM attempt_spatial_marks ORDER BY attemptId, type") suspend fun attemptSpatialMarks(): List<BackupAttemptSpatialMark>
     /** Explicit projection intentionally omits the private video URI. */
     @Query("SELECT id, sessionKey, athleteId, testingSessionId, exercise, loadKg, dateTime, source, observedFps, nominalFps, captureFps, timingMode, slowMotionFactor, calibrationFrameIndex, calibrationAX, calibrationAY, calibrationBX, calibrationBY, referenceLengthM, metersPerPixel, analysisVersion, minimumVelocityMps, noiseMultiplier, exitRatio, minimumDirectionHoldUs, stationaryDurationUs, pauseDurationUs, minimumPhaseDurationUs, minimumPhaseDisplacementM, romOutlierFraction, minimumMedianConfidence, maximumUncertainFraction, smoothingWindowSamples, velocityEnterMps, velocityExitMps, totalRepetitions, validRepetitions, bestMcv, setVelocityLoss, notes FROM encoder_sessions ORDER BY id") suspend fun encoderSessions(): List<BackupEncoderSession>
+    @Query("SELECT * FROM encoder_session_traces ORDER BY sessionId")
+    suspend fun encoderSessionTraces(): List<EncoderSessionTraceEntity>
+
     @Query("SELECT * FROM encoder_samples ORDER BY sessionId, ordinal") suspend fun encoderSamples(): List<BackupEncoderSample>
+    @Query(
+        "SELECT * FROM encoder_samples " +
+            "WHERE (:afterSessionId IS NULL OR sessionId > :afterSessionId OR (sessionId = :afterSessionId AND ordinal > :afterOrdinal)) " +
+            "ORDER BY sessionId, ordinal LIMIT :limit",
+    )
+    suspend fun encoderSamplesPage(afterSessionId: Long?, afterOrdinal: Int, limit: Int): List<BackupEncoderSample>
     @Query("SELECT * FROM encoder_repetitions ORDER BY sessionId, ordinal, id") suspend fun encoderRepetitions(): List<BackupEncoderRepetition>
     @Query("SELECT * FROM encoder_rep_metrics ORDER BY repetitionId, key") suspend fun encoderRepMetrics(): List<BackupEncoderRepMetric>
     @Query("SELECT * FROM fvp_assessments ORDER BY id") suspend fun fvpAssessments(): List<BackupFvpAssessment>
@@ -179,7 +201,7 @@ interface ManualBackupDao {
             attemptCalibrations = attemptCalibrations(),
             attemptSpatialMarks = attemptSpatialMarks(),
             encoderSessions = encoderSessions(),
-            encoderSamples = encoderSamples(),
+            encoderSamples = captureEncoderSamples(),
             encoderRepetitions = encoderRepetitions(),
             encoderRepMetrics = encoderRepMetrics(),
             fvpAssessments = fvpAssessments(),
@@ -187,8 +209,58 @@ interface ManualBackupDao {
             fvpAttempts = fvpAttempts(),
             angleAnalyses = angleAnalyses(),
             angleMarks = angleMarks(),
+            mobilityEvaluations = captureMobility(),
         ),
     )
+
+    private suspend fun captureEncoderSamples(): List<BackupEncoderSample> {
+        val result = ArrayList<BackupEncoderSample>()
+        encoderSessionTraces().forEach { trace ->
+            EncoderTraceCodec.decode(trace).forEach { e ->
+                result.add(
+                    BackupEncoderSample(
+                        sessionId = e.sessionId,
+                        ordinal = e.ordinal,
+                        frameIndex = e.frameIndex,
+                        sourcePtsUs = e.sourcePtsUs,
+                        physicalTimeUs = e.physicalTimeUs,
+                        rawPixelX = e.rawPixelX,
+                        rawPixelY = e.rawPixelY,
+                        rawMetricX = e.rawMetricX,
+                        rawMetricY = e.rawMetricY,
+                        smoothedMetricX = e.smoothedMetricX,
+                        smoothedMetricY = e.smoothedMetricY,
+                        velocityXMps = e.velocityXMps,
+                        velocityYMps = e.velocityYMps,
+                        confidence = e.confidence,
+                        trackingStatus = e.trackingStatus,
+                        observationKind = e.observationKind,
+                        fitResidualM = e.fitResidualM,
+                        gapBeforeUs = e.gapBeforeUs,
+                    ),
+                )
+            }
+        }
+        var afterSessionId: Long? = null
+        var afterOrdinal = -1
+        while (true) {
+            val page = encoderSamplesPage(afterSessionId, afterOrdinal, ENCODER_SAMPLE_PAGE_SIZE)
+            if (page.isEmpty()) break
+            result.addAll(page)
+            val last = page.last()
+            afterSessionId = last.sessionId
+            afterOrdinal = last.ordinal
+        }
+        if (result.size > 1) {
+            result.sortWith(compareBy<BackupEncoderSample>({ it.sessionId }, { it.ordinal }))
+        }
+        return result
+    }
+
+    private suspend fun captureMobility(): List<com.openjump.app.data.mobility.MobilityEvaluation> {
+        check(!mobilityImportPending()) { "Mobility import incomplete" }
+        return mobilityRows().map { it.evaluation() }
+    }
 
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertAthletes(rows: List<AthleteEntity>)
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertGroups(rows: List<GroupEntity>)
@@ -203,6 +275,7 @@ interface ManualBackupDao {
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertAttemptSpatialMarks(rows: List<AttemptSpatialMarkEntity>)
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertEncoderSessions(rows: List<EncoderSessionEntity>)
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertEncoderSamples(rows: List<EncoderSampleEntity>)
+    @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertEncoderSessionTraces(rows: List<EncoderSessionTraceEntity>)
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertEncoderRepetitions(rows: List<EncoderRepetitionEntity>)
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertEncoderRepMetrics(rows: List<EncoderRepMetricEntity>)
     @Insert(onConflict = OnConflictStrategy.ABORT) suspend fun insertFvpAssessments(rows: List<FvpAssessmentEntity>)
@@ -292,6 +365,7 @@ interface ManualBackupDao {
      * helper no cambia su comportamiento.
      */
     private suspend fun replaceLegacyTables(t: ManualBackupTables) {
+        check(!mobilityImportPending()) { "Mobility import incomplete" }
         // Las marcas cuelgan de los analisis y los analisis de `athletes` con NO_ACTION: se vacian
         // los hijos antes que los padres.
         clearAngleMarks()
@@ -307,6 +381,7 @@ interface ManualBackupDao {
         clearGroups()
         clearAthletes()
         insertAthletes(t.athletes.map { it.entity() })
+        insertMobility(t.mobilityEvaluations.map { it.row() })
         insertGroups(t.athleteGroups.map { it.entity() })
         insertMemberships(t.athleteGroupCrossRef.map { it.entity() })
         insertTestingSessions(t.testingSessions.map { it.entity() })
@@ -318,7 +393,18 @@ interface ManualBackupDao {
         insertAttemptCalibrations(t.attemptCalibrations.map { it.entity() })
         insertAttemptSpatialMarks(t.attemptSpatialMarks.map { it.entity() })
         insertEncoderSessions(t.encoderSessions.map { it.entity() })
-        insertEncoderSamples(t.encoderSamples.map { it.entity() })
+        if (t.encoderSamples.isNotEmpty()) {
+            val traces = t.encoderSamples
+                .groupBy { it.sessionId }
+                .entries
+                .sortedBy { it.key }
+                .map { (sessionId, samples) ->
+                    EncoderTraceCodec.encode(sessionId, samples.map { it.entity() })
+                }
+            traces.chunked(ENCODER_TRACE_INSERT_CHUNK).forEach { chunk ->
+                insertEncoderSessionTraces(chunk)
+            }
+        }
         insertEncoderRepetitions(t.encoderRepetitions.map { it.entity() })
         insertEncoderRepMetrics(t.encoderRepMetrics.map { it.entity() })
         insertFvpAssessments(t.fvpAssessments.map { it.entity() })
@@ -514,6 +600,7 @@ interface ManualBackupDao {
     @Query("SELECT COUNT(*) FROM attempt_spatial_marks") suspend fun attemptSpatialMarkCount(): Int
     @Query("SELECT COUNT(*) FROM encoder_sessions") suspend fun encoderSessionCount(): Int
     @Query("SELECT COUNT(*) FROM encoder_samples") suspend fun encoderSampleCount(): Int
+    @Query("SELECT COALESCE(SUM(sampleCount), 0) FROM encoder_session_traces") suspend fun encoderTraceSampleCount(): Int
     @Query("SELECT COUNT(*) FROM encoder_repetitions") suspend fun encoderRepetitionCount(): Int
     @Query("SELECT COUNT(*) FROM encoder_rep_metrics") suspend fun encoderRepMetricCount(): Int
     @Query("SELECT COUNT(*) FROM fvp_assessments") suspend fun fvpAssessmentCount(): Int
@@ -550,7 +637,7 @@ interface ManualBackupDao {
     @Query("SELECT COUNT(*) FROM angle_analysis_v2_frames") suspend fun angleV2FrameCount(): Int
     @Query("SELECT COUNT(*) FROM angle_analysis_v2_marks") suspend fun angleV2MarkCount(): Int
 
-    private suspend fun counts() = listOf(athleteCount(), groupCount(), membershipCount(), testingSessionCount(), testingParticipantCount(), assessmentCount(), attemptCount(), attemptEventCount(), attemptMetricCount(), attemptCalibrationCount(), attemptSpatialMarkCount(), encoderSessionCount(), encoderSampleCount(), encoderRepetitionCount(), encoderRepMetricCount(), fvpAssessmentCount(), fvpConditionCount(), fvpAttemptCount(), angleAnalysisCount(), angleMarkCount())
+    private suspend fun counts() = listOf(athleteCount(), groupCount(), membershipCount(), testingSessionCount(), testingParticipantCount(), assessmentCount(), attemptCount(), attemptEventCount(), attemptMetricCount(), attemptCalibrationCount(), attemptSpatialMarkCount(), encoderSessionCount(), encoderSampleCount() + encoderTraceSampleCount(), encoderRepetitionCount(), encoderRepMetricCount(), fvpAssessmentCount(), fvpConditionCount(), fvpAttemptCount(), angleAnalysisCount(), angleMarkCount(), mobilityCount())
 
     /**
      * Barrera TRANSITORIA fail-closed: cualquier fila en cualquiera de las tres tablas V2 bloquea
@@ -562,7 +649,7 @@ interface ManualBackupDao {
         if (!rows.isEmpty) throw ManualBackupV2BlockedException(rows)
     }
 
-    private fun ManualBackupTables.counts() = listOf(athletes.size, athleteGroups.size, athleteGroupCrossRef.size, testingSessions.size, testingParticipants.size, assessments.size, attempts.size, attemptEvents.size, attemptMetrics.size, attemptCalibrations.size, attemptSpatialMarks.size, encoderSessions.size, encoderSamples.size, encoderRepetitions.size, encoderRepMetrics.size, fvpAssessments.size, fvpConditions.size, fvpAttempts.size, angleAnalyses.size, angleMarks.size)
+    private fun ManualBackupTables.counts() = listOf(athletes.size, athleteGroups.size, athleteGroupCrossRef.size, testingSessions.size, testingParticipants.size, assessments.size, attempts.size, attemptEvents.size, attemptMetrics.size, attemptCalibrations.size, attemptSpatialMarks.size, encoderSessions.size, encoderSamples.size, encoderRepetitions.size, encoderRepMetrics.size, fvpAssessments.size, fvpConditions.size, fvpAttempts.size, angleAnalyses.size, angleMarks.size, mobilityEvaluations.size)
 }
 
 data class ForeignKeyViolation(val table: String, val rowid: Long, val parent: String, val fkid: Int)
@@ -839,3 +926,6 @@ private fun SemanticFingerprintSink.encodeMark(row: AngleAnalysisV2MarkEntity) {
     double(row.pointCX)
     double(row.pointCY)
 }
+
+private const val ENCODER_SAMPLE_PAGE_SIZE = 2_000
+private const val ENCODER_TRACE_INSERT_CHUNK = 100

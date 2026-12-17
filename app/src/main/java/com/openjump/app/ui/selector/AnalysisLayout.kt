@@ -1,6 +1,7 @@
 package com.openjump.app.ui.selector
 
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import com.openjump.app.ui.theme.Spacing
 
@@ -89,6 +91,7 @@ internal fun AnalysisPaneLayout(
     video: @Composable (Modifier) -> Unit,
     controls: @Composable () -> Unit,
     fixedPortraitVideo: Boolean = false,
+    videoDock: (@Composable () -> Unit)? = null,
 ) {
     if (mode == AnalysisLayoutMode.LANDSCAPE) {
         // Landscape: side-by-side video (left, fit-within) + scrollable
@@ -121,28 +124,38 @@ internal fun AnalysisPaneLayout(
             }
         }
     } else if (fixedPortraitVideo) {
-        // Fixed portrait layout for temporal jumps: large video pinned on top (always visible,
-        // so feet stay in view on 9:16 portrait clips) + compact controls below without global scroll.
+        // Fixed portrait layout for temporal jumps: full-bleed video + attached dark dock pinned on top
+        // (so feet stay in view on 9:16 portrait clips) + compact event controls below without scroll.
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = Spacing.md, vertical = Spacing.xs),
+            modifier = Modifier.fillMaxSize(),
         ) {
-            header()
-            Box(
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.md),
+            ) {
+                header()
+            }
+            Column(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.Center,
+                    .fillMaxWidth()
+                    .background(Color.Black),
             ) {
-                video(
-                    Modifier.aspectRatio(aspectRatio),
-                )
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    video(Modifier.fillMaxSize())
+                }
+                videoDock?.invoke()
             }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = Spacing.xs)
+                    .padding(horizontal = Spacing.md, vertical = Spacing.xs)
                     .testTag(AnalysisLayout.CONTROLS_PANE_TAG),
             ) {
                 controls()

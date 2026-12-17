@@ -254,6 +254,17 @@ class AngleEditorState private constructor(
         }
 
     /**
+     * Retrocede únicamente el último punto del borrador A/B/C, conservando los anteriores.
+     * Idempotente cuando el borrador ya está vacío.
+     */
+    fun undoDraftPoint(): AngleEditorOutcome =
+        if (draft.points.isEmpty()) {
+            AngleEditorOutcome.Applied(this)
+        } else {
+            AngleEditorOutcome.Applied(copy(draft = AngleDraft(draft.points.dropLast(1))))
+        }
+
+    /**
      * Renombra un ángulo.
      *
      * Un nombre vacío o solo con espacios se rechaza con [AngleEditorRejection.BlankName]. Un nombre

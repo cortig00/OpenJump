@@ -1,5 +1,6 @@
 package com.openjump.app.ui.result
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +36,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -67,10 +69,12 @@ fun SavedResultScreen(
     var sharingCard by rememberSaveable { mutableStateOf(false) }
     var shareError by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
+    val resources = LocalResources.current
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
     val shareScope = rememberCoroutineScope()
     var showOverflowMenu by remember { mutableStateOf(false) }
+    BackHandler(enabled = deleting || noteState.saving) {}
     val contentState = state as? SavedResultState.Content
     val contentModel = contentState?.model
     Scaffold(
@@ -79,33 +83,23 @@ fun SavedResultScreen(
                 title = contentModel?.let { stringResource(it.protocolId.titleResource()) }
                     ?: stringResource(R.string.result_saved_title),
                 subtitle = contentModel?.let {
-                    stringResource(R.string.result_subtitle, stringResource(it.method.titleResource()))
+                    stringResource(it.method.titleResource())
                 },
-                onNavigationClick = { if (!noteState.saving) onBack() },
+                onNavigationClick = { if (!deleting && !noteState.saving) onBack() },
                 navigationContentDescription = stringResource(R.string.common_back),
                 actions = {
                     if (contentModel != null) {
-                        val shareDescription = stringResource(R.string.result_share_action)
-                        FilledTonalButton(
+                        IconButton(
                             onClick = {
                                 shareError = false
                                 showShareDialog = true
                             },
                             enabled = !deleting && !noteState.saving && !sharingCard,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier
-                                .heightIn(min = 40.dp)
-                                .semantics { contentDescription = shareDescription },
+                            modifier = Modifier.size(48.dp),
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_angle_share),
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                stringResource(R.string.common_share),
-                                style = MaterialTheme.typography.labelLarge,
+                                contentDescription = stringResource(R.string.result_share_action),
                             )
                         }
                         Box {
@@ -113,8 +107,12 @@ fun SavedResultScreen(
                             IconButton(
                                 onClick = { showOverflowMenu = true },
                                 enabled = !deleting && !noteState.saving,
+                                modifier = Modifier.size(48.dp),
                             ) {
-                                ResultOverflowDotsIcon(contentDescription = moreDescription)
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_more_vert),
+                                    contentDescription = moreDescription,
+                                )
                             }
                             DropdownMenu(
                                 expanded = showOverflowMenu,
@@ -125,6 +123,14 @@ fun SavedResultScreen(
                                         Text(
                                             stringResource(R.string.result_delete_action),
                                             color = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_delete_outline),
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(20.dp),
                                         )
                                     },
                                     enabled = !deleting && !noteState.saving,
@@ -142,12 +148,13 @@ fun SavedResultScreen(
     ) { padding ->
         when (val current = state) {
             SavedResultState.Loading -> LoadingResult(Modifier.padding(padding))
-            is SavedResultState.Content -> ResultContent(
+            is SavedResultState.Content -> JumpResultTabbedContent(
                 model = current.model,
                 modifier = Modifier.fillMaxSize().padding(padding),
                 noteEnabled = !deleting && !noteState.saving,
                 onNoteEdit = { editNote = true },
                 onNoteDelete = { editNote = true },
+                athleteName = current.athleteName,
             )
             SavedResultState.Missing -> ResultProblem(
                 title = stringResource(R.string.result_not_found),
@@ -166,7 +173,7 @@ fun SavedResultScreen(
     }
 
     if (showShareDialog && contentModel != null) {
-        val protocolTitle = stringResource(contentModel.protocolId.titleResource())
+        val protocolTitle = jumpShareTitle(resources, contentModel.protocolId, contentModel.attempt.side)
         val methodLabel = stringResource(contentModel.method.titleResource())
         val primaryLabel = stringResource(contentModel.primaryMetric.key.titleResource())
         val primaryValue = ResultText.formatMetric(contentModel.primaryMetric, locale, unitSystem)
@@ -210,14 +217,14 @@ fun SavedResultScreen(
                 secondaryMetrics = secondaryMetrics,
                 estimatedPowerMetrics = estimatedPowerMetrics,
                 estimatedPowerNote = if (estimatedPowerMetrics.isNotEmpty()) estPowerNote else null,
-                dateLabel = contentModel.dateTime?.let(Formatting::dateTimeToText),
+                dateLabel = contentModel.dateTime?.let { Formatting.dateTimeToText(it, locale) },
                 athleteName = contentState.athleteName,
                 footerLabel = footerLabel,
             )
         }
-        val frameRequests = remember(contentState.shareEvents, context) {
+        val frameRequests = remember(contentState.shareEvents, resources) {
             selectStoredJumpShareFrameRequests(contentState.shareEvents) { event ->
-                context.getString(event.type.titleResource(short = true))
+                resources.getString(event.type.titleResource(short = true))
             }
         }
         val readyLabel = stringResource(R.string.video_hud_phase_ready)
@@ -270,7 +277,7 @@ fun SavedResultScreen(
             onDraftChange = viewModel::editNote,
             onSave = { viewModel.saveNote { editNote = false } },
             onDelete = if (contentModel?.note != null) {{ viewModel.deleteNote { editNote = false } }} else null,
-            onRetry = viewModel::retryNote,
+            onRetry = { viewModel.retryNote { editNote = false } },
             onDismiss = { editNote = false },
         )
     }
@@ -286,6 +293,7 @@ fun SavedResultScreen(
                         confirmDelete = false
                         viewModel.delete(onDeleted)
                     },
+                    modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                     Text(
                         stringResource(R.string.result_delete_action),
@@ -294,7 +302,10 @@ fun SavedResultScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { confirmDelete = false }) {
+                TextButton(
+                    onClick = { confirmDelete = false },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text(stringResource(R.string.common_cancel))
                 }
             },

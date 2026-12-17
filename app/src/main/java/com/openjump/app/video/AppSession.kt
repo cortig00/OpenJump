@@ -697,15 +697,17 @@ object AppSession {
                         metersPerPixel = lengthM / existingPerspective.effectiveVerticalDiameterPx,
                     )
                 }
-                pointA != null && pointB != null && calibrationFrame != null -> {
+                existingCalibration != null && current.automaticPlateCalibration &&
+                    pointA != null && pointB != null && calibrationFrame != null -> {
                     MetricCalibrator.create(calibrationFrame, pointA, pointB, value / 100.0)
                 }
-                else -> null
+                else -> existingCalibration
             }
+            val calibrationChanged = recalibrated != existingCalibration
             current.copy(
                 sessionPlateDiameterCm = value,
                 calibration = recalibrated,
-                tracking = emptyList(),
+                tracking = if (calibrationChanged) emptyList() else current.tracking,
             )
         }
         _encoderAnalysis.value = null
@@ -855,7 +857,10 @@ object AppSession {
         _draft.update { current ->
             if (current?.protocolId != ProtocolId.HORIZONTAL) return@update current
             val horizontal = current.horizontalJump ?: return@update current
-            current.copy(horizontalJump = horizontal.moveCalibrationPoint(isPointA, point))
+            current.copy(
+                horizontalJump = horizontal.moveCalibrationPoint(isPointA, point),
+                events = current.events - EventKey(EventType.LANDING),
+            )
         }
     }
 
@@ -887,8 +892,9 @@ object AppSession {
     }
 
     /**
-     * Attaches a completed real-time camera tracking set (without a saved MP4 file) so it flows
-     * seamlessly into [com.openjump.app.ui.encoder.EncoderResultScreen] for full review and saving.
+     * Attaches a completed real-time camera tracking set (optionally paired with a concurrently
+     * recorded MP4 file) so it flows seamlessly into [com.openjump.app.ui.encoder.EncoderResultScreen]
+     * for full review, HUD export, and saving.
      */
     fun attachLiveEncoderResult(
         setup: EncoderSetup,
@@ -896,17 +902,19 @@ object AppSession {
         calibration: com.openjump.app.measurement.MetricCalibration,
         tracking: List<TrackingFrameResult>,
         analysis: EncoderAnalysis,
+        videoUri: Uri? = null,
+        videoIndex: VideoFrameIndex? = null,
     ) {
         val current = checkNotNull(_encoderDraft.value) { "No hay una sesión de encoder activa." }
-        _videoUri.value = null
-        _frameIndex.value = null
+        _videoUri.value = videoUri
+        _frameIndex.value = videoIndex
         _currentFrameIndex.value = 0
         _encoderDraft.value = current.copy(
             sessionKey = UUID.randomUUID().toString(),
             setup = setup,
             sessionPlateDiameterCm = plateDiameterCm,
             source = VideoSource.RECORDED,
-            videoUri = null,
+            videoUri = videoUri?.toString(),
             timingDecision = analysis.timingDecision,
             calibrationPointA = calibration.pointA,
             calibrationPointB = calibration.pointB,
@@ -928,14 +936,19 @@ object AppSession {
     fun step(delta: Int) = setFrameIndex(_currentFrameIndex.value + delta)
 
     /** Stores the canonical PTS of the frame already confirmed on the SurfaceView. */
-    fun markAt(type: EventType, visibleFrameIndex: Int, ordinal: Int = 0) {
-        val index = _frameIndex.value ?: return
-        if (visibleFrameIndex !in 0 until index.frameCount) return
+    fun markAt(type: EventType, visibleFrameIndex: Int, ordinal: Int = 0): Boolean {
+        val index = _frameIndex.value ?: return false
+        if (visibleFrameIndex !in 0 until index.frameCount) return false
+        val current = _draft.value ?: return false
         val key = EventKey(type, ordinal)
         val mark = eventMark(index, key, visibleFrameIndex, index.timeOf(visibleFrameIndex))
-        _draft.update { current ->
-            current?.copy(events = current.events + (key to mark))
-        }
+        return _draft.compareAndSet(current, current.copy(events = current.events + (key to mark)))
+    }
+
+    /** A stale undo action must never overwrite a later edit or another attempt. */
+    internal fun undoMark(expected: MeasurementDraft, original: EventMark): Boolean {
+        if (original.key !in expected.events) return false
+        return _draft.compareAndSet(expected, expected.copy(events = expected.events + (original.key to original)))
     }
 
     private fun eventMark(index: VideoFrameIndex, key: EventKey, frameIndex: Int, ptsUs: Long): EventMark =

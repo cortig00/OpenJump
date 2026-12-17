@@ -7,8 +7,12 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Range
 import android.util.Size
+import androidx.camera.core.Camera
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.Preview
 import androidx.camera.core.SessionConfig
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FileOutputOptions
 import androidx.camera.video.HighSpeedVideoSessionConfig
@@ -43,6 +47,7 @@ class JumpCameraController(
         fun onProfilesChanged(profiles: List<CameraProductProfile>) = Unit
         fun onUnavailableFpsChanged(fps: Set<Int>) = Unit
         fun onProfileChanged(profile: CameraProductProfile?) = Unit
+        fun onAfAeLockChanged(locked: Boolean) = Unit
         fun onStarted() = Unit
         /** CameraX recording time for the on-screen counter; output timing still comes from PTS. */
         fun onRecordingDuration(durationNanos: Long) = Unit
@@ -73,6 +78,8 @@ class JumpCameraController(
     private var owner: LifecycleOwner? = null
     private var discovery: CameraXProfileCatalog.Discovery? = null
     private var activeProfile: CameraProductProfile? = null
+    private var boundCamera: Camera? = null
+    private var afAeLocked = false
     private var recording: Recording? = null
     private var recordingFile: File? = null
     private var finalizing = false
@@ -86,8 +93,18 @@ class JumpCameraController(
     private var explicitDiscardToken: Long? = null
     private var disposed = false
 
-    private companion object {
-        const val PREVIEW_START_TIMEOUT_MILLIS = 1_500L
+    companion object {
+        private const val PREVIEW_START_TIMEOUT_MILLIS = 1_500L
+        // Process-level cache of qualified rear-camera profiles per CameraIdentifier so reopening
+        // camera or toggling FPS/resolution avoids 8-10 synchronous Camera2 session-config probes.
+        private val qualifiedProfilesCache =
+            java.util.concurrent.ConcurrentHashMap<String, List<CameraProductProfile>>()
+
+        /** Same rear-camera checks as recording, without opening a camera from Settings. */
+        internal fun knownFrameRates(): Set<Int>? {
+            val profiles = qualifiedProfilesCache.values.singleOrNull() ?: return null
+            return CameraPreviewIncompatibilityCache.filter(profiles).mapTo(mutableSetOf()) { it.fps }
+        }
     }
 
     fun configure(
@@ -126,7 +143,10 @@ class JumpCameraController(
                 fail(token, context.getString(R.string.camera_query_error, context.getString(R.string.camera_backend_camerax)))
                 return@addListener
             }
-            val qualified = qualifyProfiles(found)
+            val cameraId = found.cameraInfo.cameraIdentifier.toString()
+            val qualified = qualifiedProfilesCache[cameraId] ?: qualifyProfiles(found).also {
+                if (it.isNotEmpty()) qualifiedProfilesCache[cameraId] = it
+            }
             discovery = found.copy(profiles = qualified)
             // Emit the filtered usable snapshot so the UI never retains a stale profile
             // rejected in this process session. The full qualified catalog stays in
@@ -144,6 +164,48 @@ class JumpCameraController(
         preferredFps: Int,
         resolution: CameraResolutionPreference = CameraResolutionPreference.AUTO,
     ) = configure(owner, preferredFps, resolution)
+
+    /**
+     * Toggles autofocus and auto-exposure lock at the center of the viewfinder so focus and
+     * shutter speed stay steady across a high-speed jump or lift take.
+     */
+    fun toggleAfAeLock() {
+        if (disposed || machine.state != JumpCameraState.READY) return
+        val camera = boundCamera ?: return
+        if (afAeLocked) {
+            runCatching { camera.cameraControl.cancelFocusAndMetering() }
+            setAfAeLocked(false)
+            return
+        }
+        lockAfAeAt(previewView.width * 0.5f, previewView.height * 0.5f)
+    }
+
+    /**
+     * Focuses and locks autofocus + auto-exposure on a specific point in the preview so the
+     * athlete or barbell stays sharp and evenly exposed throughout the take.
+     */
+    fun lockAfAeAt(xPx: Float, yPx: Float): Boolean {
+        if (disposed || machine.state != JumpCameraState.READY) return false
+        val camera = boundCamera ?: return false
+        val vw = previewView.width.toFloat()
+        val vh = previewView.height.toFloat()
+        if (vw <= 1f || vh <= 1f) return false
+        val clampedX = xPx.coerceIn(0f, vw)
+        val clampedY = yPx.coerceIn(0f, vh)
+        val started = runCatching {
+            val point = previewView.meteringPointFactory.createPoint(clampedX, clampedY)
+            val action = FocusMeteringAction.Builder(
+                point,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE,
+            )
+                .disableAutoCancel()
+                .build()
+            camera.cameraControl.startFocusAndMetering(action)
+            true
+        }.getOrDefault(false)
+        if (started) setAfAeLocked(true)
+        return started
+    }
 
     fun startRecording() {
         if (disposed || machine.state != JumpCameraState.READY || finalizing) return
@@ -418,12 +480,9 @@ class JumpCameraController(
         }
         val candidate = candidates[index]
         val graph = runCatching { buildGraph(candidate, found.cameraInfo) }.getOrNull()
-        val graphSupported = graph != null && runCatching {
-            found.cameraInfo.isSessionConfigSupported(graph.sessionConfig) &&
-                found.cameraInfo.getSupportedFrameRateRanges(graph.sessionConfig)
-                    .contains(graph.range)
-        }.getOrDefault(false)
-        if (!graphSupported) {
+        // Candidates are already qualified via CameraInfo before reaching bindFirstSupported;
+        // avoid repeating synchronous Camera2 session-config queries on the main thread here.
+        if (graph == null) {
             if (!readiness.skipCandidate(readinessGeneration, index)) {
                 fail(token, context.getString(R.string.camera_backend_camerax))
                 return
@@ -455,6 +514,8 @@ class JumpCameraController(
             }
             return
         }
+        boundCamera = bound
+        setAfAeLocked(false)
         currentRecorder = graph.recorder
         currentVideoCapture = graph.videoCapture
         activeProfile = candidate
@@ -643,8 +704,16 @@ class JumpCameraController(
         val range = Range(profile.fps, profile.fps)
         val recorder = buildRecorder(profile)
         val video = VideoCapture.Builder(recorder).build()
+        val previewResolutionSelector = ResolutionSelector.Builder()
+            .setResolutionStrategy(
+                ResolutionStrategy(
+                    Size(profile.width, profile.height),
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
+                ),
+            )
+            .build()
         val preview = Preview.Builder()
-            .setTargetResolution(Size(profile.width, profile.height))
+            .setResolutionSelector(previewResolutionSelector)
             .build()
         preview.setSurfaceProvider(previewView.surfaceProvider)
         return Graph(
@@ -993,7 +1062,15 @@ class JumpCameraController(
     }
 
     private fun unbindSafely() {
+        boundCamera = null
+        setAfAeLocked(false)
         runCatching { provider?.unbindAll() }
+    }
+
+    private fun setAfAeLocked(locked: Boolean) {
+        if (afAeLocked == locked) return
+        afAeLocked = locked
+        listener.onAfAeLockChanged(locked)
     }
 
     private fun notifyState(state: JumpCameraState) = listener.onStateChanged(state)

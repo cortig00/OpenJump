@@ -58,6 +58,7 @@ import com.openjump.app.ui.theme.OpenJumpTheme
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
+import com.openjump.app.ui.currentAppLocale
 import java.util.Locale
 
 /**
@@ -422,7 +423,7 @@ private fun FvpHistoryRow(
     onOpen: () -> Unit,
     onToggleCompare: () -> Unit,
 ) {
-    val locale = Locale.getDefault()
+    val locale = currentAppLocale()
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -496,6 +497,7 @@ private fun FvpHistoryRow(
 @Composable
 private fun FvpComparisonCard(comparison: FvpComparison.Loaded) {
     val context = comparison.policy.context
+    val locale = currentAppLocale()
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = ShapeTokens.medium,
@@ -506,12 +508,12 @@ private fun FvpComparisonCard(comparison: FvpComparison.Loaded) {
             listOf(comparison.first, comparison.second).forEach { stored ->
                 Text(
                     Formatting.dateTimeToText(stored.assessment.dateTime) +
-                        " · F0 " + String.format(Locale.getDefault(), "%.1f", stored.assessment.f0N) + " N" +
+                        " · F0 " + String.format(locale, "%.1f", stored.assessment.f0N) + " N" +
                         " · V0 " + (
-                            stored.assessment.v0Mps?.let { String.format(Locale.getDefault(), "%.2f", it) } ?: "—"
+                            stored.assessment.v0Mps?.let { String.format(locale, "%.2f", it) } ?: "—"
                             ) + " m/s" +
                         " · Pmax " + (
-                            stored.assessment.pmaxW?.let { String.format(Locale.getDefault(), "%.0f", it) } ?: "—"
+                            stored.assessment.pmaxW?.let { String.format(locale, "%.0f", it) } ?: "—"
                             ) + " W",
                     style = OpenJumpTypes.Body,
                 )

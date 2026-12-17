@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -52,6 +53,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -63,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -82,6 +85,9 @@ import com.openjump.app.R
 import com.openjump.app.encoder.EncoderAnalysis
 import com.openjump.app.encoder.EncoderMetricKey
 import com.openjump.app.protocol.EventMark
+import com.openjump.app.protocol.MeasurementSide
+import com.openjump.app.protocol.ProtocolId
+import com.openjump.app.ui.titleResource
 import com.openjump.app.protocol.MetricKey
 import com.openjump.app.protocol.MetricValue
 import com.openjump.app.protocol.StoredEvent
@@ -90,6 +96,7 @@ import com.openjump.app.ui.theme.OpenJumpTheme
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
+import com.openjump.app.video.HardwareVideoFrameExtractor
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
@@ -99,7 +106,18 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+internal fun jumpShareTitle(resources: Resources, protocol: ProtocolId, side: MeasurementSide?): String {
+    val title = resources.getString(protocol.titleResource())
+    if (protocol != ProtocolId.UNILATERAL || side == null) return title
+    val sideLabel = when (side) {
+        MeasurementSide.LEFT -> R.string.protocol_side_left
+        MeasurementSide.RIGHT -> R.string.protocol_side_right
+    }
+    return "$title · ${resources.getString(sideLabel)}"
+}
+
 enum class ShareCardAspect(val widthPx: Int, val heightPx: Int) {
+    SQUARE_1_1(1080, 1080),
     PORTRAIT_4_5(1080, 1350),
     STORY_9_16(1080, 1920),
 }
@@ -112,12 +130,34 @@ data class ShareCardFrameRequest(
 data class ShareCardPhotoFrame(
     val label: String,
     val bitmap: Bitmap,
+    val useFit: Boolean = false,
+    val id: String = label,
 )
 
 data class ShareCardRepetitionBar(
     val repNumber: Int,
     val value: Double,
     val displayValue: String,
+)
+
+data class ShareCardBilateralBlock(
+    val leftLabel: String,
+    val leftValue: String,
+    val leftNumeric: Double? = null,
+    val rightLabel: String,
+    val rightValue: String,
+    val rightNumeric: Double? = null,
+    val asymmetryLabel: String,
+    val asymmetryValue: String,
+    val asymmetrySubtext: String? = null,
+    val isWarning: Boolean = false,
+)
+
+data class ShareCardSummaryRow(
+    val title: String,
+    val leftValue: String,
+    val rightValue: String,
+    val deltaValue: String? = null,
 )
 
 data class ShareCardOptions(
@@ -127,6 +167,8 @@ data class ShareCardOptions(
     val includeRepetitionChart: Boolean = true,
     val includeSecondaryMetrics: Boolean = true,
     val includeEstimatedPower: Boolean = true,
+    val includeAsymmetry: Boolean = true,
+    val includePhotoLabels: Boolean = true,
     val includeAthleteName: Boolean = false,
     val includeBranding: Boolean = true,
 )
@@ -151,6 +193,11 @@ data class JumpResultShareCardData(
     val repetitionBars: List<ShareCardRepetitionBar> = emptyList(),
     val repetitionChartLegendBest: String? = null,
     val repetitionChartLegendFatigue: String? = null,
+    val bilateral: ShareCardBilateralBlock? = null,
+    val summaryRows: List<ShareCardSummaryRow> = emptyList(),
+    val summaryLeftHeader: String? = null,
+    val summaryRightHeader: String? = null,
+    val summaryDeltaHeader: String? = null,
 ) {
     /** Returns a copy honoring the user's privacy choice regarding the athlete's name. */
     fun withPrivacy(includeAthleteName: Boolean): JumpResultShareCardData =
@@ -164,6 +211,27 @@ data class JumpResultShareCardData(
         estimatedPowerNote = if (options.includeEstimatedPower) estimatedPowerNote else null,
         repetitionBars = if (options.includeRepetitionChart) repetitionBars else emptyList(),
     )
+}
+
+/**
+ * Resolves the active 1-photo or 2-photo selection for the Share Studio from [available].
+ * Keeps indices clamped to valid bounds and supports swapping left/right cleanly.
+ */
+internal fun resolveShareStudioPhotos(
+    available: List<ShareCardPhotoFrame>,
+    comparisonMode: Boolean,
+    leftIndex: Int,
+    rightIndex: Int,
+): List<ShareCardPhotoFrame> {
+    if (available.isEmpty()) return emptyList()
+    val safeLeft = leftIndex.coerceIn(0, available.lastIndex)
+    if (!comparisonMode || available.size == 1) {
+        return listOf(available[safeLeft])
+    }
+    val safeRight = rightIndex.coerceIn(0, available.lastIndex).let { idx ->
+        if (idx == safeLeft) (safeLeft + 1) % available.size else idx
+    }
+    return listOf(available[safeLeft], available[safeRight])
 }
 
 /**
@@ -262,11 +330,30 @@ object ShareCardFrameExtractor {
         requests: List<ShareCardFrameRequest>,
     ): List<ShareCardPhotoFrame> {
         if (videoUriString.isNullOrBlank() || requests.isEmpty()) return emptyList()
+        val capped = requests.take(2)
+        val parsedUri = runCatching { Uri.parse(videoUriString) }.getOrNull() ?: return emptyList()
+        if (parsedUri.scheme == "file") {
+            val path = parsedUri.path ?: return emptyList()
+            if (!File(path).isFile) return emptyList()
+        }
+
+        // Tier 0: Media3 hardware FrameExtractor (fast exact-PTS decoding + HDR tone mapping).
+        val hwBitmaps = HardwareVideoFrameExtractor.extractFrames(
+            context = context,
+            uri = parsedUri,
+            ptsUsList = capped.map { it.ptsUs.coerceAtLeast(0L) },
+            maxDimensionPx = MAX_EXTRACTED_SIDE_PX,
+        )
+        if (hwBitmaps.size == capped.size && hwBitmaps.all { it != null }) {
+            return capped.mapIndexed { idx, req -> ShareCardPhotoFrame(req.label, hwBitmaps[idx]!!) }
+        }
+        hwBitmaps.forEach { if (it != null && !it.isRecycled) it.recycle() }
+
         return withContext(Dispatchers.IO) {
             val retriever = MediaMetadataRetriever()
             val extracted = mutableListOf<ShareCardPhotoFrame>()
             try {
-                val uri = Uri.parse(videoUriString)
+                val uri = parsedUri
                 var opened = false
                 if (uri.scheme == "file") {
                     val path = uri.path ?: return@withContext emptyList()
@@ -286,7 +373,7 @@ object ShareCardFrameExtractor {
                     }
                 }
                 if (!opened) return@withContext emptyList()
-                for (request in requests.take(2)) {
+                for (request in capped) {
                     val bmp = extractScaledFrame(retriever, request.ptsUs.coerceAtLeast(0L))
                     if (bmp != null) {
                         extracted += ShareCardPhotoFrame(request.label, bmp)
@@ -450,6 +537,31 @@ object JumpResultShareCardRenderer {
     private const val MAX_SECONDARY_METRICS = 4
     private const val MAX_ESTIMATED_POWER_METRICS = 2
 
+    fun renderPngToFile(
+        outputFile: File,
+        data: JumpResultShareCardData,
+        options: ShareCardOptions = ShareCardOptions(includePhotos = false),
+        photos: List<ShareCardPhotoFrame> = emptyList(),
+        logoBitmap: Bitmap? = null,
+    ) {
+        val bitmap = renderBitmap(
+            data = data,
+            options = options,
+            photos = photos,
+            logoBitmap = logoBitmap,
+            scale = 1f,
+        )
+        try {
+            java.io.BufferedOutputStream(java.io.FileOutputStream(outputFile)).use { stream ->
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)) {
+                    "Unable to compress result share card PNG."
+                }
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     fun renderPngBytes(
         data: JumpResultShareCardData,
         options: ShareCardOptions = ShareCardOptions(includePhotos = false),
@@ -541,8 +653,12 @@ object JumpResultShareCardRenderer {
         val w = options.aspect.widthPx.toFloat()
         val h = options.aspect.heightPx.toFloat()
         val isStory = options.aspect == ShareCardAspect.STORY_9_16
+        val isSquare = options.aspect == ShareCardAspect.SQUARE_1_1
         val hasPhotos = photos.isNotEmpty()
         val hasChart = data.repetitionBars.isNotEmpty()
+        val hasBilateral = data.bilateral != null
+        val hasSummaryRows = data.summaryRows.isNotEmpty()
+        val hasStandaloneHero = hasBilateral || !hasSummaryRows || data.primaryValue.isNotBlank()
         val shownEstimated = data.estimatedPowerMetrics.take(MAX_ESTIMATED_POWER_METRICS)
         val shownMetrics = data.secondaryMetrics.take(MAX_SECONDARY_METRICS) + shownEstimated
         val estimatedNote = data.estimatedPowerNote?.takeIf { shownEstimated.isNotEmpty() && it.isNotBlank() }
@@ -569,17 +685,21 @@ object JumpResultShareCardRenderer {
         }
         canvas.drawRect(0f, 0f, w, 14f, accentPaint)
 
-        val margin = 68f
+        val margin = if (isSquare) 56f else 68f
         val contentWidth = w - 2 * margin
-        var cursorY = if (isStory) 118f else 88f
+        var cursorY = when {
+            isStory -> 118f
+            isSquare -> 76f
+            else -> 88f
+        }
 
         // Header: OpenJump official icon + brand mark (optional) + date
         if (options.includeBranding || !data.dateLabel.isNullOrBlank()) {
             if (options.includeBranding) {
                 var brandX = margin
                 if (logoBitmap != null && !logoBitmap.isRecycled) {
-                    val iconSize = 44f
-                    val iconTop = cursorY - 34f
+                    val iconSize = if (isSquare) 40f else 44f
+                    val iconTop = cursorY - 32f
                     val iconRect = RectF(brandX, iconTop, brandX + iconSize, iconTop + iconSize)
                     val clip = Path().apply {
                         addRoundRect(iconRect, 12f, 12f, Path.Direction.CW)
@@ -601,7 +721,7 @@ object JumpResultShareCardRenderer {
                 }
                 val brandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = palette.brand
-                    textSize = 34f
+                    textSize = if (isSquare) 30f else 34f
                     typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
                     letterSpacing = 0.08f
                 }
@@ -610,26 +730,34 @@ object JumpResultShareCardRenderer {
             data.dateLabel?.takeIf { it.isNotBlank() }?.let { date ->
                 val datePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = palette.muted
-                    textSize = 28f
+                    textSize = if (isSquare) 24f else 28f
                     typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
                     textAlign = Paint.Align.RIGHT
                 }
                 canvas.drawText(date, w - margin, cursorY - 2f, datePaint)
             }
-            cursorY += if (isStory) 88f else 74f
+            cursorY += when {
+                isStory -> 88f
+                isSquare -> 62f
+                else -> 74f
+            }
         } else {
-            cursorY += 28f
+            cursorY += 24f
         }
 
         // Title (auto-fit long protocol names cleanly before ellipsizing) & method/athlete subtitle
         val protocolPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = palette.title
-            textSize = if (isStory) 62f else 56f
+            textSize = when {
+                isStory -> 62f
+                isSquare -> 48f
+                else -> 56f
+            }
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
-        fitTextSize(data.protocolTitle, protocolPaint, contentWidth, minSize = 38f)
+        fitTextSize(data.protocolTitle, protocolPaint, contentWidth, minSize = 34f)
         canvas.drawText(ellipsize(data.protocolTitle, protocolPaint, contentWidth), margin, cursorY, protocolPaint)
-        cursorY += 48f
+        cursorY += if (isSquare) 40f else 48f
 
         val subtitleText = buildString {
             append(data.methodLabel)
@@ -640,21 +768,36 @@ object JumpResultShareCardRenderer {
         }
         val subtitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = palette.muted
-            textSize = 30f
+            textSize = if (isSquare) 26f else 30f
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
         }
         canvas.drawText(ellipsize(subtitleText, subtitlePaint, contentWidth), margin, cursorY, subtitlePaint)
-        cursorY += if (isStory) 48f else 36f
+        cursorY += when {
+            isStory -> 48f
+            isSquare -> 28f
+            else -> 36f
+        }
 
-        val footerReserve = if (options.includeBranding) 128f else 64f
-        val availableHeight = (h - footerReserve - cursorY).coerceAtLeast(360f)
-        val gap = 24f
+        val footerReserve = when {
+            !options.includeBranding -> 56f
+            isSquare -> 108f
+            else -> 128f
+        }
+        val availableHeight = (h - footerReserve - cursorY).coerceAtLeast(320f)
+        val gap = if (isSquare) 18f else 24f
 
         val hasVisualBlock = hasPhotos || hasChart
         val metricRows = if (shownMetrics.isEmpty()) 0 else (shownMetrics.size + 1) / 2
-        val metricGap = if (metricRows >= 3) 18f else gap
+        val metricGap = when {
+            isSquare -> 14f
+            metricRows >= 3 -> 18f
+            else -> gap
+        }
         val metricRowH = when {
             metricRows == 0 -> 0f
+            isSquare && hasVisualBlock && metricRows >= 2 -> 92f
+            isSquare && hasVisualBlock -> 108f
+            isSquare -> 138f
             metricRows >= 3 && hasVisualBlock && !isStory -> 114f
             metricRows >= 3 -> 152f
             hasVisualBlock && !isStory -> 146f
@@ -669,6 +812,17 @@ object JumpResultShareCardRenderer {
         }
 
         val heroHeight = when {
+            !hasStandaloneHero -> 0f
+            hasBilateral -> when {
+                isSquare && hasVisualBlock -> if (options.includeAsymmetry) 204f else 160f
+                isSquare -> if (options.includeAsymmetry) 264f else 210f
+                hasVisualBlock && !isStory -> if (options.includeAsymmetry) 232f else 182f
+                isStory -> if (options.includeAsymmetry) 316f else 246f
+                else -> if (options.includeAsymmetry) 278f else 218f
+            }
+            isSquare && hasVisualBlock && metricRows >= 2 -> 166f
+            isSquare && hasVisualBlock -> 192f
+            isSquare -> 252f
             hasVisualBlock && !isStory && metricRows >= 3 -> 196f
             hasVisualBlock && !isStory -> if (metricRows == 2) 216f else 256f
             hasVisualBlock && isStory -> 286f
@@ -676,33 +830,56 @@ object JumpResultShareCardRenderer {
             else -> 320f
         }
 
+        val heroGap = if (heroHeight > 0f) gap else 0f
+        val metricsGap = if (metricRows > 0) gap else 0f
+
         val photoHeight = if (hasPhotos) {
-            val extraGaps = gap + if (metricRows > 0) gap else 0f
-            (availableHeight - heroHeight - metricsBlockH - extraGaps).coerceIn(220f, if (isStory) 680f else 420f)
+            val remainingForPhoto = availableHeight - heroHeight - heroGap - metricsBlockH - metricsGap
+            remainingForPhoto.coerceIn(180f, when {
+                isStory -> 680f
+                isSquare -> 360f
+                else -> 420f
+            })
         } else {
             0f
         }
 
         val chartHeight = if (hasChart) {
-            val extraGap = if (metricRows > 0) gap else 0f
-            (availableHeight - heroHeight - gap - metricsBlockH - extraGap)
-                .coerceIn(260f, if (isStory) 660f else 420f)
+            val remainingForChart = availableHeight - heroHeight - heroGap - metricsBlockH - metricsGap
+            remainingForChart.coerceIn(220f, when {
+                isStory -> 660f
+                isSquare -> 340f
+                else -> 420f
+            })
+        } else {
+            0f
+        }
+
+        val summaryHeight = if (hasSummaryRows) {
+            val usedByPhotos = if (hasPhotos) photoHeight + gap else 0f
+            val remainingForSummary = availableHeight - heroHeight - heroGap - usedByPhotos - metricsBlockH - metricsGap
+            remainingForSummary.coerceIn(240f, when {
+                isStory -> 940f
+                isSquare -> 620f
+                else -> 760f
+            })
         } else {
             0f
         }
 
         // Compute total body height and optically center vertically when extra space exists (e.g. 9:16 Story)
-        var totalBodyH = heroHeight
+        var totalBodyH = heroHeight + heroGap
         if (hasPhotos) totalBodyH += photoHeight + gap
         if (hasChart) totalBodyH += chartHeight + gap
-        if (metricRows > 0) totalBodyH += metricsBlockH + gap
+        if (hasSummaryRows) totalBodyH += summaryHeight + gap
+        if (metricRows > 0) totalBodyH += metricsBlockH
         val verticalSlack = (availableHeight - totalBodyH).coerceAtLeast(0f)
         if (verticalSlack > 12f) {
             cursorY += verticalSlack * 0.42f
         }
 
         // Layout order:
-        // - For Jumps with key-frame photos: Photos -> Hero -> Secondary metrics
+        // - For Jumps/Angles/Mobility with key-frame photos: Photos -> Hero (or Bilateral Hero) -> Table / Secondary metrics
         // - For Encoder with repetition chart: Hero -> Repetition Bar Chart -> Secondary metrics
         if (hasPhotos) {
             drawPhotoStrip(
@@ -714,21 +891,48 @@ object JumpResultShareCardRenderer {
                 width = contentWidth,
                 height = photoHeight,
                 gap = gap,
+                showLabels = options.includePhotoLabels,
             )
             cursorY += photoHeight + gap
         }
 
-        // Hero metric surface
-        drawHeroMetric(
-            canvas = canvas,
-            data = data,
-            palette = palette,
-            left = margin,
-            top = cursorY,
-            width = contentWidth,
-            height = heroHeight,
-        )
-        cursorY += heroHeight + gap
+        if (hasBilateral) {
+            drawBilateralHero(
+                canvas = canvas,
+                bilateral = data.bilateral,
+                includeAsymmetry = options.includeAsymmetry,
+                palette = palette,
+                left = margin,
+                top = cursorY,
+                width = contentWidth,
+                height = heroHeight,
+            )
+            cursorY += heroHeight + gap
+        } else if (heroHeight > 0f) {
+            drawHeroMetric(
+                canvas = canvas,
+                data = data,
+                palette = palette,
+                left = margin,
+                top = cursorY,
+                width = contentWidth,
+                height = heroHeight,
+            )
+            cursorY += heroHeight + gap
+        }
+
+        if (hasSummaryRows) {
+            drawSummaryTable(
+                canvas = canvas,
+                data = data,
+                palette = palette,
+                left = margin,
+                top = cursorY,
+                width = contentWidth,
+                height = summaryHeight,
+            )
+            cursorY += summaryHeight + gap
+        }
 
         // Encoder VBT repetition velocity bar chart
         if (hasChart) {
@@ -826,24 +1030,276 @@ object JumpResultShareCardRenderer {
 
         // Optional footer branding
         if (options.includeBranding) {
+            val dividerY = h - if (isSquare) 88f else 108f
+            val footerY = h - if (isSquare) 42f else 54f
             val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = palette.divider
                 strokeWidth = 2f
             }
-            canvas.drawLine(margin, h - 108f, w - margin, h - 108f, dividerPaint)
+            canvas.drawLine(margin, dividerY, w - margin, dividerY, dividerPaint)
 
             val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = palette.muted
-                textSize = 26f
+                textSize = if (isSquare) 23f else 26f
                 typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
                 textAlign = Paint.Align.CENTER
             }
             canvas.drawText(
                 ellipsize(data.footerLabel, footerPaint, contentWidth),
                 w / 2f,
-                h - 54f,
+                footerY,
                 footerPaint,
             )
+        }
+    }
+
+    private fun drawBilateralHero(
+        canvas: Canvas,
+        bilateral: ShareCardBilateralBlock,
+        includeAsymmetry: Boolean,
+        palette: CardPalette,
+        left: Float,
+        top: Float,
+        width: Float,
+        height: Float,
+    ) {
+        val heroRect = RectF(left, top, left + width, top + height)
+        val heroFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                heroRect.left,
+                heroRect.top,
+                heroRect.right,
+                heroRect.bottom,
+                palette.heroFill,
+                palette.cardFill,
+                Shader.TileMode.CLAMP,
+            )
+        }
+        val heroStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.heroStroke
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+        }
+        canvas.drawRoundRect(heroRect, 34f, 34f, heroFill)
+        canvas.drawRoundRect(heroRect, 34f, 34f, heroStroke)
+
+        val splitX = heroRect.centerX()
+        val colWidth = width / 2f
+        val columnsTop = heroRect.top
+        val columnsHeight = if (includeAsymmetry) height * 0.62f else height
+
+        val sideLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.heroLabel
+            textSize = if (height < 210f) 24f else 28f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+            letterSpacing = 0.05f
+        }
+        val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.divider
+            strokeWidth = 2f
+        }
+        canvas.drawLine(
+            splitX,
+            columnsTop + 26f,
+            splitX,
+            columnsTop + columnsHeight - 16f,
+            dividerPaint,
+        )
+
+        fun drawSideColumn(label: String, value: String, colCenterX: Float) {
+            canvas.drawText(
+                ellipsize(label.uppercase(), sideLabelPaint, colWidth - 44f),
+                colCenterX,
+                columnsTop + columnsHeight * 0.34f,
+                sideLabelPaint,
+            )
+            val (numPart, unitPart) = splitValueAndUnit(value)
+            val baselineY = columnsTop + columnsHeight * 0.80f
+            val maxValW = colWidth - 48f
+            val baseNumSize = if (height < 215f) 66f else 82f
+            if (unitPart != null) {
+                val numPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = palette.heroValue
+                    textSize = baseNumSize
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                }
+                val unitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = palette.heroLabel
+                    textSize = numPaint.textSize * 0.52f
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                }
+                val unitText = if (unitPart == "°") "°" else " $unitPart"
+                while (numPaint.textSize > 38f && (numPaint.measureText(numPart) + unitPaint.measureText(unitText)) > maxValW) {
+                    numPaint.textSize -= 4f
+                    unitPaint.textSize = numPaint.textSize * 0.52f
+                }
+                val numW = numPaint.measureText(numPart)
+                val totalW = numW + unitPaint.measureText(unitText)
+                val startX = colCenterX - totalW / 2f
+                canvas.drawText(numPart, startX, baselineY, numPaint)
+                canvas.drawText(unitText, startX + numW, baselineY, unitPaint)
+            } else {
+                val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = palette.heroValue
+                    textSize = baseNumSize * 0.92f
+                    typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                    textAlign = Paint.Align.CENTER
+                }
+                fitTextSize(value, valuePaint, maxValW, minSize = 36f)
+                canvas.drawText(ellipsize(value, valuePaint, maxValW), colCenterX, baselineY, valuePaint)
+            }
+        }
+
+        drawSideColumn(bilateral.leftLabel, bilateral.leftValue, left + colWidth * 0.5f)
+        drawSideColumn(bilateral.rightLabel, bilateral.rightValue, splitX + colWidth * 0.5f)
+
+        if (includeAsymmetry) {
+            val barLeft = left + 36f
+            val barRight = left + width - 36f
+            val barW = barRight - barLeft
+            val leftNum = bilateral.leftNumeric?.takeIf { it.isFinite() && it > 0.0 }
+            val rightNum = bilateral.rightNumeric?.takeIf { it.isFinite() && it > 0.0 }
+            if (leftNum != null && rightNum != null) {
+                val barY = heroRect.top + height * 0.67f
+                val barH = 10f
+                val total = leftNum + rightNum
+                val leftFrac = (leftNum / total).toFloat().coerceIn(0.12f, 0.88f)
+                val barGap = 8f
+                val leftBarW = (barW - barGap) * leftFrac
+                val leftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = palette.barBest }
+                val rightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = palette.barGood }
+                canvas.drawRoundRect(
+                    RectF(barLeft, barY, barLeft + leftBarW, barY + barH),
+                    barH / 2f,
+                    barH / 2f,
+                    leftPaint,
+                )
+                canvas.drawRoundRect(
+                    RectF(barLeft + leftBarW + barGap, barY, barRight, barY + barH),
+                    barH / 2f,
+                    barH / 2f,
+                    rightPaint,
+                )
+            }
+
+            val badgeText = buildString {
+                append(bilateral.asymmetryLabel)
+                append(" ")
+                append(bilateral.asymmetryValue)
+                bilateral.asymmetrySubtext?.takeIf { it.isNotBlank() }?.let {
+                    append("  ·  ")
+                    append(it)
+                }
+            }
+            val badgeAccent = if (bilateral.isWarning) palette.barFatigue else palette.brand
+            val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = badgeAccent
+                textSize = if (height < 215f) 22f else 25f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+            fitTextSize(badgeText, badgeTextPaint, barW - 36f, minSize = 18f)
+            val badgeCenterY = heroRect.bottom - if (height < 215f) 26f else 32f
+            canvas.drawText(
+                ellipsize(badgeText, badgeTextPaint, barW - 24f),
+                heroRect.centerX(),
+                badgeCenterY,
+                badgeTextPaint,
+            )
+        }
+    }
+
+    private fun drawSummaryTable(
+        canvas: Canvas,
+        data: JumpResultShareCardData,
+        palette: CardPalette,
+        left: Float,
+        top: Float,
+        width: Float,
+        height: Float,
+    ) {
+        val rows = data.summaryRows
+        if (rows.isEmpty()) return
+        val cardRect = RectF(left, top, left + width, top + height)
+        val cardFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = palette.cardFill }
+        val cardStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.cardStroke
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+        }
+        canvas.drawRoundRect(cardRect, 28f, 28f, cardFill)
+        canvas.drawRoundRect(cardRect, 28f, 28f, cardStroke)
+
+        val padX = 28f
+        val innerLeft = left + padX
+        val innerRight = left + width - padX
+        val innerW = innerRight - innerLeft
+        val colDeltaRight = innerRight
+        val colRightRight = innerRight - innerW * 0.16f
+        val colLeftRight = innerRight - innerW * 0.34f
+        val titleMaxW = innerW * 0.48f
+
+        val headerY = top + 42f
+        val headerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.muted
+            textSize = 22f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        }
+        val headerRightPaint = Paint(headerPaint).apply { textAlign = Paint.Align.RIGHT }
+        data.summaryLeftHeader?.let { canvas.drawText(it, colLeftRight, headerY, headerRightPaint) }
+        data.summaryRightHeader?.let { canvas.drawText(it, colRightRight, headerY, headerRightPaint) }
+        data.summaryDeltaHeader?.let { canvas.drawText(it, colDeltaRight, headerY, headerRightPaint) }
+
+        val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.divider
+            strokeWidth = 1.5f
+        }
+        val listTop = top + 62f
+        canvas.drawLine(innerLeft, listTop, innerRight, listTop, linePaint)
+
+        val bodyHeight = (height - 78f).coerceAtLeast(120f)
+        val minRowH = 52f
+        val maxFitRows = (bodyHeight / minRowH).toInt().coerceIn(2, rows.size)
+        val hasOverflow = rows.size > maxFitRows
+        val visibleCount = if (hasOverflow) (maxFitRows - 1).coerceAtLeast(1) else rows.size
+        val slotCount = visibleCount + if (hasOverflow) 1 else 0
+        val rowH = (bodyHeight / slotCount.toFloat()).coerceAtMost(78f)
+
+        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.title
+            textSize = if (rowH < 58f) 24f else 27f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        }
+        val valPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = palette.cardValue
+            textSize = if (rowH < 58f) 25f else 28f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            textAlign = Paint.Align.RIGHT
+        }
+        val deltaPaint = Paint(valPaint).apply {
+            color = palette.brand
+        }
+
+        rows.take(visibleCount).forEachIndexed { index, row ->
+            val rowTop = listTop + index * rowH
+            val textY = rowTop + rowH * 0.63f
+            canvas.drawText(ellipsize(row.title, titlePaint, titleMaxW), innerLeft, textY, titlePaint)
+            canvas.drawText(ellipsize(row.leftValue, valPaint, innerW * 0.16f), colLeftRight, textY, valPaint)
+            canvas.drawText(ellipsize(row.rightValue, valPaint, innerW * 0.16f), colRightRight, textY, valPaint)
+            row.deltaValue?.let {
+                canvas.drawText(ellipsize(it, deltaPaint, innerW * 0.15f), colDeltaRight, textY, deltaPaint)
+            }
+            if (index < visibleCount - 1) {
+                val sepY = rowTop + rowH
+                canvas.drawLine(innerLeft, sepY, innerRight, sepY, linePaint)
+            }
+        }
+        if (hasOverflow) {
+            val remaining = rows.size - visibleCount
+            val moreY = listTop + visibleCount * rowH + rowH * 0.63f
+            val morePaint = Paint(headerPaint).apply { textAlign = Paint.Align.CENTER }
+            canvas.drawText("+$remaining", cardRect.centerX(), moreY, morePaint)
         }
     }
 
@@ -1095,11 +1551,13 @@ object JumpResultShareCardRenderer {
         width: Float,
         height: Float,
         gap: Float,
+        showLabels: Boolean = true,
     ) {
         val count = photos.size.coerceAtMost(2)
         if (count == 0) return
         val tileW = if (count == 1) width else (width - gap) / 2f
         val radius = 26f
+        val tileFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = palette.cardFill }
         val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = palette.photoBorder
             style = Paint.Style.STROKE
@@ -1123,30 +1581,58 @@ object JumpResultShareCardRenderer {
 
             canvas.save()
             canvas.clipPath(clipPath)
+            canvas.drawRect(rect, tileFillPaint)
             if (!frame.bitmap.isRecycled && frame.bitmap.width > 0 && frame.bitmap.height > 0) {
-                val src = computeCenterCropRect(frame.bitmap.width, frame.bitmap.height, tileW / height)
-                canvas.drawBitmap(frame.bitmap, src, rect, bitmapPaint)
+                if (frame.useFit) {
+                    val bmpAspect = frame.bitmap.width.toFloat() / frame.bitmap.height.toFloat()
+                    val pad = 8f
+                    val dstAvailW = (tileW - pad * 2f).coerceAtLeast(1f)
+                    val dstAvailH = (height - pad * 2f).coerceAtLeast(1f)
+                    val dstAspect = dstAvailW / dstAvailH
+                    val drawW: Float
+                    val drawH: Float
+                    if (bmpAspect > dstAspect) {
+                        drawW = dstAvailW
+                        drawH = dstAvailW / bmpAspect
+                    } else {
+                        drawH = dstAvailH
+                        drawW = dstAvailH * bmpAspect
+                    }
+                    val dx = rect.centerX() - drawW / 2f
+                    val dy = rect.centerY() - drawH / 2f
+                    canvas.drawBitmap(
+                        frame.bitmap,
+                        Rect(0, 0, frame.bitmap.width, frame.bitmap.height),
+                        RectF(dx, dy, dx + drawW, dy + drawH),
+                        bitmapPaint,
+                    )
+                } else {
+                    val src = computeCenterCropRect(frame.bitmap.width, frame.bitmap.height, tileW / height)
+                    canvas.drawBitmap(frame.bitmap, src, rect, bitmapPaint)
+                }
             }
-            val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                shader = LinearGradient(
-                    0f, rect.bottom - 96f, 0f, rect.bottom,
-                    Color.TRANSPARENT,
-                    Color.argb(170, 9, 16, 14),
-                    Shader.TileMode.CLAMP,
-                )
-            }
-            canvas.drawRect(rect.left, rect.bottom - 96f, rect.right, rect.bottom, scrimPaint)
+            if (showLabels && frame.label.isNotBlank()) {
+                val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    shader = LinearGradient(
+                        0f, rect.bottom - 96f, 0f, rect.bottom,
+                        Color.TRANSPARENT,
+                        Color.argb(170, 9, 16, 14),
+                        Shader.TileMode.CLAMP,
+                    )
+                }
+                canvas.drawRect(rect.left, rect.bottom - 96f, rect.right, rect.bottom, scrimPaint)
 
-            val badgeText = ellipsize(frame.label.uppercase(), pillTextPaint, tileW - 56f)
-            val textW = pillTextPaint.measureText(badgeText)
-            val pillRect = RectF(
-                rect.left + 16f,
-                rect.bottom - 58f,
-                (rect.left + 16f + textW + 32f).coerceAtMost(rect.right - 16f),
-                rect.bottom - 16f,
-            )
-            canvas.drawRoundRect(pillRect, 14f, 14f, pillBgPaint)
-            canvas.drawText(badgeText, pillRect.left + 16f, pillRect.bottom - 12f, pillTextPaint)
+                val badgeText = ellipsize(frame.label.uppercase(), pillTextPaint, tileW - 56f)
+                val textW = pillTextPaint.measureText(badgeText)
+                val pillRect = RectF(
+                    rect.left + 16f,
+                    rect.bottom - 58f,
+                    (rect.left + 16f + textW + 32f).coerceAtMost(rect.right - 16f),
+                    rect.bottom - 16f,
+                )
+                canvas.drawRoundRect(pillRect, 14f, 14f, pillBgPaint)
+                canvas.drawText(badgeText, pillRect.left + 16f, pillRect.bottom - 12f, pillTextPaint)
+            }
             canvas.restore()
 
             canvas.drawRoundRect(rect, radius, radius, borderPaint)
@@ -1202,15 +1688,14 @@ object JumpResultShareStager {
             } else {
                 null
             }
-            val bytes = try {
-                JumpResultShareCardRenderer.renderPngBytes(data, options, photos, logo)
-            } finally {
-                logo?.let { if (!it.isRecycled) it.recycle() }
-            }
             val dir = File(context.cacheDir, SHARE_DIR).apply { mkdirs() }
             pruneOldCards(dir)
             val out = File(dir, "$FILE_PREFIX${System.currentTimeMillis()}.png")
-            out.writeBytes(bytes)
+            try {
+                JumpResultShareCardRenderer.renderPngToFile(out, data, options, photos, logo)
+            } finally {
+                logo?.let { if (!it.isRecycled) it.recycle() }
+            }
             out
         }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
@@ -1253,6 +1738,14 @@ internal fun ResultShareStudioSheet(
     onConfirmShare: (ShareCardOptions, List<ShareCardPhotoFrame>) -> Unit,
     onDismiss: () -> Unit,
     videoExportSource: VideoExportSource? = null,
+    preloadedPhotos: List<ShareCardPhotoFrame> = emptyList(),
+    photoLoaderKey: Any? = null,
+    reloadPhotoLoaderOnThemeChange: Boolean = false,
+    photoLoader: (suspend (Boolean) -> List<ShareCardPhotoFrame>)? = null,
+    cardDataTransform: ((JumpResultShareCardData, List<ShareCardPhotoFrame>) -> JumpResultShareCardData)? = null,
+    onConfirmShareWithData: ((JumpResultShareCardData, ShareCardOptions, List<ShareCardPhotoFrame>) -> Unit)? = null,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val initialLightTheme = !OpenJumpTheme.isDark
@@ -1264,50 +1757,75 @@ internal fun ResultShareStudioSheet(
     var includeRepetitionChart by rememberSaveable { mutableStateOf(true) }
     var includeSecondaryMetrics by rememberSaveable { mutableStateOf(true) }
     var includeEstimatedPower by rememberSaveable { mutableStateOf(true) }
+    var includeAsymmetry by rememberSaveable { mutableStateOf(true) }
+    var includePhotoLabels by rememberSaveable { mutableStateOf(true) }
     var includeAthleteName by rememberSaveable { mutableStateOf(false) }
     var includeBranding by rememberSaveable { mutableStateOf(true) }
 
-    var loadingPhotos by remember(videoUri, frameRequests) {
-        mutableStateOf(!videoUri.isNullOrBlank() && frameRequests.isNotEmpty())
+    var comparisonMode by rememberSaveable { mutableStateOf(true) }
+    var leftPhotoIndex by rememberSaveable { mutableStateOf(0) }
+    var rightPhotoIndex by rememberSaveable { mutableStateOf(1) }
+
+    val currentPhotoLoader by rememberUpdatedState(photoLoader)
+    val themeKey = if (reloadPhotoLoaderOnThemeChange) lightTheme else false
+    val hasAsyncSource = photoLoader != null || (!videoUri.isNullOrBlank() && frameRequests.isNotEmpty())
+    var loadingPhotos by remember(videoUri, frameRequests, photoLoaderKey, preloadedPhotos) {
+        mutableStateOf(preloadedPhotos.isEmpty() && hasAsyncSource)
     }
-    var extractedPhotos by remember(videoUri, frameRequests) {
-        mutableStateOf<List<ShareCardPhotoFrame>>(emptyList())
+    var availablePhotos by remember(videoUri, frameRequests, photoLoaderKey, preloadedPhotos) {
+        mutableStateOf(preloadedPhotos)
     }
 
-    LaunchedEffect(videoUri, frameRequests) {
-        if (!videoUri.isNullOrBlank() && frameRequests.isNotEmpty()) {
+    LaunchedEffect(videoUri, frameRequests, photoLoaderKey, themeKey, preloadedPhotos) {
+        val loader = currentPhotoLoader
+        if (loader != null) {
+            if (availablePhotos.isEmpty()) loadingPhotos = true
+            availablePhotos = runCatching { loader(lightTheme) }.getOrDefault(emptyList())
+            loadingPhotos = false
+        } else if (!videoUri.isNullOrBlank() && frameRequests.isNotEmpty()) {
             loadingPhotos = true
-            extractedPhotos = ShareCardFrameExtractor.extract(context, videoUri, frameRequests)
+            availablePhotos = ShareCardFrameExtractor.extract(context, videoUri, frameRequests)
             loadingPhotos = false
         } else {
             loadingPhotos = false
-            extractedPhotos = emptyList()
+            availablePhotos = preloadedPhotos
         }
+    }
+
+    val selectedPhotos = remember(availablePhotos, comparisonMode, leftPhotoIndex, rightPhotoIndex) {
+        resolveShareStudioPhotos(availablePhotos, comparisonMode, leftPhotoIndex, rightPhotoIndex)
+    }
+    val effectiveCardData = remember(cardData, cardDataTransform, selectedPhotos) {
+        cardDataTransform?.invoke(cardData, selectedPhotos) ?: cardData
     }
 
     val options = ShareCardOptions(
         aspect = aspect,
         lightTheme = lightTheme,
-        includePhotos = includePhotos && extractedPhotos.isNotEmpty(),
-        includeRepetitionChart = includeRepetitionChart && cardData.repetitionBars.isNotEmpty(),
+        includePhotos = includePhotos && selectedPhotos.isNotEmpty(),
+        includeRepetitionChart = includeRepetitionChart && effectiveCardData.repetitionBars.isNotEmpty(),
         includeSecondaryMetrics = includeSecondaryMetrics,
-        includeEstimatedPower = includeEstimatedPower && cardData.estimatedPowerMetrics.isNotEmpty(),
+        includeEstimatedPower = includeEstimatedPower && effectiveCardData.estimatedPowerMetrics.isNotEmpty(),
+        includeAsymmetry = includeAsymmetry && effectiveCardData.bilateral != null,
+        includePhotoLabels = includePhotoLabels,
         includeAthleteName = includeAthleteName,
         includeBranding = includeBranding,
     )
 
-    val cardLogoBitmap = remember(context) {
-        runCatching { BitmapFactory.decodeResource(context.resources, R.drawable.ic_openjump_logo) }.getOrNull()
+    val cardLogoBitmap by androidx.compose.runtime.produceState<Bitmap?>(initialValue = null, key1 = context) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { BitmapFactory.decodeResource(context.resources, R.drawable.ic_openjump_logo) }.getOrNull()
+        }
     }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(cardData, options, extractedPhotos, exportModeVideo) {
+    LaunchedEffect(effectiveCardData, options, selectedPhotos, cardLogoBitmap, exportModeVideo) {
         if (exportModeVideo) return@LaunchedEffect
         val rendered = withContext(Dispatchers.Default) {
             runCatching {
                 JumpResultShareCardRenderer.renderPreviewBitmap(
-                    data = cardData,
+                    data = effectiveCardData,
                     options = options,
-                    photos = extractedPhotos,
+                    photos = selectedPhotos,
                     previewWidthPx = 720,
                     logoBitmap = cardLogoBitmap,
                 )
@@ -1325,12 +1843,11 @@ internal fun ResultShareStudioSheet(
 
     val sheetState = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
-        confirmValueChange = { target -> target != SheetValue.Hidden },
+        confirmValueChange = { target -> target != SheetValue.Hidden || (!sharing && !videoExportBusy) },
     )
     ModalBottomSheet(
         onDismissRequest = { if (!sharing && !videoExportBusy) onDismiss() },
         sheetState = sheetState,
-        dragHandle = null,
         modifier = Modifier
             .statusBarsPadding()
             .padding(top = Spacing.sm),
@@ -1338,10 +1855,15 @@ internal fun ResultShareStudioSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
+                .navigationBarsPadding(),
+        ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = Spacing.screenHorizontal)
-                .padding(top = Spacing.md, bottom = Spacing.lg),
+                .padding(top = Spacing.xs, bottom = Spacing.md),
             verticalArrangement = Arrangement.spacedBy(Spacing.md),
         ) {
             androidx.compose.foundation.layout.Row(
@@ -1398,17 +1920,21 @@ internal fun ResultShareStudioSheet(
                 return@Column
             }
 
-            // Live rendered preview card (full-width for 4:5 Post, adaptive height for 9:16 Story)
+            // Live rendered preview card (1:1 Square, 4:5 Post, or 9:16 Story)
             val previewRatio = aspect.widthPx.toFloat() / aspect.heightPx.toFloat()
             val storyPreviewHeight = (LocalConfiguration.current.screenHeightDp * 0.48f).dp.coerceIn(280.dp, 430.dp)
-            val previewSurfaceModifier = if (aspect == ShareCardAspect.PORTRAIT_4_5) {
-                Modifier
+            val previewSurfaceModifier = when (aspect) {
+                ShareCardAspect.PORTRAIT_4_5 -> Modifier
                     .widthIn(max = 420.dp)
                     .fillMaxWidth()
                     .aspectRatio(previewRatio)
                     .testTag("share-studio-preview")
-            } else {
-                Modifier
+                ShareCardAspect.SQUARE_1_1 -> Modifier
+                    .widthIn(max = 380.dp)
+                    .fillMaxWidth()
+                    .aspectRatio(previewRatio)
+                    .testTag("share-studio-preview")
+                ShareCardAspect.STORY_9_16 -> Modifier
                     .height(storyPreviewHeight)
                     .aspectRatio(previewRatio, matchHeightConstraintsFirst = true)
                     .testTag("share-studio-preview")
@@ -1421,10 +1947,6 @@ internal fun ResultShareStudioSheet(
                     modifier = previewSurfaceModifier,
                     shape = ShapeTokens.large,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(
-                        width = 1.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                    ),
                 ) {
                     Box(
                         modifier = Modifier.fillMaxSize(),
@@ -1432,8 +1954,9 @@ internal fun ResultShareStudioSheet(
                     ) {
                         val bmp = previewBitmap
                         if (bmp != null && !bmp.isRecycled) {
+                            val imageBitmap = remember(bmp) { bmp.asImageBitmap() }
                             Image(
-                                bitmap = bmp.asImageBitmap(),
+                                bitmap = imageBitmap,
                                 contentDescription = stringResource(R.string.result_share_dialog_title),
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier
@@ -1461,15 +1984,11 @@ internal fun ResultShareStudioSheet(
             // Unified customization card (Format, Theme, and content toggles)
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = ShapeTokens.medium,
+                shape = ShapeTokens.large,
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                ),
             ) {
                 Column {
-                    // Format row (4:5 Post vs 9:16 Story)
+                    // Format row (1:1 Square, 4:5 Post, 9:16 Story)
                     FlowRow(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1477,6 +1996,13 @@ internal fun ResultShareStudioSheet(
                         horizontalArrangement = Arrangement.spacedBy(Spacing.sm, Alignment.CenterHorizontally),
                         verticalArrangement = Arrangement.spacedBy(Spacing.xs),
                     ) {
+                        FilterChip(
+                            selected = aspect == ShareCardAspect.SQUARE_1_1,
+                            onClick = { aspect = ShareCardAspect.SQUARE_1_1 },
+                            enabled = !sharing,
+                            label = { Text(stringResource(R.string.share_studio_format_square)) },
+                            modifier = Modifier.testTag("share-studio-format-1-1"),
+                        )
                         FilterChip(
                             selected = aspect == ShareCardAspect.PORTRAIT_4_5,
                             onClick = { aspect = ShareCardAspect.PORTRAIT_4_5 },
@@ -1500,7 +2026,7 @@ internal fun ResultShareStudioSheet(
                         onLightThemeChange = { lightTheme = it },
                         tagPrefix = "share-studio-theme",
                     )
-                    if (extractedPhotos.isNotEmpty()) {
+                    if (availablePhotos.isNotEmpty()) {
                         ShareStudioDivider()
                         ShareStudioSwitchRow(
                             label = stringResource(R.string.share_studio_include_photos),
@@ -1510,7 +2036,47 @@ internal fun ResultShareStudioSheet(
                             modifier = Modifier.testTag("share-studio-toggle-photos"),
                         )
                     }
-                    if (cardData.repetitionBars.isNotEmpty()) {
+                    if (includePhotos && availablePhotos.size >= 2) {
+                        ShareStudioDivider()
+                        ShareStudioPhotoComposerRow(
+                            available = availablePhotos,
+                            comparisonMode = comparisonMode,
+                            leftIndex = leftPhotoIndex,
+                            rightIndex = rightPhotoIndex,
+                            enabled = !sharing,
+                            onComparisonModeChange = { comparisonMode = it },
+                            onLeftIndexChange = { leftPhotoIndex = it },
+                            onRightIndexChange = { rightPhotoIndex = it },
+                            onSwap = {
+                                val oldLeft = leftPhotoIndex
+                                val oldRight = rightPhotoIndex.coerceIn(0, availablePhotos.lastIndex)
+                                    .let { if (it == oldLeft) (oldLeft + 1) % availablePhotos.size else it }
+                                leftPhotoIndex = oldRight
+                                rightPhotoIndex = oldLeft
+                            },
+                        )
+                    }
+                    if (includePhotos && selectedPhotos.isNotEmpty()) {
+                        ShareStudioDivider()
+                        ShareStudioSwitchRow(
+                            label = stringResource(R.string.share_studio_include_photo_labels),
+                            checked = includePhotoLabels,
+                            enabled = !sharing,
+                            onCheckedChange = { includePhotoLabels = it },
+                            modifier = Modifier.testTag("share-studio-toggle-photo-labels"),
+                        )
+                    }
+                    if (effectiveCardData.bilateral != null) {
+                        ShareStudioDivider()
+                        ShareStudioSwitchRow(
+                            label = stringResource(R.string.share_studio_include_asymmetry),
+                            checked = includeAsymmetry,
+                            enabled = !sharing,
+                            onCheckedChange = { includeAsymmetry = it },
+                            modifier = Modifier.testTag("share-studio-toggle-asymmetry"),
+                        )
+                    }
+                    if (effectiveCardData.repetitionBars.isNotEmpty()) {
                         ShareStudioDivider()
                         ShareStudioSwitchRow(
                             label = stringResource(R.string.share_studio_include_chart),
@@ -1520,7 +2086,7 @@ internal fun ResultShareStudioSheet(
                             modifier = Modifier.testTag("share-studio-toggle-chart"),
                         )
                     }
-                    if (cardData.secondaryMetrics.isNotEmpty()) {
+                    if (effectiveCardData.secondaryMetrics.isNotEmpty()) {
                         ShareStudioDivider()
                         ShareStudioSwitchRow(
                             label = stringResource(R.string.share_studio_include_metrics),
@@ -1530,7 +2096,7 @@ internal fun ResultShareStudioSheet(
                             modifier = Modifier.testTag("share-studio-toggle-metrics"),
                         )
                     }
-                    if (cardData.estimatedPowerMetrics.isNotEmpty()) {
+                    if (effectiveCardData.estimatedPowerMetrics.isNotEmpty()) {
                         ShareStudioDivider()
                         ShareStudioSwitchRow(
                             label = stringResource(R.string.share_studio_include_estimated_power),
@@ -1540,7 +2106,7 @@ internal fun ResultShareStudioSheet(
                             modifier = Modifier.testTag("share-studio-toggle-estimated-power"),
                         )
                     }
-                    if (!cardData.athleteName.isNullOrBlank()) {
+                    if (!effectiveCardData.athleteName.isNullOrBlank()) {
                         ShareStudioDivider()
                         ShareStudioSwitchRow(
                             label = stringResource(R.string.result_share_include_athlete),
@@ -1568,16 +2134,154 @@ internal fun ResultShareStudioSheet(
                     color = MaterialTheme.colorScheme.error,
                 )
             }
-
-            Button(
-                onClick = { onConfirmShare(options, extractedPhotos) },
-                enabled = !sharing && !loadingPhotos,
+        }
+        if (!exportModeVideo || videoExportSource == null) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 52.dp)
-                    .testTag("share-studio-confirm"),
+                    .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.md),
+                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
             ) {
-                Text(stringResource(R.string.result_share_confirm))
+                Button(
+                    onClick = {
+                        val confirmWithData = onConfirmShareWithData
+                        if (confirmWithData != null) {
+                            confirmWithData(effectiveCardData, options, selectedPhotos)
+                        } else {
+                            onConfirmShare(options, selectedPhotos)
+                        }
+                    },
+                    enabled = !sharing && !loadingPhotos,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .testTag("share-studio-confirm"),
+                ) {
+                    Text(stringResource(R.string.result_share_confirm))
+                }
+                if (secondaryActionLabel != null && onSecondaryAction != null) {
+                    OutlinedButton(
+                        onClick = onSecondaryAction,
+                        enabled = !sharing && !loadingPhotos,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("share-studio-secondary-action"),
+                    ) {
+                        Text(secondaryActionLabel)
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ShareStudioPhotoComposerRow(
+    available: List<ShareCardPhotoFrame>,
+    comparisonMode: Boolean,
+    leftIndex: Int,
+    rightIndex: Int,
+    enabled: Boolean,
+    onComparisonModeChange: (Boolean) -> Unit,
+    onLeftIndexChange: (Int) -> Unit,
+    onRightIndexChange: (Int) -> Unit,
+    onSwap: () -> Unit,
+) {
+    val safeLeft = leftIndex.coerceIn(0, available.lastIndex)
+    val safeRight = rightIndex.coerceIn(0, available.lastIndex).let { idx ->
+        if (idx == safeLeft && available.size > 1) (safeLeft + 1) % available.size else idx
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = Spacing.lg, vertical = Spacing.sm),
+        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+    ) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+            verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+        ) {
+            FilterChip(
+                selected = comparisonMode,
+                onClick = { onComparisonModeChange(true) },
+                enabled = enabled,
+                label = { Text(stringResource(R.string.share_studio_layout_comparison)) },
+                modifier = Modifier.testTag("share-studio-layout-comparison"),
+            )
+            FilterChip(
+                selected = !comparisonMode,
+                onClick = { onComparisonModeChange(false) },
+                enabled = enabled,
+                label = { Text(stringResource(R.string.share_studio_layout_single)) },
+                modifier = Modifier.testTag("share-studio-layout-single"),
+            )
+            if (comparisonMode) {
+                FilterChip(
+                    selected = false,
+                    onClick = onSwap,
+                    enabled = enabled,
+                    label = { Text("⇄ ${stringResource(R.string.share_studio_swap_photos)}") },
+                    modifier = Modifier.testTag("share-studio-swap-photos"),
+                )
+            }
+        }
+        if (available.size > 2 || !comparisonMode) {
+            if (!comparisonMode) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                ) {
+                    available.forEachIndexed { idx, frame ->
+                        FilterChip(
+                            selected = idx == safeLeft,
+                            onClick = { onLeftIndexChange(idx) },
+                            enabled = enabled,
+                            label = { Text(frame.label) },
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    stringResource(R.string.share_studio_photo_left),
+                    style = OpenJumpTypes.Label,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                ) {
+                    available.forEachIndexed { idx, frame ->
+                        FilterChip(
+                            selected = idx == safeLeft,
+                            onClick = { onLeftIndexChange(idx) },
+                            enabled = enabled && idx != safeRight,
+                            label = { Text(frame.label) },
+                        )
+                    }
+                }
+                Text(
+                    stringResource(R.string.share_studio_photo_right),
+                    style = OpenJumpTypes.Label,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                ) {
+                    available.forEachIndexed { idx, frame ->
+                        FilterChip(
+                            selected = idx == safeRight,
+                            onClick = { onRightIndexChange(idx) },
+                            enabled = enabled && idx != safeLeft,
+                            label = { Text(frame.label) },
+                        )
+                    }
+                }
             }
         }
     }
@@ -1625,36 +2329,58 @@ internal fun ShareStudioThemeRow(
     onLightThemeChange: (Boolean) -> Unit,
     tagPrefix: String,
 ) {
-    androidx.compose.foundation.layout.Row(
+    val fontScale = androidx.compose.ui.platform.LocalDensity.current.fontScale
+    androidx.compose.foundation.layout.BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 52.dp)
             .padding(horizontal = Spacing.lg, vertical = Spacing.xs),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(
-            text = stringResource(R.string.settings_theme_title),
-            style = OpenJumpTypes.Body,
-            modifier = Modifier.weight(1f),
-        )
-        androidx.compose.foundation.layout.Row(
-            horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
-        ) {
-            FilterChip(
-                selected = !lightTheme,
-                onClick = { onLightThemeChange(false) },
-                enabled = enabled,
-                label = { Text(stringResource(R.string.settings_theme_dark)) },
-                modifier = Modifier.testTag("$tagPrefix-dark"),
-            )
-            FilterChip(
-                selected = lightTheme,
-                onClick = { onLightThemeChange(true) },
-                enabled = enabled,
-                label = { Text(stringResource(R.string.settings_theme_light)) },
-                modifier = Modifier.testTag("$tagPrefix-light"),
-            )
+        val stacked = fontScale >= 1.3f || maxWidth < 330.dp
+        val chipsContent: @Composable () -> Unit = {
+            androidx.compose.foundation.layout.FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+            ) {
+                FilterChip(
+                    selected = !lightTheme,
+                    onClick = { onLightThemeChange(false) },
+                    enabled = enabled,
+                    label = { Text(stringResource(R.string.settings_theme_dark)) },
+                    modifier = Modifier.testTag("$tagPrefix-dark"),
+                )
+                FilterChip(
+                    selected = lightTheme,
+                    onClick = { onLightThemeChange(true) },
+                    enabled = enabled,
+                    label = { Text(stringResource(R.string.settings_theme_light)) },
+                    modifier = Modifier.testTag("$tagPrefix-light"),
+                )
+            }
+        }
+        if (stacked) {
+            androidx.compose.foundation.layout.Column(
+                modifier = Modifier.fillMaxWidth().padding(vertical = Spacing.xs),
+                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_theme_title),
+                    style = OpenJumpTypes.Body,
+                )
+                chipsContent()
+            }
+        } else {
+            androidx.compose.foundation.layout.Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_theme_title),
+                    style = OpenJumpTypes.Body,
+                    modifier = Modifier.weight(1f),
+                )
+                chipsContent()
+            }
         }
     }
 }

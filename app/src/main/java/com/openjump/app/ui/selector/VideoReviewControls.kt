@@ -5,17 +5,23 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -40,6 +46,8 @@ import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
 import kotlinx.coroutines.delay
@@ -56,37 +64,71 @@ fun VideoTransportControls(
     modifier: Modifier = Modifier,
     fps: Double? = null,
     onStepFrames: ((Int) -> Unit)? = null,
+    jumpPrecision: Boolean = false,
+    playbackSpeed: Float? = null,
+    onCyclePlaybackSpeed: (() -> Unit)? = null,
 ) {
     val playPauseDescription = stringResource(
         if (isPlaying) R.string.selector_pause_video else R.string.selector_play_video,
     )
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        FrameStepButton(
-            forward = false,
-            description = stringResource(R.string.selector_previous_frame_description),
-            enabled = enabled,
-            fps = fps,
-            onStep = onPreviousFrame,
-            onStepFrames = onStepFrames,
-        )
-        PlayPauseButton(
-            isPlaying = isPlaying,
-            description = playPauseDescription,
-            enabled = enabled,
-            onClick = onTogglePlayback,
-        )
-        FrameStepButton(
-            forward = true,
-            description = stringResource(R.string.selector_next_frame_description),
-            enabled = enabled,
-            fps = fps,
-            onStep = onNextFrame,
-            onStepFrames = onStepFrames,
-        )
+    Box(modifier = modifier) {
+        Row(
+            modifier = Modifier.align(Alignment.Center),
+            horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            FrameStepButton(
+                forward = false,
+                description = stringResource(R.string.selector_previous_frame_description),
+                enabled = enabled,
+                fps = fps,
+                onStep = onPreviousFrame,
+                onStepFrames = onStepFrames,
+                jumpPrecision = jumpPrecision,
+            )
+            PlayPauseButton(
+                isPlaying = isPlaying,
+                description = playPauseDescription,
+                enabled = enabled,
+                onClick = onTogglePlayback,
+            )
+            FrameStepButton(
+                forward = true,
+                description = stringResource(R.string.selector_next_frame_description),
+                enabled = enabled,
+                fps = fps,
+                onStep = onNextFrame,
+                onStepFrames = onStepFrames,
+                jumpPrecision = jumpPrecision,
+            )
+        }
+        if (playbackSpeed != null && onCyclePlaybackSpeed != null) {
+            val isCustomSpeed = kotlin.math.abs(playbackSpeed - 1.0f) > 0.01f
+            SelectorPlaybackSpeedChip(
+                speed = playbackSpeed,
+                enabled = enabled,
+                containerColor = when {
+                    !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f)
+                    isCustomSpeed -> MaterialTheme.colorScheme.primaryContainer
+                    else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                contentColor = when {
+                    !enabled -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                    isCustomSpeed -> MaterialTheme.colorScheme.onPrimaryContainer
+                    else -> MaterialTheme.colorScheme.onSurface
+                },
+                border = if (enabled && isCustomSpeed) {
+                    BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                } else {
+                    null
+                },
+                minWidth = 56.dp,
+                horizontalPadding = 12.dp,
+                tag = "jump-transport-speed",
+                onClick = onCyclePlaybackSpeed,
+                modifier = Modifier.align(Alignment.CenterEnd),
+            )
+        }
     }
 }
 
@@ -105,6 +147,7 @@ internal fun FloatingVideoTransportOverlay(
     modifier: Modifier = Modifier,
     fps: Double? = null,
     onStepFrames: ((Int) -> Unit)? = null,
+    jumpPrecision: Boolean = false,
     containerTag: String = "video-floating-transport",
     playTag: String = "video-floating-play",
 ) {
@@ -129,6 +172,7 @@ internal fun FloatingVideoTransportOverlay(
                 fps = fps,
                 onStep = onPreviousFrame,
                 onStepFrames = onStepFrames,
+                jumpPrecision = jumpPrecision,
             )
             Surface(
                 onClick = onTogglePlayback,
@@ -137,7 +181,7 @@ internal fun FloatingVideoTransportOverlay(
                 color = if (enabled) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.16f),
                 contentColor = if (enabled) MaterialTheme.colorScheme.onPrimary else Color.White.copy(alpha = 0.45f),
                 modifier = Modifier
-                    .size(44.dp)
+                    .size(48.dp)
                     .semantics { contentDescription = playPauseDescription }
                     .testTag(playTag),
             ) {
@@ -152,6 +196,52 @@ internal fun FloatingVideoTransportOverlay(
                 fps = fps,
                 onStep = onNextFrame,
                 onStepFrames = onStepFrames,
+                jumpPrecision = jumpPrecision,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SelectorPlaybackSpeedChip(
+    speed: Float,
+    enabled: Boolean,
+    containerColor: Color,
+    contentColor: Color,
+    border: BorderStroke?,
+    minWidth: Dp,
+    horizontalPadding: Dp,
+    tag: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val speedLabel = formatSelectorPlaybackSpeed(speed)
+    val speedDesc = stringResource(R.string.result_video_speed_option, speedLabel)
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        shape = CircleShape,
+        color = containerColor,
+        contentColor = contentColor,
+        border = border,
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .widthIn(min = minWidth)
+            .semantics {
+                contentDescription = speedDesc
+                role = Role.Button
+            }
+            .testTag(tag),
+    ) {
+        Box(
+            modifier = Modifier.padding(horizontal = horizontalPadding),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = speedLabel,
+                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
             )
         }
     }
@@ -165,26 +255,22 @@ private fun CompactOverlayStepButton(
     fps: Double?,
     onStep: () -> Unit,
     onStepFrames: ((Int) -> Unit)?,
+    jumpPrecision: Boolean,
 ) {
     val currentOnStep by rememberUpdatedState(onStep)
-    val currentOnStepFrames by rememberUpdatedState(onStepFrames)
-    val currentFps by rememberUpdatedState(fps)
+    var pressed by remember { mutableStateOf(false) }
     var repeating by remember { mutableStateOf(false) }
-    LaunchedEffect(repeating, enabled) {
-        if (!repeating || !enabled) return@LaunchedEffect
-        val repeatStartedAt = SystemClock.uptimeMillis()
-        while (isActive) {
-            val elapsed = SystemClock.uptimeMillis() - repeatStartedAt
-            val stepAction = currentOnStepFrames
-            if (stepAction != null) {
-                val delta = adaptiveFrameStep(elapsed, currentFps)
-                stepAction(if (forward) delta else -delta)
-            } else {
-                currentOnStep()
-            }
-            delay(frameRepeatDelayMs(elapsed))
-        }
-    }
+    RepeatFrameStep(
+        active = pressed && enabled,
+        forward = forward,
+        fps = fps,
+        jumpPrecision = jumpPrecision,
+        initialDelayMs = if (jumpPrecision) JUMP_REPEAT_START_DELAY_MS else 0L,
+        onStep = onStep,
+        onStepFrames = onStepFrames,
+        stillPressed = { pressed },
+        onRepeatingChange = { repeating = it },
+    )
     Surface(
         color = when {
             !enabled -> Color.Transparent
@@ -194,7 +280,7 @@ private fun CompactOverlayStepButton(
         contentColor = if (enabled) Color.White else Color.White.copy(alpha = 0.35f),
         shape = CircleShape,
         modifier = Modifier
-            .size(40.dp)
+            .size(48.dp)
             .semantics {
                 contentDescription = description
                 role = Role.Button
@@ -207,20 +293,16 @@ private fun CompactOverlayStepButton(
                     disabled()
                 }
             }
-            .pointerInput(enabled) {
-                if (!enabled) return@pointerInput
-                detectTapGestures(
-                    onPress = {
-                        try {
-                            tryAwaitRelease()
-                        } finally {
-                            repeating = false
-                        }
-                    },
-                    onTap = { currentOnStep() },
-                    onLongPress = { repeating = true },
-                )
-            },
+            .stepHoldPointerInput(
+                enabled = enabled,
+                jumpPrecision = jumpPrecision,
+                onImmediateStep = { currentOnStep() },
+                onPressedChange = { pressed = it },
+                onRelease = {
+                    pressed = false
+                    repeating = false
+                },
+            ),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
@@ -304,26 +386,22 @@ internal fun FrameStepButton(
     fps: Double? = null,
     onStep: () -> Unit,
     onStepFrames: ((Int) -> Unit)? = null,
+    jumpPrecision: Boolean = false,
 ) {
     val currentOnStep by rememberUpdatedState(onStep)
-    val currentOnStepFrames by rememberUpdatedState(onStepFrames)
-    val currentFps by rememberUpdatedState(fps)
+    var pressed by remember { mutableStateOf(false) }
     var repeating by remember { mutableStateOf(false) }
-    LaunchedEffect(repeating, enabled) {
-        if (!repeating || !enabled) return@LaunchedEffect
-        val repeatStartedAt = SystemClock.uptimeMillis()
-        while (isActive) {
-            val elapsed = SystemClock.uptimeMillis() - repeatStartedAt
-            val stepAction = currentOnStepFrames
-            if (stepAction != null) {
-                val delta = adaptiveFrameStep(elapsed, currentFps)
-                stepAction(if (forward) delta else -delta)
-            } else {
-                currentOnStep()
-            }
-            delay(frameRepeatDelayMs(elapsed))
-        }
-    }
+    RepeatFrameStep(
+        active = pressed && enabled,
+        forward = forward,
+        fps = fps,
+        jumpPrecision = jumpPrecision,
+        initialDelayMs = if (jumpPrecision) JUMP_REPEAT_START_DELAY_MS else 0L,
+        onStep = onStep,
+        onStepFrames = onStepFrames,
+        stillPressed = { pressed },
+        onRepeatingChange = { repeating = it },
+    )
 
     // F034 scoped style: idle frame-step uses a neutral container so the only
     // saturated surface in analysis stays the primary play control. Hold
@@ -366,20 +444,16 @@ internal fun FrameStepButton(
                     disabled()
                 }
             }
-            .pointerInput(enabled) {
-                if (!enabled) return@pointerInput
-                detectTapGestures(
-                    onPress = {
-                        try {
-                            tryAwaitRelease()
-                        } finally {
-                            repeating = false
-                        }
-                    },
-                    onTap = { currentOnStep() },
-                    onLongPress = { repeating = true },
-                )
-            },
+            .stepHoldPointerInput(
+                enabled = enabled,
+                jumpPrecision = jumpPrecision,
+                onImmediateStep = { currentOnStep() },
+                onPressedChange = { pressed = it },
+                onRelease = {
+                    pressed = false
+                    repeating = false
+                },
+            ),
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
@@ -389,6 +463,90 @@ internal fun FrameStepButton(
                     .size(28.dp)
                     .rotate(if (forward) 180f else 0f),
             )
+        }
+    }
+}
+
+private const val JUMP_REPEAT_START_DELAY_MS = 180L
+
+private fun Modifier.stepHoldPointerInput(
+    enabled: Boolean,
+    jumpPrecision: Boolean,
+    onImmediateStep: () -> Unit,
+    onPressedChange: (Boolean) -> Unit,
+    onRelease: () -> Unit,
+): Modifier = pointerInput(enabled, jumpPrecision) {
+    if (!enabled) return@pointerInput
+    if (jumpPrecision) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = true)
+            down.consume()
+            onImmediateStep()
+            onPressedChange(true)
+            try {
+                waitForUpOrCancellation()
+            } finally {
+                onRelease()
+            }
+        }
+    } else {
+        detectTapGestures(
+            onPress = {
+                try {
+                    tryAwaitRelease()
+                } finally {
+                    onRelease()
+                }
+            },
+            onTap = { onImmediateStep() },
+            onLongPress = { onPressedChange(true) },
+        )
+    }
+}
+
+@Composable
+private fun RepeatFrameStep(
+    active: Boolean,
+    forward: Boolean,
+    fps: Double?,
+    jumpPrecision: Boolean,
+    initialDelayMs: Long,
+    onStep: () -> Unit,
+    onStepFrames: ((Int) -> Unit)?,
+    stillPressed: () -> Boolean,
+    onRepeatingChange: (Boolean) -> Unit,
+) {
+    val step by rememberUpdatedState(onStep)
+    val stepFrames by rememberUpdatedState(onStepFrames)
+    val setRepeating by rememberUpdatedState(onRepeatingChange)
+    LaunchedEffect(active, forward, fps, jumpPrecision, initialDelayMs) {
+        if (!active) {
+            setRepeating(false)
+            return@LaunchedEffect
+        }
+        if (initialDelayMs > 0L) {
+            delay(initialDelayMs)
+            if (!isActive || !stillPressed()) return@LaunchedEffect
+        }
+        val start = SystemClock.uptimeMillis()
+        val jumpRepeat = if (jumpPrecision) JumpFrameRepeat(fps) else null
+        setRepeating(true)
+        try {
+            // Check the press itself too, since effect cancellation waits for recomposition.
+            while (isActive && stillPressed()) {
+                val elapsed = SystemClock.uptimeMillis() - start
+                val pulse = jumpRepeat?.next(elapsed)
+                val action = stepFrames
+                if (action == null) {
+                    step()
+                } else {
+                    val delta = pulse?.frames ?: adaptiveFrameStep(elapsed, fps)
+                    action(if (forward) delta else -delta)
+                }
+                delay(pulse?.delayMs ?: frameRepeatDelayMs(elapsed))
+            }
+        } finally {
+            setRepeating(false)
         }
     }
 }

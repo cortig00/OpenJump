@@ -12,7 +12,7 @@ import com.openjump.app.data.angles.AngleImageKey
  *
  * Contrato completo (todo se comprueba, nada se repara ni se rellena):
  *  1. versiones reconocidas: contrato, [MediaBackupManifest.formatVersion] y
- *     [MediaBackupManifest.sourceRoomSchemaVersion] (Room 14, el esquema en el que nacen las tablas
+ *     [MediaBackupManifest.sourceRoomSchemaVersion] (desde Room 14, cuando nacen las tablas
  *     V2); discriminador de raiz igual a [ANGLE_ANALYSIS_V2_FORMAT] y `geometryVersion >= 1`;
  *  2. el documento legacy se valida con **su** validacion ([ManualBackupDocument.validate]) y no
  *     puede declarar medios ni preferencias: el JSON v1 nunca contiene imagenes y aqui no se finge
@@ -44,7 +44,9 @@ fun MediaBackupManifest.validate(): MediaBackupManifest {
     MediaBackupManifestPreflight.checkManifest(this)
     require(contract == MEDIA_BACKUP_CONTRACT) { "Not an OpenJump media backup" }
     require(formatVersion == MEDIA_BACKUP_FORMAT_VERSION) { "Unsupported media backup version" }
-    require(sourceRoomSchemaVersion == MEDIA_BACKUP_ROOM_VERSION) {
+    require(sourceRoomSchemaVersion in MANUAL_BACKUP_V2_INTRODUCED_ROOM_VERSION..MEDIA_BACKUP_ROOM_VERSION &&
+        legacy.sourceRoomSchemaVersion <= sourceRoomSchemaVersion
+    ) {
         "Unsupported Room schema version for a media backup"
     }
     require(createdAtEpochMillis >= 0L) { "media backup createdAtEpochMillis must be >= 0" }

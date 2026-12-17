@@ -28,9 +28,11 @@ object PhysicalTimeline {
         if (sourcePtsUs.isEmpty()) return Resolved(emptyList(), null, null, emptyList())
         val factor = decision.slowMotionFactor
         val first = sourcePtsUs.first()
-        val times = sourcePtsUs.map { ((it - first) / factor).roundToLong() }
-        require(times.zipWithNext().all { (a, b) -> b > a }) {
-            "El factor temporal colapsa timestamps consecutivos."
+        val times = ArrayList<Long>(sourcePtsUs.size)
+        for (i in sourcePtsUs.indices) {
+            val raw = ((sourcePtsUs[i] - first) / factor).roundToLong()
+            val monotonic = if (i == 0) raw else maxOf(times[i - 1] + 1L, raw)
+            times.add(monotonic)
         }
         val deltas = times.zipWithNext { a, b -> b - a }
         val median = medianLong(deltas)

@@ -298,15 +298,21 @@ class EncoderValidationTest {
         assertEquals("FAILED", failed.status)
         assertEquals("zero_videos_processed", failed.reason)
 
-        val report = temporaryFolder.newFile("decision.json")
+        val report = EncoderValidation.encoderBenchmarkReportFile(temporaryFolder.root)
+        assertEquals("encoder_benchmark_results.json", report.name)
+        assertEquals(temporaryFolder.root.canonicalPath, report.parentFile!!.canonicalPath)
         EncoderValidation.writeNotRunBenchmarkReport(
             report,
             EncoderReportMetadata("HEAD-test", "config-test", "jvm-test", 35),
         )
         val persisted = report.readText()
         assertTrue(persisted.contains("\"run_status\":\"NOT_RUN\""))
+        assertTrue(persisted.contains("\"run_reason\":\"benchmark_not_requested\""))
         assertTrue(persisted.contains("\"requested\":false"))
         assertTrue(persisted.contains("\"processed_videos\":0"))
+        assertTrue(persisted.contains("\"operational\""))
+        assertTrue(persisted.contains("\"behavior_regression\""))
+        assertTrue(persisted.contains("\"accuracy\""))
         assertNotNull(persisted)
     }
 

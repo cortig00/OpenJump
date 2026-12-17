@@ -76,6 +76,26 @@ class AppSessionTest {
     fun clear() = AppSession.reset()
 
     @Test
+    fun undoRestoresExactMarkAndRejectsStaleEditsAndNewSessions() {
+        AppSession.begin(ProtocolId.SJ, athleteId = 1L)
+        installBilateralFrameIndex()
+        assertTrue(AppSession.markAt(EventType.TAKEOFF, 2))
+        assertTrue(AppSession.markAt(EventType.LANDING, 10))
+        val before = requireNotNull(AppSession.draft.value)
+        val original = before.events.getValue(EventKey(EventType.TAKEOFF))
+        assertTrue(AppSession.markAt(EventType.TAKEOFF, 5))
+        val edited = requireNotNull(AppSession.draft.value)
+        assertTrue(AppSession.undoMark(edited, original))
+        assertEquals(before, AppSession.draft.value)
+        assertTrue(AppSession.markAt(EventType.TAKEOFF, 7))
+        assertFalse(AppSession.undoMark(edited, original))
+        assertEquals(7, AppSession.draft.value!!.events.getValue(original.key).frameIndex)
+        AppSession.begin(ProtocolId.SJ, athleteId = 1L)
+        assertFalse(AppSession.undoMark(edited, original))
+        assertTrue(AppSession.draft.value!!.events.isEmpty())
+    }
+
+    @Test
     fun `target reselection clears tracking but preserves calibration while A B reset clears both`() {
         AppSession.beginEncoder(EncoderSetup(EncoderExercise.BENCH_PRESS, 60.0), athleteId = 1L)
         installFrameIndex(VideoFrameIndex(longArrayOf(0L, 33_000L), 33_000L, 200, 100, 0, "video/avc"))

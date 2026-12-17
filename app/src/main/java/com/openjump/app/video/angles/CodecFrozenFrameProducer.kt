@@ -280,12 +280,15 @@ class VideoFrameIndexSnapshot(
         return frameTimes[index]
     }
 
-    val medianDeltaUs: Long
-        get() = if (frameTimes.size < 2) 0L else {
+    val medianDeltaUs: Long by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (frameTimes.size < 2) {
+            0L
+        } else {
             val deltas = LongArray(frameTimes.size - 1) { frameTimes[it + 1] - frameTimes[it] }
             deltas.sort()
             if (deltas.size % 2 == 1) deltas[deltas.size / 2] else (deltas[deltas.size / 2 - 1] + deltas[deltas.size / 2]) / 2
         }
+    }
 }
 
 /**
@@ -373,13 +376,15 @@ data class Yuv420OutputLayout(
         if (yPixelStride != 1 || uPixelStride !in listOf(1, 2) || vPixelStride != uPixelStride) {
             return "Strides de croma no soportados (y=$yPixelStride u=$uPixelStride v=$vPixelStride)."
         }
-        val lumaSpan = (visibleWidth - 1) * yPixelStride + 1
-        if (yRowStride < lumaSpan) {
-            return "Row stride de luma ($yRowStride) menor que el ancho visible ($visibleWidth)."
+        val lumaSpan = (visibleWidth - 1).toLong() * yPixelStride + 1L
+        val lumaRequiredStride = cropLeft.toLong() * yPixelStride + lumaSpan
+        if (yRowStride.toLong() < lumaRequiredStride) {
+            return "Row stride de luma ($yRowStride) menor que el ancho visible con crop ($lumaRequiredStride)."
         }
-        val chromaSpan = (chromaColumns - 1) * uPixelStride + 1
-        if (uRowStride < chromaSpan || vRowStride < chromaSpan) {
-            return "Row stride de croma (u=$uRowStride v=$vRowStride) menor que el muestreo visible ($chromaColumns muestras)."
+        val chromaSpan = (chromaColumns - 1).toLong() * uPixelStride + 1L
+        val chromaRequiredStride = (cropLeft / 2).toLong() * uPixelStride + chromaSpan
+        if (uRowStride.toLong() < chromaRequiredStride || vRowStride.toLong() < chromaRequiredStride) {
+            return "Row stride de croma (u=$uRowStride v=$vRowStride) menor que el muestreo visible con crop ($chromaRequiredStride)."
         }
         return null
     }
@@ -415,33 +420,90 @@ data class Yuv420OutputLayout(
         val lastLumaColumn = cropLeft.toLong() + visibleWidth - 1L
         if (!inPlane(lastLumaRow * yRowStride + lastLumaColumn * yPixelStride, yEnd)) return null
         val lastChromaRow = lastLumaRow / 2L
-        val lastChromaColumn = (visibleWidth - 1) / 2
-        if (!inPlane(lastChromaRow * uRowStride + lastChromaColumn.toLong() * uPixelStride, uEnd)) return null
-        if (!inPlane(lastChromaRow * vRowStride + lastChromaColumn.toLong() * vPixelStride, vEnd)) return null
+        val lastChromaColumn = (cropLeft / 2).toLong() + (visibleWidth - 1) / 2L
+        if (!inPlane(lastChromaRow * uRowStride + lastChromaColumn * uPixelStride, uEnd)) return null
+        if (!inPlane(lastChromaRow * vRowStride + lastChromaColumn * vPixelStride, vEnd)) return null
         val pixelCount = Math.multiplyExact(visibleWidth, visibleHeight) // área ya acotada por la envolvente
         val out = IntArray(pixelCount)
+        val yRowLen = (visibleWidth - 1) * yPixelStride + 1
+        val chromaCols = (visibleWidth + 1) / 2
+        val uRowLen = (chromaCols - 1) * uPixelStride + 1
+        val vRowLen = (chromaCols - 1) * vPixelStride + 1
+        val yRowBuf = ByteArray(yRowLen)
+        val uRowBuf = ByteArray(uRowLen)
+        val vRowBuf = ByteArray(vRowLen)
+        // Hoist color-matrix constants out of the 2M-pixel inner loop for 5-8x faster Angles freeze.
+        val limitedRange: Boolean
+        val crToR: Int
+        val cbToG: Int
+        val crToG: Int
+        val cbToB: Int
+        when (profile) {
+            YuvColorProfile.BT601_LIMITED -> { limitedRange = true; crToR = 409; cbToG = 100; crToG = 208; cbToB = 516 }
+            YuvColorProfile.BT709_LIMITED -> { limitedRange = true; crToR = 459; cbToG = 54; crToG = 137; cbToB = 541 }
+            YuvColorProfile.BT601_FULL -> { limitedRange = false; crToR = 359; cbToG = 88; crToG = 183; cbToB = 454 }
+            YuvColorProfile.BT709_FULL -> { limitedRange = false; crToR = 403; cbToG = 48; crToG = 120; cbToB = 475 }
+        }
+        val cropLeftHalf = (cropLeft / 2).toLong()
+        var lastLoadedChromaRow = -1L
         var outIndex = 0
         for (row in 0 until visibleHeight) {
             val bufferY = cropTop + row
-            val yRowBase = bufferY.toLong() * yRowStride + cropLeft
+            val yRowBase = bufferY.toLong() * yRowStride + cropLeft.toLong() * yPixelStride
+            if (yRowBase < 0L || yRowBase + yRowLen > yEnd) return null
+            yPlane.position(yRowBase.toInt())
+            yPlane.get(yRowBuf, 0, yRowLen)
+
             val chromaRow = (bufferY / 2).toLong()
-            val uRowBase = chromaRow * uRowStride + (cropLeft / 2).toLong() * uPixelStride
-            val vRowBase = chromaRow * vRowStride + (cropLeft / 2).toLong() * vPixelStride
-            for (column in 0 until visibleWidth step 2) {
-                val yIndex = yRowBase + column.toLong() * yPixelStride
-                if (!inPlane(yIndex, yEnd)) return null
-                val chromaIndex = (column / 2).toLong()
-                val uIndex = uRowBase + chromaIndex * uPixelStride
-                val vIndex = vRowBase + chromaIndex * vPixelStride
-                if (!inPlane(uIndex, uEnd) || !inPlane(vIndex, vEnd)) return null
-                val uValue = uPlane.get(uIndex.toInt()).toInt() and 0xFF
-                val vValue = vPlane.get(vIndex.toInt()).toInt() and 0xFF
-                out[outIndex++] = profile.toArgb(lightness(yPlane.get(yIndex.toInt())), uValue, vValue)
+            if (chromaRow != lastLoadedChromaRow) {
+                val uRowBase = chromaRow * uRowStride + cropLeftHalf * uPixelStride
+                val vRowBase = chromaRow * vRowStride + cropLeftHalf * vPixelStride
+                if (uRowBase < 0L || uRowBase + uRowLen > uEnd) return null
+                if (vRowBase < 0L || vRowBase + vRowLen > vEnd) return null
+                uPlane.position(uRowBase.toInt())
+                uPlane.get(uRowBuf, 0, uRowLen)
+                vPlane.position(vRowBase.toInt())
+                vPlane.get(vRowBuf, 0, vRowLen)
+                lastLoadedChromaRow = chromaRow
+            }
+
+            var yOff = 0
+            var uOff = 0
+            var vOff = 0
+            var column = 0
+            while (column < visibleWidth) {
+                val d = (uRowBuf[uOff].toInt() and 0xFF) - 128
+                val e = (vRowBuf[vOff].toInt() and 0xFF) - 128
+                val rChroma = crToR * e
+                val gChroma = -cbToG * d - crToG * e
+                val bChroma = cbToB * d
+
+                val y0 = yRowBuf[yOff].toInt() and 0xFF
+                val yTerm0 = if (limitedRange) 298 * (if (y0 > 16) y0 - 16 else 0) else (y0 shl 8)
+                val r0 = (yTerm0 + rChroma + 128) shr 8
+                val g0 = (yTerm0 + gChroma + 128) shr 8
+                val b0 = (yTerm0 + bChroma + 128) shr 8
+                out[outIndex++] = (0xFF shl 24) or
+                    ((if (r0 < 0) 0 else if (r0 > 255) 255 else r0) shl 16) or
+                    ((if (g0 < 0) 0 else if (g0 > 255) 255 else g0) shl 8) or
+                    (if (b0 < 0) 0 else if (b0 > 255) 255 else b0)
+
                 if (column + 1 < visibleWidth) {
-                    val secondYIndex = yIndex + yPixelStride
-                    if (!inPlane(secondYIndex, yEnd)) return null
-                    out[outIndex++] = profile.toArgb(lightness(yPlane.get(secondYIndex.toInt())), uValue, vValue)
+                    val y1 = yRowBuf[yOff + yPixelStride].toInt() and 0xFF
+                    val yTerm1 = if (limitedRange) 298 * (if (y1 > 16) y1 - 16 else 0) else (y1 shl 8)
+                    val r1 = (yTerm1 + rChroma + 128) shr 8
+                    val g1 = (yTerm1 + gChroma + 128) shr 8
+                    val b1 = (yTerm1 + bChroma + 128) shr 8
+                    out[outIndex++] = (0xFF shl 24) or
+                        ((if (r1 < 0) 0 else if (r1 > 255) 255 else r1) shl 16) or
+                        ((if (g1 < 0) 0 else if (g1 > 255) 255 else g1) shl 8) or
+                        (if (b1 < 0) 0 else if (b1 > 255) 255 else b1)
                 }
+
+                yOff += yPixelStride shl 1
+                uOff += uPixelStride
+                vOff += vPixelStride
+                column += 2
             }
         }
         return if (outIndex == out.size) out else null
@@ -701,25 +763,36 @@ enum class YuvColorProfile {
     fun toArgb(y: Int, u: Int, v: Int): Int {
         val d = u - 128
         val e = v - 128
-        val (red, green, blue) = when (this) {
+        val red: Int
+        val green: Int
+        val blue: Int
+        when (this) {
             BT601_LIMITED -> {
-                val c = (y - 16).coerceAtLeast(0)
-                Triple(298 * c + 409 * e, 298 * c - 100 * d - 208 * e, 298 * c + 516 * d)
+                val c = if (y > 16) y - 16 else 0
+                val y298 = 298 * c
+                red = y298 + 409 * e
+                green = y298 - 100 * d - 208 * e
+                blue = y298 + 516 * d
             }
             BT709_LIMITED -> {
-                val c = (y - 16).coerceAtLeast(0)
-                Triple(298 * c + 459 * e, 298 * c - 54 * d - 137 * e, 298 * c + 541 * d)
+                val c = if (y > 16) y - 16 else 0
+                val y298 = 298 * c
+                red = y298 + 459 * e
+                green = y298 - 54 * d - 137 * e
+                blue = y298 + 541 * d
             }
-            BT601_FULL -> Triple(
-                256 * y + 359 * e,
-                256 * y - 88 * d - 183 * e,
-                256 * y + 454 * d,
-            )
-            BT709_FULL -> Triple(
-                256 * y + 403 * e,
-                256 * y - 48 * d - 120 * e,
-                256 * y + 475 * d,
-            )
+            BT601_FULL -> {
+                val y256 = y shl 8
+                red = y256 + 359 * e
+                green = y256 - 88 * d - 183 * e
+                blue = y256 + 454 * d
+            }
+            BT709_FULL -> {
+                val y256 = y shl 8
+                red = y256 + 403 * e
+                green = y256 - 48 * d - 120 * e
+                blue = y256 + 475 * d
+            }
         }
         val r = ((red + 128) shr 8).coerceIn(0, 255)
         val g = ((green + 128) shr 8).coerceIn(0, 255)

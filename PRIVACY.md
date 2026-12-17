@@ -42,14 +42,9 @@ Android cloud backup and device-transfer backup are disabled for OpenJump. Unins
 
 ### Manual backup
 
-The Settings screen also offers a separate, user-initiated manual backup. Its
-versioned JSON v1 is emitted from Room 10 and contains the complete Room 10 data graph; it remains compatible with v1 backups from Room 9 and Room 10. It includes names, dates,
-sex, notes, anthropometrics, groups, testing, results, marked events, calibration
-and trajectory samples. It excludes videos, video links/URIs, cache, preferences
-and temporary sessions. Restoring is an explicit total replacement with an
-atomic rollback-safe transaction; it does not merge data. The file is not
-encrypted or authenticated, so the selected document provider may synchronize
-it. Android cloud backup and device transfer remain disabled.
+Settings lets you create a manual backup. Room schema 15 adds manual mobility readings and notes to the backup alongside athlete details, groups, testing, performance results, events, calibration and trajectory samples. The media format can also include saved angle images. Original videos, video links, cache, preferences and temporary sessions are excluded.
+
+Restoring a backup replaces the local records after confirmation. Restoring an older backup without mobility data clears that history. Deleting an athlete permanently removes their local mobility records. Copies you have already made remain separate. The backup is unencrypted and the selected provider may sync it.
 
 ### Children and health information
 
@@ -103,15 +98,9 @@ El backup en la nube y la transferencia entre dispositivos de Android están des
 
 ### Copia manual
 
-Ajustes ofrece además una copia manual independiente, iniciada por el usuario.
-Su JSON v1 se emite desde Room 10 y contiene el grafo completo Room 10; también acepta copias v1 de Room 9 y Room 10. Incluye nombres, fechas,
-sexo, notas, antropometría, grupos, testing, resultados, eventos, calibraciones y
-muestras de trayectoria. Excluye vídeos, enlaces/URI de vídeo, caché,
-preferencias y sesiones temporales. Restaurar sustituye todos los datos tras una
-confirmación explícita, con una transacción atómica y rollback; no combina datos.
-El archivo no está cifrado ni autenticado y el proveedor elegido podría
-sincronizarlo. El backup cloud y la transferencia entre dispositivos de Android
-siguen desactivados.
+Desde Ajustes puedes crear una copia manual. El esquema 15 de Room incorpora las mediciones y notas de movilidad junto con los datos de atletas, grupos, pruebas, resultados, eventos, calibraciones y muestras de trayectoria. El formato multimedia también puede incluir las imágenes guardadas de ángulos. Se excluyen vídeos originales, enlaces de vídeo, caché, preferencias y sesiones temporales.
+
+Restaurar una copia sustituye los registros locales tras la confirmación. Restaurar una copia antigua sin movilidad vacía ese historial. El borrado definitivo de un atleta elimina sus registros locales de movilidad. Las copias ya creadas se conservan por separado. El archivo está sin cifrar y el proveedor elegido podría sincronizarlo.
 
 ### Menores e información de salud
 

@@ -1,8 +1,11 @@
 package com.openjump.app.ui.result
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -12,9 +15,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -22,11 +29,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -34,7 +44,9 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.openjump.app.R
 import com.openjump.app.ui.titleResource
 import com.openjump.app.ui.titleResourceOrNull
@@ -70,31 +82,72 @@ fun ResultContent(
     onNoteEdit: (() -> Unit)? = null,
     onNoteDelete: (() -> Unit)? = null,
     showNotes: Boolean = true,
+    athleteName: String? = null,
 ) {
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
-    Column(
-        modifier = modifier
-            .let { base -> if (scrollable) base.verticalScroll(rememberScrollState()) else base }
-            .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.md),
-        verticalArrangement = Arrangement.spacedBy(Spacing.md),
-    ) {
-        flowProgress()
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val isWide = maxWidth >= 600.dp
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .let { base -> if (scrollable) base.verticalScroll(rememberScrollState()) else base },
+            contentAlignment = Alignment.TopCenter,
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.md),
+                verticalArrangement = Arrangement.spacedBy(Spacing.md),
+            ) {
+                flowProgress()
 
-        MetricCard(
-            label = stringResource(model.primaryMetric.key.titleResource()),
-            value = ResultText.formatMetric(model.primaryMetric, locale, unitSystem),
-            primary = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
+                val headerMeta = listOfNotNull(
+                    athleteName?.takeIf { it.isNotBlank() },
+                    model.dateTime?.let { Formatting.dateTimeToText(it, locale) },
+                ).joinToString(" · ")
+                if (headerMeta.isNotBlank()) {
+                    Text(
+                        text = headerMeta,
+                        style = OpenJumpTypes.Secondary,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
 
-        benchmark?.let { currentBenchmark ->
-            ResultBenchmarkPill(
-                benchmark = currentBenchmark,
-                unitSystem = unitSystem,
-                locale = locale,
-            )
-        }
+                val (heroValue, heroUnit) = ResultText.formatValueAndUnit(model.primaryMetric, locale, unitSystem)
+                val heroBlock: @Composable () -> Unit = {
+                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                        MetricCard(
+                            label = stringResource(model.primaryMetric.key.titleResource()),
+                            value = heroValue,
+                            unit = heroUnit.takeIf { it.isNotEmpty() },
+                            primary = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        benchmark?.let { currentBenchmark ->
+                            ResultBenchmarkPill(
+                                benchmark = currentBenchmark,
+                                unitSystem = unitSystem,
+                                locale = locale,
+                            )
+                        }
+                    }
+                }
+                if (isWide && model.secondaryMetrics.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Box(Modifier.weight(1f)) { heroBlock() }
+                        Box(Modifier.weight(1.05f)) { MetricGrid(model.secondaryMetrics) }
+                    }
+                } else {
+                    heroBlock()
+                }
 
         model.horizontal?.let { horizontal ->
             InfoBanner(
@@ -129,7 +182,7 @@ fun ResultContent(
             )
         }
 
-        if (model.secondaryMetrics.isNotEmpty()) {
+        if (!isWide && model.secondaryMetrics.isNotEmpty()) {
             Text(
                 stringResource(R.string.result_metrics),
                 modifier = Modifier.semantics { heading() },
@@ -158,6 +211,8 @@ fun ResultContent(
             onDelete = onNoteDelete,
         )
         actions()
+            }
+        }
     }
 }
 
@@ -165,6 +220,7 @@ fun ResultContent(
 private fun MetricGrid(metrics: List<MetricValue>) {
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
+    val fontScale = LocalDensity.current.fontScale
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = ShapeTokens.large,
@@ -172,26 +228,32 @@ private fun MetricGrid(metrics: List<MetricValue>) {
         // two main surfaces (primary hero + neutral low). See F-022.
         color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        Column(Modifier.padding(Spacing.lg)) {
-            metrics.chunked(2).forEachIndexed { index, rowMetrics ->
-                if (index > 0) {
-                    HorizontalDivider(
-                        Modifier.padding(vertical = Spacing.md),
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                    )
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.lg),
-                ) {
-                    rowMetrics.forEach { metric ->
-                        MetricCell(
-                            label = stringResource(metric.key.titleResource()),
-                            value = ResultText.formatMetric(metric, locale, unitSystem),
-                            modifier = Modifier.weight(1f),
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(Spacing.lg)) {
+            val singleColumn = maxWidth < 310.dp || fontScale >= 1.3f
+            val columns = if (singleColumn) 1 else 2
+            Column(Modifier.fillMaxWidth()) {
+                metrics.chunked(columns).forEachIndexed { index, rowMetrics ->
+                    if (index > 0) {
+                        HorizontalDivider(
+                            Modifier.padding(vertical = Spacing.md),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                         )
                     }
-                    if (rowMetrics.size == 1) Spacer(Modifier.weight(1f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.lg),
+                    ) {
+                        rowMetrics.forEach { metric ->
+                            val (formattedValue, unitSymbol) = ResultText.formatValueAndUnit(metric, locale, unitSystem)
+                            MetricCell(
+                                label = stringResource(metric.key.titleResource()),
+                                value = formattedValue,
+                                unit = unitSymbol.takeIf { it.isNotEmpty() },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (columns == 2 && rowMetrics.size == 1) Spacer(Modifier.weight(1f))
+                    }
                 }
             }
         }
@@ -221,7 +283,8 @@ private fun EstimatedMetricsSection(metrics: List<MetricValue>) {
 
 @Composable
 private fun EstimateMethodology(metrics: List<MetricValue>) {
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val chevronRotation = animateFloatAsState(if (expanded) 90f else 0f, label = "estimate-method-chevron")
     val uriHandler = LocalUriHandler.current
     val keys = metrics.mapTo(mutableSetOf()) { it.key }
     val hasSayersPower = MetricKey.ESTIMATED_PEAK_POWER_SAYERS_W in keys
@@ -248,19 +311,20 @@ private fun EstimateMethodology(metrics: List<MetricValue>) {
                         stateDescription = stateLabel
                     }
                     .padding(horizontal = Spacing.lg, vertical = Spacing.md),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     stringResource(R.string.result_estimates_method_title),
-                    modifier = Modifier.weight(1f),
-                    style = OpenJumpTypes.SectionTitle,
+                    modifier = Modifier.weight(1f).semantics { heading() },
+                    style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Text(
-                    "${stringResource(if (expanded) R.string.result_hide_method else R.string.result_show_method)} ${if (expanded) "▴" else "▾"}",
-                    style = OpenJumpTypes.Label,
-                    color = MaterialTheme.colorScheme.primary,
+                Icon(
+                    painter = painterResource(R.drawable.ic_chevron_right),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp).graphicsLayer { rotationZ = chevronRotation.value },
                 )
             }
             AnimatedVisibility(expanded) {
@@ -268,11 +332,12 @@ private fun EstimateMethodology(metrics: List<MetricValue>) {
                     modifier = Modifier.padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.lg),
                     verticalArrangement = Arrangement.spacedBy(Spacing.sm),
                 ) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     MethodNote(stringResource(R.string.result_estimates_caveat))
-                    if (hasSayersPower) Text(stringResource(R.string.result_estimates_formula_power))
-                    if (hasMechanics) Text(stringResource(R.string.result_estimates_formula_mechanics))
-                    if (hasRelativeHeight) Text(stringResource(R.string.result_estimates_formula_relative_height))
-                    if (hasRelativeDistance) Text(stringResource(R.string.result_estimates_formula_relative_distance))
+                    if (hasSayersPower) Text(stringResource(R.string.result_estimates_formula_power), style = MaterialTheme.typography.bodySmall)
+                    if (hasMechanics) Text(stringResource(R.string.result_estimates_formula_mechanics), style = MaterialTheme.typography.bodySmall)
+                    if (hasRelativeHeight) Text(stringResource(R.string.result_estimates_formula_relative_height), style = MaterialTheme.typography.bodySmall)
+                    if (hasRelativeDistance) Text(stringResource(R.string.result_estimates_formula_relative_distance), style = MaterialTheme.typography.bodySmall)
                     if (hasRelativeHeight || hasRelativeDistance) {
                         MethodNote(stringResource(R.string.result_estimates_ratio_limitation))
                     }
@@ -283,7 +348,7 @@ private fun EstimateMethodology(metrics: List<MetricValue>) {
                         MethodNote(stringResource(R.string.result_estimates_sayers_limitation))
                         TextButton(
                             onClick = { uriHandler.openUri(SAYERS_DOI_URL) },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         ) {
                             Text(stringResource(R.string.result_estimates_sayers_source))
                         }
@@ -309,22 +374,48 @@ private fun MetricCell(
     label: String,
     value: String,
     modifier: Modifier = Modifier,
+    unit: String? = null,
 ) {
     Column(
         modifier = modifier.semantics(mergeDescendants = true) {},
         verticalArrangement = Arrangement.spacedBy(Spacing.xs),
     ) {
         Text(
-            value,
-            style = OpenJumpTypes.MetricValue,
-            color = MaterialTheme.colorScheme.onSurface,
-            fontWeight = FontWeight.Bold,
-        )
-        Text(
             label,
             style = OpenJumpTypes.MetricLabel,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
+        Row(
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = value,
+                style = OpenJumpTypes.MetricValue.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.onSurface,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
+                autoSize = TextAutoSize.StepBased(
+                    minFontSize = 16.sp,
+                    maxFontSize = 24.sp,
+                    stepSize = 1.sp,
+                ),
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (unit != null) {
+                Text(
+                    text = unit,
+                    style = OpenJumpTypes.MetricUnit,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    softWrap = false,
+                    modifier = Modifier.padding(bottom = 2.dp),
+                )
+            }
+        }
     }
 }
 
@@ -345,7 +436,6 @@ private fun ResultContext(model: ResultUiModel) {
                     MeasurementQuantity.SHORT_LENGTH_CM,
                     unitSystem,
                     locale,
-                    decimals = 2,
                 ),
             )
         }
@@ -406,7 +496,8 @@ private fun ResultContext(model: ResultUiModel) {
 private fun ResultTechnicalDetails(model: ResultUiModel) {
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val chevronRotation = animateFloatAsState(if (expanded) 90f else 0f, label = "result-tech-chevron")
     val stateLabel = stringResource(
         if (expanded) R.string.result_temporal_sensitivity_expanded
         else R.string.result_temporal_sensitivity_collapsed,
@@ -427,7 +518,7 @@ private fun ResultTechnicalDetails(model: ResultUiModel) {
                         stateDescription = stateLabel
                     }
                     .padding(horizontal = Spacing.lg, vertical = Spacing.md),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -439,13 +530,14 @@ private fun ResultTechnicalDetails(model: ResultUiModel) {
                         },
                     ),
                     modifier = Modifier.weight(1f).semantics { heading() },
-                    style = OpenJumpTypes.SectionTitle,
+                    style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Text(
-                    "${stringResource(if (expanded) R.string.result_hide_method else R.string.result_show_method)} ${if (expanded) "▴" else "▾"}",
-                    style = OpenJumpTypes.Label,
-                    color = MaterialTheme.colorScheme.primary,
+                Icon(
+                    painter = painterResource(R.drawable.ic_chevron_right),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp).graphicsLayer { rotationZ = chevronRotation.value },
                 )
             }
             AnimatedVisibility(visible = expanded) {
@@ -453,6 +545,7 @@ private fun ResultTechnicalDetails(model: ResultUiModel) {
                     modifier = Modifier.padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.lg),
                     verticalArrangement = Arrangement.spacedBy(Spacing.sm),
                 ) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     model.events.forEach { event ->
                         DetailRow(stringResource(event.type.titleResource(short = true)), Formatting.usToClockMs(event.ptsUs))
                     }
@@ -501,16 +594,26 @@ private fun ResultTechnicalDetails(model: ResultUiModel) {
 @Composable
 private fun DetailRow(label: String, value: String) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) {}
+            .padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, style = MaterialTheme.typography.bodyMedium)
+        Text(
+            text = label,
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         // Sans tabular figures per the F-013 numeric token; monospace stays
         // reserved for documented legal/code blocks only.
         Text(
-            value,
+            text = value,
             style = MaterialTheme.typography.bodyMedium.copy(fontFeatureSettings = "tnum"),
             fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
         )
     }
 }
@@ -526,7 +629,7 @@ private fun ResultBenchmarkPill(
         MeasurementFormatting.format(abs(magnitude), quantity, unitSystem, locale)
     }
     val text = if (benchmark.isNewRecord) {
-        "★ ${stringResource(R.string.result_benchmark_new_record, formatMag(benchmark.deltaFromBest))}"
+        stringResource(R.string.result_benchmark_new_record, formatMag(benchmark.deltaFromBest))
     } else {
         val bestPart = stringResource(
             R.string.result_benchmark_percent_best,
@@ -543,13 +646,14 @@ private fun ResultBenchmarkPill(
             bestPart
         }
     }
+    // WCAG AA/AAA contrast: semantic positiveContainer + onSurface (matches EncoderResultScreen).
     val containerColor = if (benchmark.isNewRecord) {
-        OpenJumpTheme.colors.positive.copy(alpha = 0.14f)
+        OpenJumpTheme.colors.positiveContainer
     } else {
         MaterialTheme.colorScheme.surfaceContainerHigh
     }
     val contentColor = if (benchmark.isNewRecord) {
-        OpenJumpTheme.colors.positive
+        MaterialTheme.colorScheme.onSurface
     } else {
         MaterialTheme.colorScheme.onSurfaceVariant
     }

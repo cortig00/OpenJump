@@ -6,6 +6,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -224,12 +225,12 @@ fun HorizontalJumpOverlay(
             Text(
                 text = it,
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(12.dp)
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp)
                     .background(Color.Black.copy(alpha = 0.78f), MaterialTheme.shapes.small)
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 color = Color.White,
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                 fontWeight = FontWeight.Bold,
             )
         }
@@ -343,36 +344,79 @@ internal fun HorizontalJumpControls(
                             )
                         }
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = lengthText,
-                            onValueChange = {
-                                lengthInput = UnitAwareNumericInputState.edited(it, unitSystem, quantity, locale)
-                                calibrationError = null
-                            },
-                            label = { Text(stringResource(R.string.horizontal_reference)) },
-                            suffix = { Text(displayUnit.symbol) },
-                            singleLine = true,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                            modifier = Modifier.weight(1f),
-                            isError = lengthInput.requiresReview || lengthInvalid,
-                            supportingText = when {
-                                lengthInput.requiresReview -> { { Text(stringResource(R.string.unit_input_review_required)) } }
-                                lengthInvalid -> { { Text(stringResource(R.string.unit_input_invalid)) } }
-                                else -> null
-                            },
-                        )
-                        Button(
-                            onClick = {
-                                try {
-                                    onConfirmCalibration(requireNotNull(length))
-                                } catch (_: Exception) {
-                                    calibrationError = invalidCalibrationText
-                                }
-                            },
-                            enabled = markingEnabled && draft.calibrationPointA != null && draft.calibrationPointB != null &&
-                                length != null && length > 0.0,
-                        ) { Text(stringResource(R.string.common_confirm)) }
+                    val confirmEnabled = markingEnabled &&
+                        draft.calibrationPointA != null &&
+                        draft.calibrationPointB != null &&
+                        length != null &&
+                        length > 0.0
+                    val confirmAction = {
+                        try {
+                            onConfirmCalibration(requireNotNull(length))
+                        } catch (_: Exception) {
+                            calibrationError = invalidCalibrationText
+                        }
+                    }
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val stackCalibration = maxWidth < 340.dp || LocalDensity.current.fontScale > 1.2f
+                        if (stackCalibration) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = lengthText,
+                                    onValueChange = {
+                                        lengthInput = UnitAwareNumericInputState.edited(it, unitSystem, quantity, locale)
+                                        calibrationError = null
+                                    },
+                                    label = { Text(stringResource(R.string.horizontal_reference)) },
+                                    suffix = { Text(displayUnit.symbol) },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    isError = lengthInput.requiresReview || lengthInvalid,
+                                    supportingText = when {
+                                        lengthInput.requiresReview -> { { Text(stringResource(R.string.unit_input_review_required)) } }
+                                        lengthInvalid -> { { Text(stringResource(R.string.unit_input_invalid)) } }
+                                        else -> null
+                                    },
+                                )
+                                Button(
+                                    onClick = confirmAction,
+                                    enabled = confirmEnabled,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) { Text(stringResource(R.string.common_confirm)) }
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                OutlinedTextField(
+                                    value = lengthText,
+                                    onValueChange = {
+                                        lengthInput = UnitAwareNumericInputState.edited(it, unitSystem, quantity, locale)
+                                        calibrationError = null
+                                    },
+                                    label = { Text(stringResource(R.string.horizontal_reference)) },
+                                    suffix = { Text(displayUnit.symbol) },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    modifier = Modifier.weight(1f),
+                                    isError = lengthInput.requiresReview || lengthInvalid,
+                                    supportingText = when {
+                                        lengthInput.requiresReview -> { { Text(stringResource(R.string.unit_input_review_required)) } }
+                                        lengthInvalid -> { { Text(stringResource(R.string.unit_input_invalid)) } }
+                                        else -> null
+                                    },
+                                )
+                                Button(
+                                    onClick = confirmAction,
+                                    enabled = confirmEnabled,
+                                ) { Text(stringResource(R.string.common_confirm)) }
+                            }
+                        }
                     }
                     calibrationError?.let {
                         Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)

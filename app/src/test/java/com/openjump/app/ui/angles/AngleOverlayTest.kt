@@ -1,5 +1,7 @@
 package com.openjump.app.ui.angles
 
+import com.openjump.app.angles.AngleAutoAxis
+import com.openjump.app.angles.AngleClinicalMath
 import com.openjump.app.angles.AngleEditorDefaults
 import com.openjump.app.angles.AngleEditorOutcome
 import com.openjump.app.angles.AngleEditorState
@@ -894,5 +896,49 @@ class AngleOverlayTest {
         val handle = AngleOverlayTarget.Handle(AngleId(1L), AngleMarker.B, rightAngleB)
         val derived = angleOverlayPreviewState(state, handle, AnglePoint(120.0, 30.0), confirmation)
         assertNotNull("la derivación pura existe; el descarte es del gesto, no del dominio", derived)
+    }
+
+    @Test
+    fun `preview_de_arrastre_actualiza_eje_automatico_si_estaba_alineado_y_respeta_inclinacion_manual`() {
+        val alignedB = AnglePoint(100.0, 40.0)
+        val alignedA = AnglePoint(100.0, 80.0)
+        val distalC = AnglePoint(130.0, 70.0)
+        var alignedState = editor()
+        alignedState = applied(alignedState.placePoint(alignedA, confirmation))
+        alignedState = applied(alignedState.placePoint(alignedB, confirmation))
+        alignedState = applied(alignedState.placePoint(distalC, confirmation))
+
+        val movedB = AnglePoint(115.0, 42.0)
+        val handleB = AngleOverlayTarget.Handle(AngleId(1L), AngleMarker.B, alignedB)
+        val previewAligned = requireNotNull(
+            angleOverlayPreviewState(
+                base = alignedState,
+                handle = handleB,
+                point = movedB,
+                confirmation = confirmation,
+                autoAxis = AngleAutoAxis.VERTICAL_DOWN,
+                imageWidth = 200.0,
+                imageHeight = 100.0,
+            ),
+        )
+        val previewMarkers = previewAligned.angles.single().markers
+        assertEquals(movedB.x, previewMarkers.a.x, 1e-6)
+        assertTrue(AngleClinicalMath.isAlignedWithAutoAxis(previewMarkers.a, previewMarkers.b, AngleAutoAxis.VERTICAL_DOWN))
+
+        // Si el usuario inclinó A manualmente, mover B o C en preview no pisa su inclinación.
+        val tiltedA = AnglePoint(120.0, 80.0)
+        val tiltedState = applied(alignedState.moveMarker(AngleId(1L), AngleMarker.A, tiltedA, confirmation))
+        val previewTilted = requireNotNull(
+            angleOverlayPreviewState(
+                base = tiltedState,
+                handle = handleB,
+                point = movedB,
+                confirmation = confirmation,
+                autoAxis = AngleAutoAxis.VERTICAL_DOWN,
+                imageWidth = 200.0,
+                imageHeight = 100.0,
+            ),
+        )
+        assertEquals(tiltedA, previewTilted.angles.single().markers.a)
     }
 }

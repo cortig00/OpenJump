@@ -1,0 +1,1 @@
+Więcej testów mobilności z instrukcjami i analiza kątów na nagraniach. Szybkie filtry ułatwiają wyszukiwanie pomiarów w historii. Animacje pokazują, jak mierzyć skoki i kalibrować enkoder. Dostosuj i udostępniaj karty wyników. Odświeżyliśmy też ekran powitalny i ustawienia.

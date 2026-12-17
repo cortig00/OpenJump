@@ -130,6 +130,7 @@ object ResultPresenter {
             warning = timelineResult.warning,
             temporalSensitivity = temporalSensitivity,
             note = note,
+            videoUri = attempt.videoUri,
         )
     }
 

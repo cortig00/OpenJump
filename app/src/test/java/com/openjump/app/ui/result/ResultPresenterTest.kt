@@ -296,23 +296,23 @@ class ResultPresenterTest {
     }
 
     @Test
-    fun `jump metrics always show two decimal places`() {
+    fun `jump metrics follow canonical per-quantity precision`() {
         assertEquals(
-            "44.13 cm",
+            "44.1 cm",
             ResultText.formatMetric(
                 MetricValue(MetricKey.HEIGHT_CM, 44.13, MetricUnit.CENTIMETER),
                 Locale.US,
             ),
         )
         assertEquals(
-            "600.00 ms",
+            "600 ms",
             ResultText.formatMetric(
                 MetricValue(MetricKey.FLIGHT_TIME_MS, 600.0, MetricUnit.MILLISECOND),
                 Locale.US,
             ),
         )
         assertEquals(
-            "44,13 cm",
+            "44,1 cm",
             ResultText.formatMetric(
                 MetricValue(MetricKey.HEIGHT_CM, 44.13, MetricUnit.CENTIMETER),
                 Locale("es", "ES"),

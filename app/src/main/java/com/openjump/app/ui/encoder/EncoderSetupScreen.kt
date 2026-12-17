@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
@@ -20,11 +21,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.ModalBottomSheet
@@ -70,8 +71,11 @@ import com.openjump.app.ui.LocalUnitSystem
 import com.openjump.app.ui.MeasurementFormatting
 import com.openjump.app.ui.MeasurementQuantity
 import com.openjump.app.ui.UnitAwareNumericInputState
+import com.openjump.app.ui.components.AthleteHeaderChip
+import com.openjump.app.ui.components.TopBarInfoButton
 import com.openjump.app.ui.components.AthleteSelector
 import com.openjump.app.ui.currentAppLocale
+import com.openjump.app.ui.components.OpenJumpIconBadge
 import com.openjump.app.ui.components.OpenJumpTopAppBar
 import com.openjump.app.ui.components.WeightPickerField
 import com.openjump.app.ui.components.WeightRulerPreset
@@ -80,6 +84,7 @@ import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
 import com.openjump.app.ui.titleResource
+import com.openjump.app.video.DemoSampleVideo
 
 private enum class EncoderHubTab { MEASURE, LVP }
 
@@ -99,6 +104,7 @@ fun EncoderSetupScreen(
     onEncoderSessionSelected: ((Long) -> Unit)? = null,
     initialExercise: EncoderExercise? = null,
     initialDefaultLoadsKg: Map<EncoderExercise, Double>? = null,
+    onTryDemoPullUp: ((Long) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val unitSystem = LocalUnitSystem.current
@@ -221,9 +227,11 @@ fun EncoderSetupScreen(
     val activeTab = if (showLvpTab) EncoderHubTab.valueOf(activeTabName) else EncoderHubTab.MEASURE
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             OpenJumpTopAppBar(
                 title = stringResource(R.string.encoder_setup_title),
+                compactTitle = true,
                 onNavigationClick = {
                     importViewModel.abandonPendingImport()
                     startDispatched = false
@@ -232,38 +240,56 @@ fun EncoderSetupScreen(
                 navigationContentDescription = stringResource(R.string.common_back),
                 actions = {
                     if (activeTab == EncoderHubTab.LVP) {
-                        IconButton(
+                        TopBarInfoButton(
                             onClick = { showLvpMethodology = true },
                             modifier = Modifier.testTag("lvp-info"),
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_info),
-                                contentDescription = stringResource(R.string.lvp_methodology_title),
-                            )
-                        }
+                            contentDescription = stringResource(R.string.lvp_methodology_title),
+                        )
                     } else {
-                        TextButton(onClick = {
-                            importViewModel.abandonPendingImport()
-                            startDispatched = false
-                            onHowItWorks()
-                        }) {
-                            Text(stringResource(R.string.encoder_how_it_works))
-                        }
+                        TopBarInfoButton(
+                            modifier = Modifier.testTag("encoder-open-guide"),
+                            onClick = {
+                                importViewModel.abandonPendingImport()
+                                startDispatched = false
+                                onHowItWorks()
+                            },
+                            contentDescription = stringResource(R.string.visual_guide_show),
+                        )
                     }
+                    AthleteHeaderChip(
+                        athletes = activeAthletes,
+                        selectedAthleteId = setupAthleteId,
+                        loading = athletesLoading,
+                        modifier = Modifier.testTag("encoder-setup-athlete"),
+                        onAthleteSelected = {
+                            setupAthleteId = it
+                            onAthleteSelected(it)
+                        },
+                    )
                 },
             )
         },
         bottomBar = {
             if (activeTab == EncoderHubTab.MEASURE) {
                 Surface(
-                    modifier = Modifier.fillMaxWidth().imePadding().navigationBarsPadding()
+                    modifier = Modifier.fillMaxWidth().imePadding()
                         .testTag("encoder-setup-footer"),
                     color = MaterialTheme.colorScheme.surface,
                 ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
-                        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
-                    ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                        Column(
+                            modifier = Modifier.padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
+                            verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                        ) {
+                        if (!athleteSelected && !athletesLoading && !startDispatched) {
+                            Text(
+                                text = stringResource(R.string.athlete_selector_select),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(bottom = 2.dp),
+                            )
+                        }
                         Button(
                             onClick = {
                                 setup?.let { setupValue -> setupAthleteId?.let {
@@ -355,6 +381,7 @@ fun EncoderSetupScreen(
                             ) { Text(stringResource(R.string.common_import_video)) }
                         }
                     }
+                    }
                 }
             }
         },
@@ -385,18 +412,6 @@ fun EncoderSetupScreen(
                         .padding(top = Spacing.md, bottom = Spacing.xl),
                     verticalArrangement = Arrangement.spacedBy(Spacing.md),
                 ) {
-                    AthleteSelector(
-                        athletes = activeAthletes,
-                        selectedAthleteId = setupAthleteId,
-                        loading = athletesLoading,
-                        compact = true,
-                        softSurface = true,
-                        modifier = Modifier.testTag("encoder-setup-athlete"),
-                        onAthleteSelected = {
-                            setupAthleteId = it
-                            onAthleteSelected(it)
-                        },
-                    )
                     Surface(
                         onClick = { showExercisePicker = true },
                         modifier = Modifier.fillMaxWidth().testTag("encoder-setup-exercise"),
@@ -408,6 +423,11 @@ fun EncoderSetupScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(Spacing.md),
                         ) {
+                            OpenJumpIconBadge(
+                                icon = R.drawable.ic_encoder,
+                                size = 38.dp,
+                                iconSize = 20.dp,
+                            )
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
                                 Text(stringResource(R.string.encoder_exercise), style = OpenJumpTypes.Label,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -453,12 +473,14 @@ fun EncoderSetupScreen(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    if (onTryDemoEncoder != null) {
+                    val pullUpDemo = exercise == EncoderExercise.PULL_UP && onTryDemoPullUp != null
+                    val tryDemo = if (pullUpDemo) onTryDemoPullUp else onTryDemoEncoder
+                    if (tryDemo != null) {
                         OutlinedButton(
                             onClick = {
                                 setupAthleteId?.let { athleteId ->
                                     if (!startDispatched) {
-                                        onTryDemoEncoder(athleteId)
+                                        tryDemo(athleteId)
                                     }
                                 }
                             },
@@ -473,8 +495,15 @@ fun EncoderSetupScreen(
                                 contentDescription = null,
                             )
                             Text(
-                                stringResource(R.string.encoder_try_sample_video),
+                                stringResource(if (pullUpDemo) R.string.home_try_sample_video else R.string.encoder_try_sample_video),
                                 modifier = Modifier.padding(start = Spacing.sm),
+                            )
+                        }
+                        if (pullUpDemo) {
+                            Text(
+                                text = pullUpExampleHint(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
@@ -496,22 +525,8 @@ fun EncoderSetupScreen(
                             selectExercise(picked)
                             activeTabName = EncoderHubTab.MEASURE.name
                         },
-                        showAthleteHeader = activeAthletes.size <= 1,
-                        topSlot = if (activeAthletes.size > 1) {
-                            {
-                                AthleteSelector(
-                                    athletes = activeAthletes,
-                                    selectedAthleteId = setupAthleteId,
-                                    loading = athletesLoading,
-                                    compact = true,
-                                    softSurface = true,
-                                    onAthleteSelected = {
-                                        setupAthleteId = it
-                                        onAthleteSelected(it)
-                                    },
-                                )
-                            }
-                        } else null,
+                        showAthleteHeader = false,
+                        topSlot = null,
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                     )
                 } else {
@@ -677,4 +692,21 @@ private fun EncoderExercisePicker(
             }
         }
     }
+}
+
+@Composable
+internal fun pullUpExampleHint(): String {
+    val unitSystem = LocalUnitSystem.current
+    val locale = currentAppLocale()
+    return stringResource(
+        R.string.encoder_pullup_sample_hint,
+        MeasurementFormatting.format(
+            DemoSampleVideo.BELT_PIN_DISTANCE_CM, MeasurementQuantity.SHORT_LENGTH_CM,
+            unitSystem, locale, decimals = 2,
+        ),
+        MeasurementFormatting.format(
+            DemoSampleVideo.EncoderExample.PULL_UP.setup.loadKg, MeasurementQuantity.MASS_KG,
+            unitSystem, locale,
+        ),
+    )
 }

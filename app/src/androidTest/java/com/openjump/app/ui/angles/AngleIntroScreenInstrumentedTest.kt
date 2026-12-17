@@ -141,7 +141,7 @@ class AngleIntroScreenInstrumentedTest {
         rule.onNodeWithTag("angle-intro-pending-reason").assertIsDisplayed()
         rule.onNodeWithText(context.getString(R.string.angle_intro_select_athlete)).assertExists()
         rule.onNodeWithText("Atleta 1").assertDoesNotExist()
-        rule.onNodeWithTag("angle-intro-history-helper").assertDoesNotExist()
+        rule.onNodeWithTag("mobility-view-history").assertDoesNotExist()
         assertTrue("nada debe iniciarse sin atleta", recordCalls.isEmpty() && importCalls.isEmpty())
     }
 
@@ -165,8 +165,7 @@ class AngleIntroScreenInstrumentedTest {
     @Test
     fun elSelectorRealEntregaElAtletaBSinBaseDeDatos() {
         setContent()
-        // El texto de ayuda confirma que la pantalla muestra el nombre de la entidad seleccionada.
-        rule.onNodeWithText(context.getString(R.string.angle_intro_history_helper, athleteA.displayName))
+        rule.onNodeWithText(athleteA.displayName)
             .assertIsDisplayed()
         rule.onNodeWithTag("angle-intro-athlete").performClick()
         rule.waitForIdle()
@@ -210,15 +209,11 @@ class AngleIntroScreenInstrumentedTest {
     @Test
     fun conGateMultiFrameActivoElPasoUnoEnseniaLaEtiquetaRealDeCaptura() {
         setContent(multiFrameEnabled = true)
-        val captureLabel = context.getString(R.string.angle_workspace_capture)
-        // El paso 1 enseña la acción REAL: pausar y pulsar la etiqueta localizada de captura.
-        rule.onNodeWithText(
-            context.getString(R.string.angle_intro_step_pick_body, captureLabel),
-        ).performScrollTo().assertIsDisplayed()
-        rule.onNodeWithText(captureLabel, substring = true).assertExists()
-        // Con el gate ON el resumen y el guardado describen varios fotogramas.
+        // La portada de Vídeo libre muestra el resumen multi-fotograma, límite 2D y acceso a Cómo funciona
+        // (los 3 pasos detallados viven dentro de AngleHowItWorksScreen).
+        rule.onNodeWithTag("angle-intro-help").assertExists()
+        rule.onNodeWithTag("angle-intro-limit").performScrollTo().assertIsDisplayed()
         rule.onNodeWithText(context.getString(R.string.angle_intro_overview)).assertExists()
-        rule.onNodeWithText(context.getString(R.string.angle_intro_step_save_body)).assertExists()
         // El copy legacy del gate OFF no debe aparecer.
         rule.onNodeWithText(context.getString(R.string.angle_workspace_capture_hint)).assertDoesNotExist()
         rule.onNodeWithText(context.getString(R.string.home_angles_description)).assertDoesNotExist()
@@ -228,16 +223,11 @@ class AngleIntroScreenInstrumentedTest {
     fun conGateMultiFrameApagadoNoSeEnseniaBotonNiVariosFotogramas() {
         setContent(multiFrameEnabled = false)
         val captureLabel = context.getString(R.string.angle_workspace_capture)
-        // Sin el gate no existe la captura multi-fotograma: se reutiliza la pista genérica de pausa
-        // y el recordatorio de guardado manual del flujo legacy.
-        rule.onNodeWithText(context.getString(R.string.angle_workspace_capture_hint))
-            .performScrollTo().assertIsDisplayed()
+        rule.onNodeWithTag("angle-intro-help").assertExists()
+        rule.onNodeWithTag("angle-intro-limit").performScrollTo().assertIsDisplayed()
         rule.onNodeWithText(context.getString(R.string.home_angles_description)).assertExists()
-        rule.onNodeWithText(context.getString(R.string.angle_intro_help_precision))
-            .performScrollTo().assertIsDisplayed()
-        // Ni la etiqueta del botón V2 ni el copy de varios fotogramas se enseñan.
+        // Ni la etiqueta del botón V2 ni el resumen multi-fotograma se enseñan.
         rule.onNodeWithText(captureLabel).assertDoesNotExist()
-        rule.onNodeWithText(context.getString(R.string.angle_intro_step_save_body)).assertDoesNotExist()
         rule.onNodeWithText(context.getString(R.string.angle_intro_overview)).assertDoesNotExist()
     }
 

@@ -1,0 +1,1 @@
+Nuovi test guidati di mobilità e analisi degli angoli nei video. Trova le misurazioni con i filtri rapidi della cronologia. Le guide animate mostrano come misurare i salti e calibrare l’encoder. Personalizza e condividi le schede dei risultati. Abbiamo rinnovato anche la configurazione iniziale e le impostazioni.

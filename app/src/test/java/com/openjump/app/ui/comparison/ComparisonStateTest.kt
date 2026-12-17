@@ -5,10 +5,12 @@ import com.openjump.app.data.AthleteEncoderRecord
 import com.openjump.app.data.AthleteEntity
 import com.openjump.app.data.AthleteSeriesStats
 import com.openjump.app.data.PersonalRecordCandidate
+import com.openjump.app.data.seriesVariability
 import org.junit.Assert.assertEquals
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -292,6 +294,105 @@ class ComparisonStateTest {
         assertEquals(setOf(1L), viewModel.state.value.selectedIds)
         assertEquals(false, viewModel.state.value.resultsPrepared)
         assertEquals(emptyList<ComparisonAthlete>(), viewModel.state.value.rows)
+    }
+
+    @Test
+    fun jumpCoefficientOfVariationIsHandDerivedAndConditionScoped() {
+        val left = listOf(
+            candidate(1, "UNILATERAL", "LEFT", 9.0, 10),
+            candidate(2, "UNILATERAL", "LEFT", 10.0, 20),
+            candidate(3, "UNILATERAL", "LEFT", 11.0, 30),
+            candidate(4, "UNILATERAL", "LEFT", 12.0, 40),
+        )
+        val right = listOf(
+            candidate(5, "UNILATERAL", "RIGHT", 20.0, 50),
+            candidate(6, "UNILATERAL", "RIGHT", 30.0, 60),
+        )
+        val leftStats = comparisonJumpStats(left + right, ComparisonSeries.Jump("UNILATERAL", "LEFT", "CENTIMETER"))
+        assertEquals(4, leftStats.count)
+        // mean 10.5, sample variance 5/3: independent oracle, same formula as the implementation.
+        assertEquals(kotlin.math.sqrt(5.0 / 3.0) / 10.5 * 100.0, leftStats.coefficientOfVariationPercent!!, 1e-9)
+        val rightStats = comparisonJumpStats(left + right, ComparisonSeries.Jump("UNILATERAL", "RIGHT", "CENTIMETER"))
+        assertEquals(2, rightStats.count)
+        assertEquals(28.284271247461902, rightStats.coefficientOfVariationPercent!!, 1e-9)
+    }
+
+    @Test
+    fun dropHeightSeparatesTheCoefficientOfVariation() {
+        val box30 = listOf(
+            candidate(1, "DROP_JUMP", null, 1.8, 10, box = 30.0),
+            candidate(2, "DROP_JUMP", null, 2.0, 20, box = 30.0),
+        )
+        val box40 = listOf(
+            candidate(3, "DROP_JUMP", null, 1.5, 30, box = 40.0),
+            candidate(4, "DROP_JUMP", null, 2.5, 40, box = 40.0),
+            candidate(5, "DROP_JUMP", null, 2.0, 50, box = 40.0),
+        )
+        val candidates = box30 + box40
+        assertEquals(
+            7.443229275647868,
+            comparisonJumpStats(candidates, ComparisonSeries.Jump("DROP_JUMP", null, "METER_PER_SECOND", dropHeightCm = 30.0))
+                .coefficientOfVariationPercent!!,
+            1e-9,
+        )
+        assertEquals(
+            25.0,
+            comparisonJumpStats(candidates, ComparisonSeries.Jump("DROP_JUMP", null, "METER_PER_SECOND", dropHeightCm = 40.0))
+                .coefficientOfVariationPercent!!,
+            1e-9,
+        )
+    }
+
+    @Test
+    fun jumpCoefficientUsesTheFullHistoryInsteadOfTheFiftyPointWindow() {
+        val candidates = (1L..60L).map { id ->
+            candidate(id, "CMJ", null, if (id == 1L) 45.0 else 30.0 + (id % 3), date = id)
+        }
+        val stats = comparisonJumpStats(candidates, ComparisonSeries.Jump("CMJ", null, "CENTIMETER"))
+        assertEquals(60, stats.count)
+        assertEquals(
+            seriesVariability(candidates.map { it.value })!!.coefficientOfVariationPercent!!,
+            stats.coefficientOfVariationPercent!!,
+            0.0,
+        )
+        val latestFifty = candidates.sortedBy { it.dateTime }.takeLast(50)
+        assertNotEquals(
+            seriesVariability(latestFifty.map { it.value })!!.coefficientOfVariationPercent!!,
+            stats.coefficientOfVariationPercent,
+        )
+    }
+
+    @Test
+    fun singleJumpMeasurementKeepsCountWithoutACoefficient() {
+        val stats = comparisonJumpStats(
+            listOf(candidate(1, "CMJ", null, 30.0, 10)),
+            ComparisonSeries.Jump("CMJ", null, "CENTIMETER"),
+        )
+        assertEquals(1, stats.count)
+        assertEquals(30.0, stats.recent!!, 0.0)
+        assertEquals(30.0, stats.best!!, 0.0)
+        assertNull(stats.coefficientOfVariationPercent)
+    }
+
+    @Test
+    fun ineligibleJumpRowsNeverContributeToTheCoefficient() {
+        val valid = listOf(
+            candidate(1, "CMJ", null, 21.0, 10),
+            candidate(2, "CMJ", null, 22.0, 20),
+            candidate(3, "CMJ", null, 23.0, 30),
+        )
+        val ineligible = listOf(
+            candidate(4, "CMJ", null, 0.0, 40),
+            candidate(5, "CMJ", null, 99.0, 50).copy(metricKey = "RSI"),
+            candidate(6, "ASYMMETRY", null, 88.0, 60),
+        )
+        val stats = comparisonJumpStats(valid + ineligible, ComparisonSeries.Jump("CMJ", null, "CENTIMETER"))
+        assertEquals(3, stats.count)
+        assertEquals(
+            seriesVariability(listOf(21.0, 22.0, 23.0))!!.coefficientOfVariationPercent!!,
+            stats.coefficientOfVariationPercent!!,
+            0.0,
+        )
     }
 
     private fun dataAccess(

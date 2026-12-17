@@ -31,6 +31,8 @@ data class ResultUiModel(
     val temporalSensitivity: TemporalSensitivityResult? = null,
     /** Root note, exposed for both live and stored results. */
     val note: String? = null,
+    /** Source video URI of the underlying attempt when recorded/imported from video. */
+    val videoUri: String? = null,
 )
 
 data class AttemptContextUiModel(

@@ -5,7 +5,9 @@ import com.openjump.app.data.AngleAggregateRules
 import com.openjump.app.data.AngleAnalysisDraft
 import com.openjump.app.data.AngleMarkDraft
 import com.openjump.app.data.NEW_ANGLE_MARK_ID
+import com.openjump.app.data.backup.MANUAL_BACKUP_MAX_STRING_CHARS
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -148,5 +150,33 @@ class AngleMarkNameRulesTest {
             { AngleAggregateRules.requireNewAnalysis(draft(marks = listOf(mark(0, name = "   "), mark(1)))) },
             "nombre no vacío",
         )
+    }
+
+    @Test
+    fun `contrato compartido del nombre coincide con backup y mide unidades utf16`() {
+        assertEquals(MANUAL_BACKUP_MAX_STRING_CHARS, max)
+        assertEquals(4_096, max)
+
+        assertTrue(AngleMarkNameContract.fits("a".repeat(max)))
+        assertFalse(AngleMarkNameContract.fits("a".repeat(max + 1)))
+        assertEquals(max, AngleMarkNameContract.codeUnits("a".repeat(max)))
+        assertEquals(max + 1, AngleMarkNameContract.codeUnits("a".repeat(max + 1)))
+
+        for (letter in listOf("ñ", "á", "ü", "Ω", "文", "ı", "ß")) {
+            assertEquals("'$letter' debe contar 1 unidad UTF-16", 1, AngleMarkNameContract.codeUnits(letter))
+            assertTrue(AngleMarkNameContract.fits(letter.repeat(max)))
+            assertFalse(AngleMarkNameContract.fits(letter.repeat(max + 1)))
+        }
+
+        assertEquals(2, AngleMarkNameContract.codeUnits("😀"))
+        assertTrue(AngleMarkNameContract.fits("😀".repeat(max / 2)))
+        assertFalse(AngleMarkNameContract.fits("😀".repeat(max / 2) + "😀"))
+        assertFalse(AngleMarkNameContract.fits("😀".repeat(max / 2) + "a"))
+
+        val base = "Rodilla ñ 😀 Ω "
+        val mixed = base.repeat(max / base.length) + "ñ".repeat(max % base.length)
+        assertEquals(max, AngleMarkNameContract.codeUnits(mixed))
+        assertTrue(AngleMarkNameContract.fits(mixed))
+        assertFalse(AngleMarkNameContract.fits(mixed + "x"))
     }
 }

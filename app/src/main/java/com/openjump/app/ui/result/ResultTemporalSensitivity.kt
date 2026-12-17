@@ -1,6 +1,7 @@
 package com.openjump.app.ui.result
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -8,32 +9,38 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
 import com.openjump.app.math.TemporalMetricRange
 import com.openjump.app.math.TemporalSensitivityResult
 import com.openjump.app.ui.LocalUnitSystem
-import com.openjump.app.ui.titleResource
 import com.openjump.app.ui.MeasurementFormatting
 import com.openjump.app.ui.currentAppLocale
-import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
+import com.openjump.app.ui.titleResource
 
 /** Collapsed-by-default explanation of one-frame, real-PTS metric sensitivity. */
 @Composable
@@ -42,7 +49,8 @@ fun ResultTemporalSensitivity(
     modifier: Modifier = Modifier,
 ) {
     if (sensitivity.ranges.isEmpty()) return
-    var expanded by remember(sensitivity) { mutableStateOf(false) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val chevronRotation by animateFloatAsState(if (expanded) 90f else 0f, label = "sensitivity-chevron")
     val stateLabel = stringResource(
         if (expanded) R.string.result_temporal_sensitivity_expanded
         else R.string.result_temporal_sensitivity_collapsed,
@@ -63,21 +71,20 @@ fun ResultTemporalSensitivity(
                         stateDescription = stateLabel
                     }
                     .padding(horizontal = Spacing.lg, vertical = Spacing.md),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     stringResource(R.string.result_temporal_sensitivity_title),
-                    modifier = Modifier.weight(1f),
-                    style = OpenJumpTypes.SectionTitle,
+                    modifier = Modifier.weight(1f).semantics { heading() },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
                 )
-                Text(
-                    stringResource(
-                        if (expanded) R.string.result_temporal_sensitivity_hide_details
-                        else R.string.result_temporal_sensitivity_show_details,
-                    ),
-                    style = OpenJumpTypes.Label,
-                    color = MaterialTheme.colorScheme.primary,
+                Icon(
+                    painter = painterResource(R.drawable.ic_chevron_right),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp).rotate(chevronRotation),
                 )
             }
             AnimatedVisibility(expanded) {
@@ -85,6 +92,7 @@ fun ResultTemporalSensitivity(
                     modifier = Modifier.padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.lg),
                     verticalArrangement = Arrangement.spacedBy(Spacing.sm),
                 ) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     Text(
                         stringResource(R.string.result_temporal_sensitivity_body),
                         style = MaterialTheme.typography.bodySmall,
@@ -103,26 +111,32 @@ fun ResultTemporalSensitivity(
 private fun TemporalSensitivityRow(range: TemporalMetricRange) {
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
-    val base = formatTemporalSensitivityValue(range.base, range.unit, unitSystem, locale)
-    val minimum = MeasurementFormatting.format(
-        range.minimum,
-        MeasurementFormatting.quantity(range.unit),
-        unitSystem,
-        locale,
-        decimals = 2,
-    )
-    val maximum = formatTemporalSensitivityValue(range.maximum, range.unit, unitSystem, locale)
-    Text(
-        stringResource(
-            R.string.result_temporal_sensitivity_row,
-            stringResource(range.key.titleResource()),
-            base,
-            minimum,
-            maximum,
-        ),
-        modifier = Modifier.fillMaxWidth(),
-        style = MaterialTheme.typography.bodyMedium,
-    )
+    val quantity = MeasurementFormatting.quantity(range.unit)
+    val unitSymbol = MeasurementFormatting.unit(quantity, unitSystem).symbol
+    val minValue = MeasurementFormatting.formatValue(range.minimum, quantity, unitSystem, locale)
+    val maxValue = MeasurementFormatting.formatValue(range.maximum, quantity, unitSystem, locale)
+    val rangeText = if (unitSymbol.isNotEmpty()) "$minValue – $maxValue $unitSymbol" else "$minValue – $maxValue"
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .semantics(mergeDescendants = true) {}
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(range.key.titleResource()),
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = rangeText,
+            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+    }
 }
 
 internal fun formatTemporalSensitivityValue(
@@ -135,5 +149,4 @@ internal fun formatTemporalSensitivityValue(
     MeasurementFormatting.quantity(unit),
     profile,
     locale,
-    decimals = 2,
 )

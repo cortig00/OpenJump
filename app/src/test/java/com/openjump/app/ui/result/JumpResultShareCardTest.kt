@@ -231,10 +231,86 @@ class JumpResultShareCardTest {
 
     @Test
     fun `aspect presets define expected social media dimensions`() {
+        assertEquals(1080, ShareCardAspect.SQUARE_1_1.widthPx)
+        assertEquals(1080, ShareCardAspect.SQUARE_1_1.heightPx)
         assertEquals(1080, ShareCardAspect.PORTRAIT_4_5.widthPx)
         assertEquals(1350, ShareCardAspect.PORTRAIT_4_5.heightPx)
         assertEquals(1080, ShareCardAspect.STORY_9_16.widthPx)
         assertEquals(1920, ShareCardAspect.STORY_9_16.heightPx)
+    }
+
+    @Test
+    fun `bilateral and summary options preserve bilateral block and summary rows across applyOptions`() {
+        val bilateralCard = baseCard.copy(
+            bilateral = ShareCardBilateralBlock(
+                leftLabel = "Left",
+                leftValue = "41.2 cm",
+                leftNumeric = 41.2,
+                rightLabel = "Right",
+                rightValue = "39.0 cm",
+                rightNumeric = 39.0,
+                asymmetryLabel = "Asymmetry",
+                asymmetryValue = "5.3 %",
+                asymmetrySubtext = "Left higher",
+            ),
+            summaryRows = listOf(
+                ShareCardSummaryRow("Ankle WBLT", "12.0 cm", "11.5 cm", "0.5 cm"),
+            ),
+            summaryLeftHeader = "L",
+            summaryRightHeader = "R",
+            summaryDeltaHeader = "Δ",
+        )
+        val options = ShareCardOptions(
+            aspect = ShareCardAspect.SQUARE_1_1,
+            includeAsymmetry = false,
+            includePhotoLabels = false,
+        )
+        assertEquals(false, options.includeAsymmetry)
+        assertEquals(false, options.includePhotoLabels)
+        val applied = bilateralCard.applyOptions(options)
+        assertEquals("5.3 %", applied.bilateral?.asymmetryValue)
+        assertEquals(1, applied.summaryRows.size)
+    }
+
+    @Test
+    fun `resolveShareStudioPhotos handles empty, single, comparison, swapped and clamped indices`() {
+        assertTrue(resolveShareStudioPhotos(emptyList(), comparisonMode = true, 0, 1).isEmpty())
+
+        val bmpA = fakeBitmap()
+        val bmpB = fakeBitmap()
+        val bmpC = fakeBitmap()
+        val p1 = ShareCardPhotoFrame("Frame 1", bmpA, useFit = true, id = "f1")
+        val p2 = ShareCardPhotoFrame("Frame 2", bmpB, useFit = true, id = "f2")
+        val p3 = ShareCardPhotoFrame("Frame 3", bmpC, useFit = true, id = "f3")
+
+        val single = resolveShareStudioPhotos(listOf(p1), comparisonMode = true, 0, 1)
+        assertEquals(listOf("f1"), single.map { it.id })
+
+        val singleMode = resolveShareStudioPhotos(listOf(p1, p2, p3), comparisonMode = false, 2, 0)
+        assertEquals(listOf("f3"), singleMode.map { it.id })
+
+        val paired = resolveShareStudioPhotos(listOf(p1, p2, p3), comparisonMode = true, 0, 2)
+        assertEquals(listOf("f1", "f3"), paired.map { it.id })
+
+        val swapped = resolveShareStudioPhotos(listOf(p1, p2, p3), comparisonMode = true, 2, 0)
+        assertEquals(listOf("f3", "f1"), swapped.map { it.id })
+
+        val collisionAvoidance = resolveShareStudioPhotos(listOf(p1, p2, p3), comparisonMode = true, 1, 1)
+        assertEquals(listOf("f1", "f2").size, collisionAvoidance.size)
+        assertEquals("f2", collisionAvoidance[0].id)
+        assertEquals("f3", collisionAvoidance[1].id)
+
+        val clamped = resolveShareStudioPhotos(listOf(p1, p2), comparisonMode = true, 99, -5)
+        assertEquals(listOf("f2", "f1"), clamped.map { it.id })
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun fakeBitmap(): android.graphics.Bitmap {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val field = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }
+        val unsafe = field.get(null)
+        val alloc = unsafeClass.getMethod("allocateInstance", Class::class.java)
+        return alloc.invoke(unsafe, android.graphics.Bitmap::class.java) as android.graphics.Bitmap
     }
 
     @Test

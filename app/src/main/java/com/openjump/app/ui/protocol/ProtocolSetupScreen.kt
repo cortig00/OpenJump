@@ -425,7 +425,7 @@ fun ProtocolSetupScreen(
     }
     if (showFullGuide) {
         guidance?.let { guide ->
-            JumpProtocolGuideSheet(guide) { showFullGuide = false }
+            JumpProtocolGuideSheet(definition.id, guide, side, markMovementStart) { showFullGuide = false }
         }
     }
     if (showManualDistanceDialog && definition.id == ProtocolId.HORIZONTAL && onManualHorizontalDistance != null) {
@@ -453,7 +453,7 @@ fun HorizontalManualDistanceDialog(
     val distanceQuantity = MeasurementQuantity.DISTANCE_M
     val distanceUnit = MeasurementFormatting.unit(distanceQuantity, unitSystem)
     var manualDistanceInput by rememberSaveable(stateSaver = UnitAwareNumericInputState.Saver) {
-        mutableStateOf(UnitAwareNumericInputState.initial("", com.openjump.app.settings.UnitProfile.METRIC))
+        mutableStateOf(UnitAwareNumericInputState.initial("", unitSystem))
     }
     LaunchedEffect(unitSystem) {
         manualDistanceInput = UnitAwareNumericInputState.rebase(manualDistanceInput, unitSystem, distanceQuantity, locale)

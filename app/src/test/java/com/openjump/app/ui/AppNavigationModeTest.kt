@@ -2,6 +2,7 @@ package com.openjump.app.ui
 
 import com.openjump.app.R
 import com.openjump.app.settings.ExperienceMode
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -61,6 +62,7 @@ class AppNavigationModeTest {
             "privacy-policy",
             "labs/archive",
             "encoder/setup",
+            ENCODER_SETUP_ROUTE,
             "onboarding",
             "encoder/methodology",
             "comparison",
@@ -123,19 +125,69 @@ class AppNavigationModeTest {
 
     @Test
     fun bottomBarVisibilityPreservesExistingTopLevelBehavior() {
-        listOf("home", "history", "people", "jumps", "settings").forEach { route ->
+        listOf(
+            "home",
+            "history",
+            "people",
+            "jumps",
+            ENCODER_SETUP_ROUTE,
+            "angles/intro",
+            "angles/mobility",
+            "athlete/{athleteId}/mobility",
+            "settings",
+        ).forEach { route ->
             assertTrue(route, isBottomBarVisible(route))
         }
         listOf(
             null,
             "labs/archive",
-            "encoder/setup",
             "encoder/result",
+            "result",
             "comparison",
             "testing",
             "measurement/1",
+            "angles/editor",
+            "camera",
         ).forEach { route ->
             assertFalse(route, isBottomBarVisible(route))
         }
+    }
+
+    @Test
+    fun encoderSetupAndEmbeddedMobilityKeepNavigationAndStateContracts() {
+        assertEquals("encoder/setup?exercise={exercise}", ENCODER_SETUP_ROUTE)
+        assertTrue(isBottomBarVisible(ENCODER_SETUP_ROUTE))
+
+        val appNavSource = resolveRepoFile("app/src/main/java/com/openjump/app/ui/AppNav.kt").readText()
+        assertTrue(
+            "AppNav must register composable(route = ENCODER_SETUP_ROUTE) to keep the constant synchronized",
+            Regex("""route\s*=\s*ENCODER_SETUP_ROUTE\b""").containsMatchIn(appNavSource),
+        )
+
+        val angleIntroSource = resolveRepoFile(
+            "app/src/main/java/com/openjump/app/ui/angles/AngleIntroScreen.kt",
+        ).readText()
+        assertFalse(
+            "AngleIntroScreen should unify Video and Mobility without AnglesHubTabSelector",
+            angleIntroSource.contains("AnglesHubTabSelector"),
+        )
+        val mobilityScreenInvocations = Regex("""\bMobilityScreen\s*\(""").findAll(angleIntroSource).count()
+        assertEquals(
+            "AngleIntroScreen must mount MobilityScreen at one single subscreen host site",
+            1,
+            mobilityScreenInvocations,
+        )
+    }
+
+    private fun resolveRepoFile(path: String): File {
+        val relative = path.removePrefix("app/")
+        var directory: File? = File(".").absoluteFile
+        while (directory != null) {
+            for (candidate in listOf(File(directory, path), File(directory, relative))) {
+                if (candidate.isFile) return candidate
+            }
+            directory = directory.parentFile
+        }
+        throw AssertionError("No se encuentra '$path' desde ${File(".").absolutePath}")
     }
 }

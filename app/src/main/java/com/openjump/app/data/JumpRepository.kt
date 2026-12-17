@@ -22,8 +22,11 @@ import com.openjump.app.protocol.StoredMeasurement
 import com.openjump.app.protocol.VideoSource
 import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.video.VideoFrameIndex
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 
 class JumpRepository(
@@ -202,6 +205,7 @@ class JumpRepository(
         }
     }
 
+    fun hasAnyMeasurements(): Flow<Boolean> = dao.hasAnyMeasurements().distinctUntilChanged()
     fun recentFive(): Flow<List<RecentMeasurement>> = dao.recentFive()
     fun recentFiveForAthlete(athleteId: Long): Flow<List<RecentMeasurement>> = dao.recentFiveForAthlete(athleteId)
 
@@ -219,7 +223,7 @@ class JumpRepository(
      */
     suspend fun angleHistoryPage(query: HistoryQuery, cursor: AthleteHistoryCursor?, limit: Int): List<AngleHistoryPage> =
         dao.angleHistoryPage(
-            search = query.search?.normalizeForSearch(),
+            search = query.search?.normalizeForSqlLikeSearch(),
             athleteId = query.athleteId,
             unassignedOnly = query.unassignedOnly,
             groupId = query.groupId,
@@ -244,7 +248,7 @@ class JumpRepository(
     suspend fun angleV2HistoryPage(query: HistoryQuery, cursor: AthleteHistoryCursor?, limit: Int): List<AngleV2HistoryPage> =
         dao.angleV2HistoryPage(
             analysisFormat = ANGLE_ANALYSIS_V2_FORMAT,
-            search = query.search?.normalizeForSearch(),
+            search = query.search?.normalizeForSqlLikeSearch(),
             athleteId = query.athleteId,
             unassignedOnly = query.unassignedOnly,
             groupId = query.groupId,
@@ -258,7 +262,8 @@ class JumpRepository(
 
     suspend fun historyPage(query: HistoryQuery, cursor: AthleteHistoryCursor?, limit: Int): List<AthleteHistoryPage> =
         dao.historyPage(
-            search = query.search?.normalizeForSearch(),
+            search = query.search?.normalizeForSqlLikeSearch(),
+            matchingSeries = query.matchingSeries,
             athleteId = query.athleteId,
             unassignedOnly = query.unassignedOnly,
             groupId = query.groupId,
@@ -275,18 +280,32 @@ class JumpRepository(
     fun athleteSummary(athleteId: Long): Flow<AthleteJumpSummary>
         = dao.athleteSummary(athleteId)
     fun athleteProtocolCounts(athleteId: Long): Flow<List<AthleteProtocolCount>> = dao.athleteProtocolCounts(athleteId)
-    fun athleteJumpRecords(athleteId: Long): Flow<List<AthleteJumpRecord>> = dao.athleteJumpRecords(athleteId)
+    suspend fun protocolIdForAssessment(assessmentId: Long): ProtocolId? =
+        dao.protocolIdForAssessment(assessmentId)?.let(ProtocolId::fromStorageKey)
+
+    fun athleteJumpRecords(athleteId: Long): Flow<List<AthleteJumpRecord>> =
+        dao.athleteJumpRecords(athleteId).flowOn(Dispatchers.Default)
     fun comparisonCandidates(athleteId: Long): Flow<List<PersonalRecordCandidate>> =
         dao.personalRecordCandidates(athleteId)
 
     fun personalRecords(athleteId: Long): Flow<List<PersonalRecord>> =
-        dao.personalRecordCandidates(athleteId).map(::calculatePersonalRecords)
+        dao.personalRecordCandidates(athleteId)
+            .map(::calculatePersonalRecords)
+            .flowOn(Dispatchers.Default)
 
     fun progressSeries(athleteId: Long): Flow<List<ProgressSeries>> =
-        dao.personalRecordCandidates(athleteId).map(::buildProgressSeries)
+        dao.personalRecordCandidates(athleteId)
+            .map(::buildProgressSeries)
+            .flowOn(Dispatchers.Default)
 
-    suspend fun recordsWonBy(athleteId: Long, assessmentId: Long): List<PersonalRecord> =
-        personalRecords(athleteId).first().filter { it.assessmentId == assessmentId }
+    suspend fun recordsWonBy(athleteId: Long, assessmentId: Long): List<PersonalRecord> {
+        val protocolKey = dao.protocolIdForAssessment(assessmentId)
+            ?: return personalRecords(athleteId).first().filter { it.assessmentId == assessmentId }
+        val candidates = dao.personalRecordCandidatesForProtocol(athleteId, protocolKey)
+        return kotlinx.coroutines.withContext(Dispatchers.Default) {
+            calculatePersonalRecords(candidates).filter { it.assessmentId == assessmentId }
+        }
+    }
     suspend fun athleteJumpStats(
         athleteId: Long,
         protocolId: String,

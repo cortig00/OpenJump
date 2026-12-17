@@ -173,7 +173,7 @@ class AngleEntryAppNavInstrumentedTest {
         openAnglesIntro()
 
         assertEquals("Entrar en la intro no puede lanzar el registro del picker.", 0, registry.launchCount())
-        waitForText(historyHelperText(ATHLETE_A_NAME))
+        waitForText(ATHLETE_A_NAME)
         assertEquals("Sin importación no puede haber análisis en Room.", 0L, countRoots())
 
         rule.onNodeWithTag(INTRO_HELP_TAG).performClick()
@@ -187,7 +187,7 @@ class AngleEntryAppNavInstrumentedTest {
 
         rule.onNodeWithContentDescription(target.getString(R.string.common_back)).performClick()
         awaitRoute(ANGLES_INTRO_ROUTE)
-        waitForText(historyHelperText(ATHLETE_A_NAME))
+        waitForText(ATHLETE_A_NAME)
         assertEquals("Volver de la ayuda no lanza el picker.", 0, registry.launchCount())
 
         // Cambio REAL de atleta con el widget de la intro (selector existente).
@@ -269,8 +269,8 @@ class AngleEntryAppNavInstrumentedTest {
         val firstFrame = captureFrame(viewModel, frameIndex = 0, renderedPtsUs = renderedPtsUs)
         markAngles(viewModel, firstFrame, listOf(FIRST_ANGLE, SECOND_ANGLE))
 
-        // Guardado REAL desde la UI del workspace (gate inyectado SOLO en test).
-        assertFalse(ANGLE_MULTI_FRAME_SAVE_UI_ENABLED)
+        // Guardado REAL desde la UI del workspace.
+        assertTrue(ANGLE_MULTI_FRAME_SAVE_UI_ENABLED)
         waitForTag(ANGLE_WORKSPACE_SAVE_TAG, TIMEOUT_MILLIS)
         rule.onNodeWithTag(ANGLE_WORKSPACE_SAVE_TAG).assertIsEnabled()
         rule.mainClock.autoAdvance = false
@@ -345,7 +345,7 @@ class AngleEntryAppNavInstrumentedTest {
         dispatch(firstCode, uri = null)
         awaitHandoff("cancelación del picker") { it is AngleEntryHandoffState.Idle }
         awaitRoute(ANGLES_INTRO_ROUTE)
-        waitForText(historyHelperText(ATHLETE_A_NAME))
+        waitForText(ATHLETE_A_NAME)
         assertEquals(0L, countRoots())
         assertTrue(app.videoGrantStore.persistedReadUris().isEmpty())
 
@@ -668,9 +668,6 @@ class AngleEntryAppNavInstrumentedTest {
         rule.onAllNodesWithText(displayName).onFirst().performClick()
         rule.waitForIdle()
     }
-
-    private fun historyHelperText(displayName: String): String =
-        target.getString(R.string.angle_intro_history_helper, displayName)
 
     private fun introHandoff(): AngleEntryHandoffViewModel = rule.runOnIdle {
         val entry = requireNotNull(requireNotNull(navController).getBackStackEntry(ANGLES_INTRO_ROUTE))

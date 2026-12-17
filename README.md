@@ -38,8 +38,8 @@ Android 8.0+ · [GPL-3.0-or-later](LICENSE) · [Changelog](CHANGELOG.md)
 ## Features
 
 - **Jump analysis.** Record or import a video, mark takeoff and landing frame by frame, and review height, flight time and other metrics depending on the test. Timing uses the video’s actual presentation timestamps, not its nominal frame rate. OpenJump supports CMJ, squat jump, Abalakov, unilateral jump, drop jump and standing horizontal jump.
-- **Angle analysis.** Measure angles on individual video frames. Save analyses with multiple frames and view or share their images from History.
-- **Athletes and history.** Keep results organised by athlete or team, compare attempts and follow progress. Export data in JSON or CSV, or create a manual backup.
+- **Mobility and technique.** Follow animated guides, record measurements for each side, or mark angles on video frames. Compare measurements across frames with a horizontal, vertical or saved reference.
+- **Athletes and history.** Find results by athlete, exercise or date. Compare attempts and share result cards. Export data in JSON or CSV, or create a manual backup.
 - **Experimental video Encoder.** Calibrate scale, track movement and review repetitions, velocity and trajectories from video. It has not been validated against a physical encoder.
 
 ## Privacy and limitations

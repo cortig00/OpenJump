@@ -47,6 +47,8 @@ const val ANGLE_ANALYSIS_V2_FORMAT = "ANGLE_MULTI_FRAME_V1"
         Index(value = ["sessionKey"], unique = true),
         Index(value = ["athleteId", "createdAt", "id"]),
         Index(value = ["createdAt", "id"]),
+        Index(value = ["analysisFormat", "athleteId", "createdAt", "id"]),
+        Index(value = ["analysisFormat", "createdAt", "id"]),
     ],
 )
 data class AngleAnalysisV2RootEntity(
@@ -93,7 +95,6 @@ data class AngleAnalysisV2RootEntity(
         ),
     ],
     indices = [
-        Index(value = ["rootId"]),
         /** Orden estable de los fotogramas de una raíz; repetir ordinal en la raíz se rechaza. */
         Index(value = ["rootId", "ordinal"], unique = true),
         /** Una imagen anotada pertenece a un único fotograma: dos referencias son un error. */
@@ -154,7 +155,6 @@ data class AngleAnalysisV2FrameEntity(
         ),
     ],
     indices = [
-        Index(value = ["frameId"]),
         /** Orden estable de las marcas de un fotograma; el ordinal repetido se rechaza. */
         Index(value = ["frameId", "ordinal"], unique = true),
     ],

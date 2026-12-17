@@ -53,27 +53,29 @@ class HistoryDeletionTest {
 
     @Test
     fun `empty encoder row keeps offering deletion through the shared target`() {
+        val emptyRow = MeasurementHistoryItem.Encoder(emptySession(id = 3L))
+        assertTrue(isDeletableEmptyEncoderRow(emptyRow))
         assertEquals(
             HistoryDeleteTarget(HistoryDeleteFamily.ENCODER, 3L),
-            historyDeleteTarget(MeasurementHistoryItem.Encoder(emptySession(id = 3L))),
+            historyDeleteTarget(emptyRow),
         )
     }
 
     @Test
     fun `non-empty encoder rows and jump rows offer no deletion`() {
-        assertNull(
-            historyDeleteTarget(
-                MeasurementHistoryItem.Encoder(emptySession(id = 4L).copy(validRepetitions = 3, bestMcv = 0.71)),
-            ),
-        )
-        assertNull(
-            historyDeleteTarget(MeasurementHistoryItem.Encoder(emptySession(id = 5L).copy(bestMcv = 0.42))),
-        )
-        assertNull(
-            historyDeleteTarget(MeasurementHistoryItem.Encoder(emptySession(id = 6L).copy(validRepetitions = 2))),
-        )
+        val withRepsAndMcv = MeasurementHistoryItem.Encoder(emptySession(id = 4L).copy(validRepetitions = 3, bestMcv = 0.71))
+        val withMcvOnly = MeasurementHistoryItem.Encoder(emptySession(id = 5L).copy(bestMcv = 0.42))
+        val withRepsOnly = MeasurementHistoryItem.Encoder(emptySession(id = 6L).copy(validRepetitions = 2))
+        val jumpRow = MeasurementHistoryItem.Jump(jump(id = 9L))
+        assertFalse(isDeletableEmptyEncoderRow(withRepsAndMcv))
+        assertFalse(isDeletableEmptyEncoderRow(withMcvOnly))
+        assertFalse(isDeletableEmptyEncoderRow(withRepsOnly))
+        assertFalse(isDeletableEmptyEncoderRow(jumpRow))
+        assertNull(historyDeleteTarget(withRepsAndMcv))
+        assertNull(historyDeleteTarget(withMcvOnly))
+        assertNull(historyDeleteTarget(withRepsOnly))
         // Los saltos no se borran desde HISTORY: ni su medición ni su vídeo.
-        assertNull(historyDeleteTarget(MeasurementHistoryItem.Jump(jump(id = 9L))))
+        assertNull(historyDeleteTarget(jumpRow))
     }
 
     // --- familia e id nunca se mezclan ------------------------------------------------------------

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.6.0 (versionCode 15)
+
+- Follow animated guides in Mobility and technique, record readings for each side and compare angles across video frames.
+- Learn jump protocols and encoder calibration with offline guides and sample videos, including a pull-up with a two-point reference.
+- Search History by athlete or exercise and filter by date. The filter button stays in place as results scroll, including on short lists.
+- Customise result cards for jumps, encoder and mobility. Single-leg results include the measured side.
+- Updated onboarding, settings and athlete switching. Fixed overlapping tracking labels and guarded a decoder option on Android versions below 14.
+- Manual backups include mobility readings and notes. Restoring an older backup without mobility data clears the current mobility history.
+
 ## 1.5.0 (versionCode 14)
 
 - **Live VBT Encoder & Olympic Lifts:**

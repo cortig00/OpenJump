@@ -1,9 +1,14 @@
 package com.openjump.app.ui.settings
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -14,12 +19,16 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.unit.Density
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.rememberNavController
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.openjump.app.R
 import com.openjump.app.encoder.EncoderExercise
 import com.openjump.app.settings.EncoderSettings
 import com.openjump.app.settings.UnitProfile
+import com.openjump.app.ui.OpenJumpNavHost
 import com.openjump.app.ui.theme.OpenJumpTheme
 import org.junit.After
 import org.junit.Assert.*
@@ -83,8 +92,14 @@ class EncoderDefaultLoadsInstrumentedTest {
 
     @Test fun zerosHaveTwoDecimalsAndPullUpsAreClearlyAddedLoad() {
         render()
-        compose.onAllNodesWithText("0.00 kg").assertCountEquals(4)
-        compose.onNodeWithText(strings.getString(R.string.settings_default_load_pull_up)).assertIsDisplayed()
+        EncoderExercise.entries.forEach { exercise ->
+            val tag = "default-load-row-${exercise.name}"
+            compose.onNodeWithTag("default-loads-list").performScrollToNode(hasTestTag(tag))
+            val row = compose.onNodeWithTag(tag).assertIsDisplayed().assertTextContains("0.00 kg")
+            if (exercise == EncoderExercise.PULL_UP) {
+                row.assertTextContains(strings.getString(R.string.settings_default_load_pull_up))
+            }
+        }
     }
 
     @Test fun commaInputSavesExactlyAndCancelDoesNotChangeAnExercise() {
@@ -174,5 +189,61 @@ class EncoderDefaultLoadsInstrumentedTest {
         compose.onNodeWithTag("default-load-save").assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithTag("default-load-cancel").assertIsDisplayed().performClick()
         compose.onNodeWithTag("default-loads-reset").assertIsDisplayed()
+    }
+
+    private fun focusedEditorBounds(node: AccessibilityNodeInfo?): Rect? {
+        if (node == null) return null
+        if (node.isEditable && node.isFocused) return Rect().also(node::getBoundsInScreen)
+        for (index in 0 until node.childCount) {
+            focusedEditorBounds(node.getChild(index))?.let { return it }
+        }
+        return null
+    }
+
+    @Test fun settingsEditorKeepsFocusAndActionsAboveKeyboardWithoutPanningTheSettingsHeader() {
+        lateinit var nav: NavHostController
+        compose.setContent {
+            val controller = rememberNavController()
+            SideEffect { nav = controller }
+            OpenJumpTheme { OpenJumpNavHost(controller) }
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { nav.navigate("settings") }
+        compose.onNodeWithTag("settings-screen-list").performScrollToNode(hasTestTag("settings-encoder"))
+        compose.onNodeWithTag("settings-encoder").performClick()
+        compose.onNodeWithTag("settings-screen-list").performScrollToNode(hasTestTag("settings-default-loads"))
+        val title = compose.activity.getString(R.string.home_encoder_title)
+        fun headerTop(): Float = compose.onAllNodesWithText(title).fetchSemanticsNodes().minOf { it.boundsInWindow.top }
+        val before = headerTop()
+        compose.onNodeWithTag("settings-default-loads").performClick()
+        compose.onNodeWithTag("default-loads-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("default-load-row-BENCH_PRESS").performClick()
+        compose.onNodeWithTag("weight-ruler-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("weight-ruler-toggle-mode").performClick()
+        val editor = compose.onNodeWithTag("default-load-input")
+        editor.assertIsDisplayed()
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        val originalFlags = automation.serviceInfo.flags
+        automation.serviceInfo = automation.serviceInfo.apply { flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS }
+        try {
+            compose.waitUntil(5_000) { automation.windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
+            editor.assertIsDisplayed().assertIsFocused().performTextReplacement("61.25")
+            compose.waitForIdle()
+            automation.waitForIdle(300, 5_000)
+            val ime = automation.windows.first { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+            val keyboard = Rect().also(ime::getBoundsInScreen)
+            val field = automation.windows.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .firstNotNullOfOrNull { focusedEditorBounds(it.root) }
+            assertNotNull("Native accessibility must expose the focused editor bounds", field)
+            assertTrue("Focused field stays above the native IME", field!!.bottom <= keyboard.top)
+            compose.onNodeWithTag("default-load-save").assertIsDisplayed().assertIsEnabled()
+            compose.onNodeWithTag("default-load-cancel").assertIsDisplayed()
+            assertEquals("Keyboard must not pan the background settings header", before, headerTop(), 1f)
+            editor.assertTextContains("61.25")
+        } finally {
+            automation.serviceInfo = automation.serviceInfo.apply { flags = originalFlags }
+            compose.onNodeWithTag("default-load-cancel").performClick()
+            compose.waitForIdle()
+        }
     }
 }

@@ -98,6 +98,8 @@ data class LiveEncoderAlertConfig(
     val eccentricPauseCueSeconds: Int? = null,
     /** Controls visibility of Power (W) and estimated RIR (Phase C). */
     val advancedMetricsMode: LiveAdvancedMetricsMode = LiveAdvancedMetricsMode.SUMMARY_ONLY,
+    /** Also record & store the MP4 video during Live Encoder sets for post-set review and HUD export. */
+    val recordVideo: Boolean = false,
 ) {
     init {
         require(minVelocityMps == null || (minVelocityMps.isFinite() && minVelocityMps > 0.0)) {
@@ -287,6 +289,14 @@ class LiveEncoderEngine(
     private val smootherBuffer = ArrayDeque<RawObservation>(9)
     private val recentSmoothed = ArrayDeque<SmoothedSample>(24)
     private val completedReps = ArrayList<LiveEncoderRep>(32)
+    private var completedRepsSnapshot: List<LiveEncoderRep> = emptyList()
+    private val fitTaus = DoubleArray(16)
+    private val fitNormal = Array(3) { DoubleArray(3) }
+    private val fitRhsX = DoubleArray(3)
+    private val fitRhsY = DoubleArray(3)
+    private val fitAug = Array(3) { DoubleArray(4) }
+    private val fitCoeffX = DoubleArray(3)
+    private val fitCoeffY = DoubleArray(3)
 
     private var frameCounter = 0
     private var lastRawTimestampUs: Long? = null
@@ -347,6 +357,8 @@ class LiveEncoderEngine(
     private var bottomPauseCueTriggeredThisFrame: Boolean = false
     private val activeRepPath = ArrayList<LiveBarPathPoint>(256)
     private var lastCompletedBarPath: LiveBarPathSnapshot? = null
+    private var cachedActiveBarPath: LiveBarPathSnapshot? = null
+    private var cachedActiveBarPathSize: Int = 0
 
     val observedFps: Double
         get() = if (emaDtUs > 0.0) (1_000_000.0 / emaDtUs).coerceIn(1.0, 240.0) else 30.0
@@ -365,7 +377,14 @@ class LiveEncoderEngine(
      */
     fun processFrame(timestampUs: Long, trackingResult: TrackingResult): LiveEncoderFrameUpdate {
         val ordinal = frameCounter++
-        recordedTracking += TrackingFrameResult(frameIndex = ordinal, result = trackingResult)
+        // Final offline analysis only reads trackingResult.sample; drop per-frame featurePoints
+        // so long live sets do not retain hundreds of thousands of ImagePoint objects in RAM.
+        val compactResult = if (trackingResult.featurePoints.isEmpty()) {
+            trackingResult
+        } else {
+            trackingResult.copy(featurePoints = emptyList())
+        }
+        recordedTracking += TrackingFrameResult(frameIndex = ordinal, result = compactResult)
 
         val prevTs = lastRawTimestampUs
         var missingStreak = bridgedMissingFrames
@@ -523,8 +542,25 @@ class LiveEncoderEngine(
      * deadlift or pull-up) ended at lockout before lowering and offline pairing found 0 reps while
      * live mode confirmed valid concentric reps, preserves those live repetitions transparently.
      */
-    fun buildFinalAnalysis(setup: EncoderSetup): EncoderAnalysis? {
-        if (recordedTracking.size < 5) return null
+    fun buildFinalAnalysis(setup: EncoderSetup): EncoderAnalysis? =
+        buildFinalAnalysisFor(setup, calibration, recordedTracking)
+
+    /**
+     * Variant of [buildFinalAnalysis] operating on coordinates and PTS aligned to a concurrently
+     * recorded MP4 video so saved video overlays and velocity curves match 1:1.
+     */
+    fun buildFinalAnalysisFromAligned(
+        setup: EncoderSetup,
+        alignedCalibration: MetricCalibration,
+        alignedTracking: List<TrackingFrameResult>,
+    ): EncoderAnalysis? = buildFinalAnalysisFor(setup, alignedCalibration, alignedTracking)
+
+    private fun buildFinalAnalysisFor(
+        setup: EncoderSetup,
+        targetCalibration: MetricCalibration,
+        targetTracking: List<TrackingFrameResult>,
+    ): EncoderAnalysis? {
+        if (targetTracking.size < 5) return null
         val timing = VideoTimingDecision(VideoTimingMode.REAL_TIME, 1.0)
         val offlineConfig = EncoderAnalysisConfig(
             minimumPhaseDisplacementM = minDisplacementM,
@@ -533,8 +569,8 @@ class LiveEncoderEngine(
             EncoderAnalyzer.analyze(
                 setup = setup,
                 timingDecision = timing,
-                calibration = calibration,
-                tracking = recordedTracking,
+                calibration = targetCalibration,
+                tracking = targetTracking,
                 config = offlineConfig,
                 maximumBridgedMissingFrames = config.maximumBridgedMissingFrames,
             )
@@ -635,9 +671,16 @@ class LiveEncoderEngine(
     ): LiveEncoderFrameUpdate {
         val lastRep = completedReps.lastOrNull()
         val livePath = if (currentAlertConfig.barPathMode == LiveBarPathMode.LIVE_AND_SUMMARY) {
-            if (activeRepPath.size >= 3) {
-                LiveBarPathAnalyzer.fromPoints(activeRepPath)
+            val size = activeRepPath.size
+            if (size >= 3) {
+                if (cachedActiveBarPath == null || size < cachedActiveBarPathSize || size - cachedActiveBarPathSize >= 3 || newRep != null) {
+                    cachedActiveBarPath = LiveBarPathAnalyzer.fromPoints(activeRepPath)
+                    cachedActiveBarPathSize = size
+                }
+                cachedActiveBarPath
             } else {
+                cachedActiveBarPath = null
+                cachedActiveBarPathSize = 0
                 lastCompletedBarPath
             }
         } else {
@@ -650,7 +693,7 @@ class LiveEncoderEngine(
             phase = phase,
             currentVelocityMps = latestSmoothedVy,
             currentDisplacementM = latestSmoothedY,
-            repetitions = completedReps.toList(),
+            repetitions = completedRepsSnapshot,
             bestMcvMps = bestMcvMps,
             latestVelocityLossPercent = lastRep?.velocityLossPercent,
             newlyCompletedRep = newRep,
@@ -1064,6 +1107,7 @@ class LiveEncoderEngine(
             shortRomAlert = shortRom,
         )
         completedReps += rep
+        completedRepsSnapshot = completedReps.toList()
         return rep
     }
 
@@ -1081,7 +1125,7 @@ class LiveEncoderEngine(
         val mid = buffer[midIdx]
         val centerTime = mid.timeUs
         var scale = 0.0
-        val taus = DoubleArray(count)
+        val taus = if (count <= fitTaus.size) fitTaus else DoubleArray(count)
         for (i in 0 until count) {
             val tau = (buffer[i].timeUs - centerTime) / 1_000_000.0
             taus[i] = tau
@@ -1090,32 +1134,50 @@ class LiveEncoderEngine(
         }
         if (!scale.isFinite() || scale <= 1e-6) return null
 
-        val normal = Array(3) { DoubleArray(3) }
-        val rhsX = DoubleArray(3)
-        val rhsY = DoubleArray(3)
+        val normal = fitNormal
+        val rhsX = fitRhsX
+        val rhsY = fitRhsY
+        for (r in 0..2) {
+            rhsX[r] = 0.0
+            rhsY[r] = 0.0
+            normal[r][0] = 0.0
+            normal[r][1] = 0.0
+            normal[r][2] = 0.0
+        }
         for (i in 0 until count) {
             val obs = buffer[i]
             val z = taus[i] / scale
             val z2 = z * z
-            val p0 = 1.0
-            val p1 = z
-            val p2 = z2
-            val w = obs.confidence.coerceIn(0.05, 1.0).pow(2)
-            val p = doubleArrayOf(p0, p1, p2)
-            for (r in 0..2) {
-                rhsX[r] += w * p[r] * obs.point.x
-                rhsY[r] += w * p[r] * obs.point.y
-                for (c in 0..2) {
-                    normal[r][c] += w * p[r] * p[c]
-                }
-            }
+            val cConf = obs.confidence.coerceIn(0.05, 1.0)
+            val w = cConf * cConf
+            val wx = w * obs.point.x
+            val wy = w * obs.point.y
+            rhsX[0] += wx
+            rhsX[1] += wx * z
+            rhsX[2] += wx * z2
+            rhsY[0] += wy
+            rhsY[1] += wy * z
+            rhsY[2] += wy * z2
+            val wz = w * z
+            val wz2 = w * z2
+            val wz3 = wz2 * z
+            val wz4 = wz2 * z2
+            normal[0][0] += w
+            normal[0][1] += wz
+            normal[0][2] += wz2
+            normal[1][0] += wz
+            normal[1][1] += wz2
+            normal[1][2] += wz3
+            normal[2][0] += wz2
+            normal[2][1] += wz3
+            normal[2][2] += wz4
         }
-        val coeffX = solve3x3(normal, rhsX) ?: return null
-        val coeffY = solve3x3(normal, rhsY) ?: return null
-        val px = coeffX[0]
-        val py = coeffY[0]
-        val vx = coeffX[1] / scale
-        val vy = coeffY[1] / scale
+        if (!solve3x3Into(normal, rhsX, fitCoeffX)) return null
+        if (!solve3x3Into(normal, rhsY, fitCoeffY)) return null
+        val px = fitCoeffX[0]
+        val py = fitCoeffY[0]
+        val vx = fitCoeffX[1] / scale
+        val vy = fitCoeffY[1] / scale
         if (!px.isFinite() || !py.isFinite() || !vx.isFinite() || !vy.isFinite()) return null
         return SmoothedSample(
             ordinal = mid.ordinal,
@@ -1127,16 +1189,22 @@ class LiveEncoderEngine(
         )
     }
 
-    private fun solve3x3(matrix: Array<DoubleArray>, rhs: DoubleArray): DoubleArray? {
-        val aug = Array(3) { r ->
-            DoubleArray(4) { c -> if (c < 3) matrix[r][c] else rhs[r] }
+    private fun solve3x3Into(matrix: Array<DoubleArray>, rhs: DoubleArray, out: DoubleArray): Boolean {
+        val aug = fitAug
+        for (r in 0..2) {
+            val dst = aug[r]
+            val src = matrix[r]
+            dst[0] = src[0]
+            dst[1] = src[1]
+            dst[2] = src[2]
+            dst[3] = rhs[r]
         }
         for (pivot in 0..2) {
             var best = pivot
             for (row in pivot + 1..2) {
                 if (abs(aug[row][pivot]) > abs(aug[best][pivot])) best = row
             }
-            if (abs(aug[best][pivot]) < 1e-10) return null
+            if (abs(aug[best][pivot]) < 1e-10) return false
             if (best != pivot) {
                 val tmp = aug[pivot]
                 aug[pivot] = aug[best]
@@ -1150,7 +1218,10 @@ class LiveEncoderEngine(
                 for (col in pivot..3) aug[row][col] -= factor * aug[pivot][col]
             }
         }
-        return DoubleArray(3) { aug[it][3] }
+        out[0] = aug[0][3]
+        out[1] = aug[1][3]
+        out[2] = aug[2][3]
+        return true
     }
 
     companion object {

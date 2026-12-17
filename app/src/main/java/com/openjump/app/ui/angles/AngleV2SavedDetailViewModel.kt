@@ -306,8 +306,11 @@ class AngleV2SavedDetailViewModel(
         }
     }
 
+    private val inFlightImageLoads = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<AngleV2SavedImage>>()
+
     /**
      * Verifica y decodifica la imagen de [frame] con presupuesto acotado, fuera del hilo principal.
+     * Deduplica cargas concurrentes para la misma clave (p. ej. panel seleccionado + galería).
      *
      * Devuelve un estado de fallo tipado en vez de lanzar: la pantalla debe seguir mostrando las
      * mediciones cuando la imagen falta o está corrupta, y nunca sustituirla por una captura falsa.
@@ -319,19 +322,33 @@ class AngleV2SavedDetailViewModel(
             if (reusable) return@withContext AngleV2SavedImage.Available(cached)
             imageCache.remove(cacheKey)
         }
-        val result = try {
-            readImageBytes(frame.imageKey, frame.integrity)
-        } catch (cancellation: CancellationException) {
-            throw cancellation
-        } catch (_: Exception) {
-            return@withContext AngleV2SavedImage.Unreadable
+        val newDeferred = CompletableDeferred<AngleV2SavedImage>()
+        val existing = inFlightImageLoads.putIfAbsent(cacheKey, newDeferred)
+        if (existing != null) {
+            return@withContext existing.await()
         }
-        val decoded = decodeImage(result, frame)
-        if (decoded is AngleV2SavedImage.Available) {
-            val sizeKb = runCatching { (decoded.bitmap.allocationByteCount / 1024).coerceAtLeast(1) }.getOrDefault(1)
-            imageCache.put(cacheKey, decoded.bitmap, sizeKb)
+        try {
+            val result = try {
+                readImageBytes(frame.imageKey, frame.integrity)
+            } catch (cancellation: CancellationException) {
+                throw cancellation
+            } catch (_: Exception) {
+                newDeferred.complete(AngleV2SavedImage.Unreadable)
+                return@withContext AngleV2SavedImage.Unreadable
+            }
+            val decoded = decodeImage(result, frame)
+            if (decoded is AngleV2SavedImage.Available) {
+                val sizeKb = runCatching { (decoded.bitmap.allocationByteCount / 1024).coerceAtLeast(1) }.getOrDefault(1)
+                imageCache.put(cacheKey, decoded.bitmap, sizeKb)
+            }
+            newDeferred.complete(decoded)
+            decoded
+        } catch (t: Throwable) {
+            newDeferred.completeExceptionally(t)
+            throw t
+        } finally {
+            inFlightImageLoads.remove(cacheKey, newDeferred)
         }
-        decoded
     }
 
     override fun onCleared() {

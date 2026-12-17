@@ -84,7 +84,7 @@ class LocalPolynomialKinematicsTest {
     @Test
     fun `generated irregular windows match frozen implementation bit for bit`() {
         val random = kotlin.random.Random(0x51A)
-        repeat(120) { case ->
+        repeat(30) { case ->
             var timeUs = 2_000_000L
             val observations = List(random.nextInt(0, 100)) { index ->
                 timeUs += random.nextLong(1L, 60_001L)

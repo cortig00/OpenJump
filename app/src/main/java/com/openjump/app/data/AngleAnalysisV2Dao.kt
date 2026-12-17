@@ -85,6 +85,18 @@ interface AngleAnalysisV2Dao {
     @Query("SELECT * FROM angle_analysis_v2_roots WHERE sessionKey = :sessionKey LIMIT 1")
     suspend fun rootBySessionKey(sessionKey: String): AngleAnalysisV2RootEntity?
 
+    /** Raíces recientes de un atleta en orden cronológico inverso. */
+    @Query(
+        "SELECT * FROM angle_analysis_v2_roots " +
+            "WHERE athleteId = :athleteId AND analysisFormat = :analysisFormat " +
+            "ORDER BY createdAt DESC, id DESC LIMIT :limit",
+    )
+    suspend fun recentRootsForAthlete(
+        athleteId: Long,
+        analysisFormat: String = ANGLE_ANALYSIS_V2_FORMAT,
+        limit: Int = 20,
+    ): List<AngleAnalysisV2RootEntity>
+
     /** Fotogramas de una raíz en su orden estable; `id` desempata ordinales repetidos imposibles. */
     @Query(
         "SELECT * FROM angle_analysis_v2_frames WHERE rootId = :rootId " +
@@ -103,9 +115,44 @@ interface AngleAnalysisV2Dao {
     )
     suspend fun marksForFrame(frameId: Long): List<AngleAnalysisV2MarkEntity>
 
+    /** Todas las marcas de una raíz en una sola consulta (evita N+1 sobre [marksForFrame]). */
+    @Query(
+        "SELECT m.* FROM angle_analysis_v2_marks m " +
+            "INNER JOIN angle_analysis_v2_frames f ON f.id = m.frameId " +
+            "WHERE f.rootId = :rootId " +
+            "ORDER BY f.ordinal ASC, f.id ASC, m.ordinal ASC, m.id ASC",
+    )
+    suspend fun marksForRoot(rootId: Long): List<AngleAnalysisV2MarkEntity>
+
+    /** Todas las marcas de una lista de raíces en una sola consulta (evita N+1 al listar historial). */
+    @Query(
+        "SELECT f.rootId AS rootId, m.name AS name, " +
+            "m.pointAX AS pointAX, m.pointAY AS pointAY, " +
+            "m.pointBX AS pointBX, m.pointBY AS pointBY, " +
+            "m.pointCX AS pointCX, m.pointCY AS pointCY " +
+            "FROM angle_analysis_v2_marks m " +
+            "INNER JOIN angle_analysis_v2_frames f ON f.id = m.frameId " +
+            "WHERE f.rootId IN (:rootIds) " +
+            "ORDER BY f.ordinal ASC, f.id ASC, m.ordinal ASC, m.id ASC",
+    )
+    suspend fun markRowsForRoots(rootIds: List<Long>): List<AngleAnalysisV2RootMarkRow>
+
     /** Número de fotogramas de una raíz, sin cargar filas. */
     @Query("SELECT COUNT(*) FROM angle_analysis_v2_frames WHERE rootId = :rootId")
     suspend fun frameCount(rootId: Long): Int
+
+    /** Conteo de fotogramas por raíz en lote (evita N+1 al listar historial). */
+    @Query(
+        "SELECT rootId AS rootId, COUNT(*) AS frameCount " +
+            "FROM angle_analysis_v2_frames " +
+            "WHERE rootId IN (:rootIds) " +
+            "GROUP BY rootId",
+    )
+    suspend fun frameCountsForRoots(rootIds: List<Long>): List<AngleAnalysisV2RootFrameCount>
+
+    /** Todas las claves de imagen vivas referenciadas por Room (para GC seguro de huérfanas). */
+    @Query("SELECT imageKey FROM angle_analysis_v2_frames")
+    suspend fun allReferencedImageKeys(): List<String>
 
     /**
      * Referencias **persistidas** a una clave de imagen: cuántos fotogramas V2 la declaran.
@@ -135,10 +182,11 @@ interface AngleAnalysisV2Dao {
     @Transaction
     suspend fun aggregateBySessionKey(sessionKey: String): AngleAnalysisV2StoredAggregate? {
         val root = rootBySessionKey(sessionKey) ?: return null
+        val marksByFrame = marksForRoot(root.id).groupBy { it.frameId }
         return AngleAnalysisV2StoredAggregate(
             root = root,
             frames = framesForRoot(root.id).map { frame ->
-                AngleAnalysisV2StoredFrame(frame = frame, marks = marksForFrame(frame.id))
+                AngleAnalysisV2StoredFrame(frame = frame, marks = marksByFrame[frame.id].orEmpty())
             },
         )
     }
@@ -162,10 +210,11 @@ interface AngleAnalysisV2Dao {
     suspend fun aggregateByRootId(rootId: Long): AngleAnalysisV2StoredAggregate? {
         if (rootId <= 0L) return null
         val root = rootById(rootId) ?: return null
+        val marksByFrame = marksForRoot(root.id).groupBy { it.frameId }
         return AngleAnalysisV2StoredAggregate(
             root = root,
             frames = framesForRoot(root.id).map { frame ->
-                AngleAnalysisV2StoredFrame(frame = frame, marks = marksForFrame(frame.id))
+                AngleAnalysisV2StoredFrame(frame = frame, marks = marksByFrame[frame.id].orEmpty())
             },
         )
     }
@@ -225,8 +274,9 @@ interface AngleAnalysisV2Dao {
                         "($rootDifference): no se reescribe un resultado inmutable.",
                 )
             }
+            val existingMarksByFrame = marksForRoot(existing.id).groupBy { it.frameId }
             val storedFrames = framesForRoot(existing.id).map { frame ->
-                AngleAnalysisV2StoredFrame(frame = frame, marks = marksForFrame(frame.id))
+                AngleAnalysisV2StoredFrame(frame = frame, marks = existingMarksByFrame[frame.id].orEmpty())
             }
             val contentDifference = describeAggregateDifference(
                 stored = storedFrames.map { storedFrame -> storedFrame.toSemantics() },
@@ -321,10 +371,11 @@ interface AngleAnalysisV2Dao {
             ?: return AngleAnalysisV2DeleteOutcome.Missing(rootId = proof.root.id)
         // Relectura completa dentro de ESTA transacción: la prueba se contrasta contra el estado
         // que se va a borrar, no contra la lectura que hizo el llamante antes.
+        val currentMarksByFrame = marksForRoot(currentRoot.id).groupBy { it.frameId }
         val current = AngleAnalysisV2StoredAggregate(
             root = currentRoot,
             frames = framesForRoot(currentRoot.id).map { frame ->
-                AngleAnalysisV2StoredFrame(frame = frame, marks = marksForFrame(frame.id))
+                AngleAnalysisV2StoredFrame(frame = frame, marks = currentMarksByFrame[frame.id].orEmpty())
             },
         )
         val difference = describeExactAggregateDifference(stored = current, proof = proof)
@@ -955,3 +1006,21 @@ private const val MARK_COLUMN_COUNT = 10
 private const val MAX_REPORTED_COLUMNS = 4
 
 private val SHA256_HEX: Regex = Regex("^[0-9a-fA-F]{64}$")
+
+/** Proyección ligera de marca + rootId para listar análisis V2 sin consultas N+1. */
+data class AngleAnalysisV2RootMarkRow(
+    val rootId: Long,
+    val name: String,
+    val pointAX: Double,
+    val pointAY: Double,
+    val pointBX: Double,
+    val pointBY: Double,
+    val pointCX: Double,
+    val pointCY: Double,
+)
+
+/** Conteo de fotogramas por raíz devuelto en lote por [AngleAnalysisV2Dao.frameCountsForRoots]. */
+data class AngleAnalysisV2RootFrameCount(
+    val rootId: Long,
+    val frameCount: Int,
+)

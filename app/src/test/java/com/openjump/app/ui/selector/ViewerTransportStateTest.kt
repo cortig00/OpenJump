@@ -194,4 +194,13 @@ class ViewerTransportStateTest {
         assertTrue(state.canMark)
         assertEquals(6, ViewerTransportState(display = state).confirmedFrameIndex)
     }
+
+    @Test
+    fun `throttling de ui durante reproduccion publica primer frame y respeta intervalo`() {
+        assertTrue(shouldPublishPlayingFrameUi(nowElapsedMs = 1_000L, lastPublishMs = 0L))
+        assertFalse(shouldPublishPlayingFrameUi(nowElapsedMs = 1_016L, lastPublishMs = 1_000L))
+        assertFalse(shouldPublishPlayingFrameUi(nowElapsedMs = 1_032L, lastPublishMs = 1_000L))
+        assertTrue(shouldPublishPlayingFrameUi(nowElapsedMs = 1_033L, lastPublishMs = 1_000L))
+        assertTrue(shouldPublishPlayingFrameUi(nowElapsedMs = 1_200L, lastPublishMs = 1_000L))
+    }
 }

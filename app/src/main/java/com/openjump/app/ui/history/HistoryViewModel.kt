@@ -26,17 +26,21 @@ import com.openjump.app.data.angles.AngleV2DeleteRun
 import com.openjump.app.data.angles.observeAngleHistoryAtomically
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import com.openjump.app.data.mobility.MobilityRegion
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Which persisted measurement roots participate in a history query. */
+internal const val PREVIEW_LIMIT = 100
+
 enum class HistoryFamily { ALL, JUMP, ENCODER, ANGLE }
 
 @Immutable
@@ -51,7 +55,9 @@ data class HistoryFilters(
     val dateTo: Long? = null,
     val metricMin: Double? = null,
     val metricMax: Double? = null,
-) {
+    val region: MobilityRegion? = null,
+    val method: HistoryMethod? = null,
+) : java.io.Serializable {
     fun toQuery() = HistoryQuery(
         search = search.trim().ifBlank { null },
         athleteId = athleteId,
@@ -64,10 +70,14 @@ data class HistoryFilters(
         metricMax = metricMax,
     )
 
+    val hasAdvancedFilters: Boolean get() = region != null || method != null || athleteId != null || unassignedOnly || groupId != null ||
+        protocolOrExercise.isNotBlank() || dateFrom != null || dateTo != null ||
+        metricMin != null || metricMax != null
+
     val activeCount: Int get() = listOf(
         search.isNotBlank(), family != HistoryFamily.ALL, athleteId != null || unassignedOnly, groupId != null,
-        protocolOrExercise.isNotBlank(), dateFrom != null, dateTo != null,
-        metricMin != null, metricMax != null,
+        protocolOrExercise.isNotBlank(), dateFrom != null || dateTo != null,
+        metricMin != null || metricMax != null, region != null, method != null,
     ).count { it }
 }
 
@@ -127,19 +137,23 @@ class HistoryViewModel(
     private val angleV2Prepare: (suspend (Long, Long) -> AngleV2DeletePreparation)? = null,
     /** Arranque con dueño de aplicación (`AngleV2DeleteOwnership.start`). */
     private val angleV2Start: ((AngleV2DeleteProof, (AngleV2DeleteRun) -> Unit) -> Boolean)? = null,
+    private val mobilityReader: MobilityHistoryReader? = null,
+    initialFilters: HistoryFilters = HistoryFilters(),
 ) : ViewModel() {
-    private val _state = MutableStateFlow(HistoryScreenState())
+    private val _state = MutableStateFlow(HistoryScreenState(filters = initialFilters))
     val state: StateFlow<HistoryScreenState> = _state.asStateFlow()
-    private val _athletes = MutableStateFlow<List<AthleteEntity>>(emptyList())
-    val athletes: StateFlow<List<AthleteEntity>> = _athletes.asStateFlow()
-    private val _groups = MutableStateFlow<List<GroupEntity>>(emptyList())
-    val groups: StateFlow<List<GroupEntity>> = _groups.asStateFlow()
+    // Only collect roster metadata for the filter sheet and active athlete or group labels.
+    val athletes: StateFlow<List<AthleteEntity>> = athleteRepository.all()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val groups: StateFlow<List<GroupEntity>> = groupRepository.all()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     private var cursor: AthleteHistoryCursor? = null
     private var requestId = 0L
     // Trabajo de la lectura de página vigente: una petición nueva cancela el anterior, así que una
     // respuesta superseded no sigue ocupando IO ni puede publicar (el `requestId` sigue siendo la
     // segunda barrera, para la carrera entre comprobación y publicación).
     private var pageJob: Job? = null
+    private var searchDebounceJob: Job? = null
     /**
      * Generación de restauración ([AngleMediaCoordination.restoreEpoch]) con la que se leyó la lista
      * publicada. Es estado EN MEMORIA: no hay caché nueva, ni observador, ni escritor. Sirve para
@@ -198,10 +212,26 @@ class HistoryViewModel(
     /** `true` si la acción de borrado V2 puede ofrecerse: prueba + dueño de aplicación cableados. */
     internal val angleV2DeleteAvailable: Boolean get() = angleV2Deletion != null
 
-    init {
-        // Lists are small roster metadata; measurement roots remain strictly query-backed.
-        viewModelScope.launch { athleteRepository.all().collect { _athletes.value = it } }
-        viewModelScope.launch { groupRepository.all().collect { _groups.value = it } }
+    /**
+     * Updates the search text immediately for responsive typing while debouncing the SQL fan-out
+     * so rapid keystrokes do not launch 4 full-table-scan queries per character or blank the list
+     * mid-word. Clearing the field executes immediately.
+     */
+    fun onSearchQueryChanged(query: String) {
+        val updatedFilters = _state.value.filters.copy(search = query)
+        if (updatedFilters == _state.value.filters) return
+        searchDebounceJob?.cancel()
+        if (query.isBlank()) {
+            setFilters(updatedFilters)
+            return
+        }
+        // Keep previously displayed rows visible while the user is still typing; once they pause,
+        // execute the query via setFilters().
+        _state.value = _state.value.copy(filters = updatedFilters)
+        searchDebounceJob = viewModelScope.launch {
+            delay(SEARCH_DEBOUNCE_MS)
+            setFilters(_state.value.filters)
+        }
     }
 
     /**
@@ -210,6 +240,7 @@ class HistoryViewModel(
      * nueva y las filas de la anterior desaparecen para no mostrar nunca resultados de otra query.
      */
     fun setFilters(filters: HistoryFilters) {
+        searchDebounceJob?.cancel()
         if (isSamePublishedQuery(filters)) {
             _state.value = _state.value.copy(filters = filters)
             refresh()
@@ -535,6 +566,47 @@ class HistoryViewModel(
         }
     }
 
+    internal suspend fun recordedExercises() = encoderRepository.recordedExercises()
+
+    // Bounded preview uses the same merge, filters and video deduplication as the list.
+    internal suspend fun previewCount(filters: HistoryFilters): Int =
+        readWindow(filters, null, PREVIEW_LIMIT + 1, PREVIEW_LIMIT + 1).size
+
+    private suspend fun readWindow(
+        filters: HistoryFilters, requestCursor: AthleteHistoryCursor?, readLimit: Int, batch: Int,
+    ): List<MeasurementHistoryItem> {
+        val query = filters.toQuery().let { raw ->
+            if (raw.search == null || mobilityReader == null) raw
+            else raw.copy(matchingSeries = mobilityReader.matchingSeries(raw.search))
+        }
+        val mobilityOnly = mobilityHistoryTest(filters.protocolOrExercise) != null || filters.protocolOrExercise == FREE_VIDEO || filters.region != null || filters.method != null
+        val includeJumps = !mobilityOnly && (filters.family == HistoryFamily.ALL || filters.family == HistoryFamily.JUMP)
+        val includeEncoder = !mobilityOnly && (filters.family == HistoryFamily.ALL || filters.family == HistoryFamily.ENCODER)
+        val includeAngles = historyIncludesAngles(filters) && filters.region == null && filters.method != HistoryMethod.MANUAL
+        val includeMobility = includeAngles || (mobilityOnly &&
+            filters.family in setOf(HistoryFamily.ALL, HistoryFamily.ANGLE) &&
+            filters.metricMin == null && filters.metricMax == null)
+        return withContext(Dispatchers.Default) {
+            val jumps = if (includeJumps) async { repository.historyPage(query, requestCursor, batch) } else null
+            val encoder = if (includeEncoder) async { encoderRepository.historyPage(query, requestCursor, batch) } else null
+            val legacy = if (includeAngles || filters.protocolOrExercise == FREE_VIDEO) async { repository.angleHistoryPage(query, requestCursor, batch) } else null
+            val mobility = if (includeMobility && mobilityReader != null) {
+                mobilityReader.page(query, requestCursor, batch, filters.region, filters.method)
+            } else null
+            val videos = mobility?.videos ?: if (includeAngles) {
+                val observation = readAngleMultiFramePage(query, requestCursor, batch)
+                observation.value.map { it.toMultiFrameAngleEntry(observation.restoreToken) }
+            } else emptyList()
+            mergeMeasurementHistory(
+                jumps = jumps?.await().orEmpty().map { it.toRecentMeasurement() },
+                encoderSessions = encoder?.await().orEmpty().map { it.toRecentEncoderSession() },
+                limit = readLimit,
+                angleAnalyses = legacy?.await().orEmpty().map { it.toAngleEntry() } + videos,
+                mobility = mobility?.standalone.orEmpty(),
+            )
+        }
+    }
+
     private fun loadPage(
         id: Long,
         kind: HistoryLoadKind,
@@ -547,40 +619,8 @@ class HistoryViewModel(
         priorFirstKey: String?,
         epochAtStart: Long,
     ): Job = viewModelScope.launch {
-        val query = filters.toQuery()
-        // Cada familia se consulta sólo cuando puede aportar filas: Ángulos no tiene protocolo ni
-        // métrica, así que con esos filtros activos se excluye en vez de ignorarlos.
-        val includeJumps = filters.family == HistoryFamily.ALL || filters.family == HistoryFamily.JUMP
-        val includeEncoder = filters.family == HistoryFamily.ALL || filters.family == HistoryFamily.ENCODER
-        val includeAngles = historyIncludesAngles(filters)
         try {
-            val (jump, encoder, angles) = coroutineScope {
-                val jumpPage = if (includeJumps) {
-                    async { repository.historyPage(query, requestCursor, batch) }
-                } else null
-                val encoderPage = if (includeEncoder) {
-                    async { encoderRepository.historyPage(query, requestCursor, batch) }
-                } else null
-                // Ángulos es UNA familia visual con DOS fuentes persistidas: la legacy
-                // (`angle_analyses`) y la multi-fotograma (`angle_analysis_v2_roots`). Se consultan
-                // por separado porque sus ids son espacios distintos —pueden coincidir— y comparten
-                // el mismo cursor global; la fuente viaja en cada entrada y es la que hace única su
-                // clave de lista y su `kind`. Se piden juntas para que el merge reparta la página.
-                val anglePage = if (includeAngles) {
-                    async { repository.angleHistoryPage(query, requestCursor, batch) }
-                } else null
-                val angleMultiFrameObservation = if (includeAngles) {
-                    async { readAngleMultiFramePage(query, requestCursor, batch) }
-                } else null
-                Triple(
-                    jumpPage?.await().orEmpty(),
-                    encoderPage?.await().orEmpty(),
-                    anglePage?.await().orEmpty().map { it.toAngleEntry() } +
-                        angleMultiFrameObservation?.await()?.let { observation ->
-                            observation.value.map { it.toMultiFrameAngleEntry(observation.restoreToken) }
-                        }.orEmpty(),
-                )
-            }
+            val window = readWindow(filters, requestCursor, readLimit, batch)
             if (id != requestId) return@launch
             // Una restauración durante la IO puede haber mezclado identidades de antes y de después
             // del reemplazo: la página no se publica. Un append además exige que la lista publicada
@@ -589,13 +629,6 @@ class HistoryViewModel(
                 failRetainedLoad(kind)
                 return@launch
             }
-            // El merge ya está acotado por `readLimit` (la ventana de lectura).
-            val window = mergeMeasurementHistory(
-                jumps = jump.map { it.toRecentMeasurement() },
-                encoderSessions = encoder.map { it.toRecentEncoderSession() },
-                limit = readLimit,
-                angleAnalyses = angles,
-            )
             // Qué se PUBLICA. Un append concatena la página con la lista retenida (nunca mezcla
             // páginas de otra generación: eso ya lo cerró la comprobación de arriba). Una lectura
             // desde el principio (frío o refresco) reconcilia y publica la MISMA profundidad ya
@@ -709,10 +742,16 @@ class HistoryViewModel(
 
         /** Retardo visible antes de mostrar la etiqueta de carga en frío o con otro filtro. */
         private const val INITIAL_LOADER_DELAY_MS = 200L
-        val Factory: ViewModelProvider.Factory = viewModelFactory {
+
+        /** Debounce window for live search typing to avoid per-keystroke SQL fan-out. */
+        private const val SEARCH_DEBOUNCE_MS = 220L
+        val Factory = factory(HistoryFilters())
+        fun factory(filters: HistoryFilters): ViewModelProvider.Factory = viewModelFactory {
             initializer {
                 val app = this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY] as OpenJumpApp
                 HistoryViewModel(
+                    initialFilters = filters,
+                    mobilityReader = MobilityHistoryReader(app.database, app.repository, app),
                     repository = app.repository,
                     encoderRepository = app.encoderRepository,
                     athleteRepository = app.athleteRepository,
@@ -739,18 +778,18 @@ private fun AthleteHistoryPage.toRecentMeasurement() = com.openjump.app.data.Rec
     id = id, dateTime = dateTime, athleteId = athleteId, athleteName = athleteName,
     protocolId = protocolId.orEmpty(), primaryMetricKey = primaryMetricKey.orEmpty(),
     primaryMetricValue = primaryMetricValue ?: 0.0, primaryMetricUnit = primaryMetricUnit.orEmpty(), side = side,
-    hasNotes = hasNotes,
+    hasNotes = hasNotes, hasVideo = hasVideo,
 )
 
 private fun AthleteHistoryPage.toRecentEncoderSession() = com.openjump.app.data.RecentEncoderSession(
     id = id, dateTime = dateTime, athleteId = athleteId, athleteName = athleteName,
     exercise = exercise.orEmpty(), loadKg = loadKg ?: 0.0, validRepetitions = validRepetitions ?: 0,
-    bestMcv = bestMcv, hasNotes = hasNotes,
+    bestMcv = bestMcv, hasNotes = hasNotes, hasVideo = hasVideo,
 )
 
 private fun com.openjump.app.data.AngleHistoryPage.toAngleEntry() = AngleAnalysisHistoryEntry(
     id = id, dateTime = dateTime, athleteId = athleteId, athleteName = athleteName,
-    markCount = markCount, videoUri = videoUri,
+    markCount = markCount, videoUri = videoUri, firstMarkName = firstMarkName,
 )
 
 /**
@@ -761,12 +800,12 @@ private fun com.openjump.app.data.AngleHistoryPage.toAngleEntry() = AngleAnalysi
  * preparará la prueba de borrado V2, de modo que una restauración posterior invalida la confirmación
  * (`Stale`) en vez de borrar la raíz que ocupe el mismo número.
  */
-private fun com.openjump.app.data.AngleV2HistoryPage.toMultiFrameAngleEntry(
+internal fun AngleV2HistoryPage.toMultiFrameAngleEntry(
     restoreToken: Long,
 ) = AngleAnalysisHistoryEntry(
     id = id, dateTime = dateTime, athleteId = athleteId, athleteName = athleteName,
     markCount = markCount, videoUri = null, source = AngleHistorySource.MULTI_FRAME,
-    restoreToken = restoreToken,
+    restoreToken = restoreToken, firstMarkName = firstMarkName,
 )
 
 /**
@@ -790,4 +829,4 @@ internal fun historyCanLoadMore(emittedSize: Int, pageSize: Int): Boolean = emit
  * texto se compara ya normalizado por `toQuery()` (un espacio extra no cambia la query efectiva).
  */
 internal fun sameHistoryQuery(a: HistoryFilters, b: HistoryFilters): Boolean =
-    a.family == b.family && a.toQuery() == b.toQuery()
+    a.family == b.family && a.region == b.region && a.method == b.method && a.toQuery() == b.toQuery()

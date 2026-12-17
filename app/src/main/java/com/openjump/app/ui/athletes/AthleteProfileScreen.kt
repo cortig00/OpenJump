@@ -13,7 +13,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -40,6 +43,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -59,16 +63,15 @@ import com.openjump.app.protocol.MetricKey
 import com.openjump.app.protocol.MetricUnit
 import com.openjump.app.protocol.MetricValue
 import com.openjump.app.protocol.ProtocolId
-import com.openjump.app.settings.ExperienceMode
 import com.openjump.app.ui.Formatting
 import com.openjump.app.ui.LocalUnitSystem
 import com.openjump.app.ui.MeasurementFormatting
 import com.openjump.app.ui.MeasurementQuantity
 import com.openjump.app.ui.currentAppLocale
 import com.openjump.app.ui.components.AthleteAvatar
-import com.openjump.app.ui.components.ExperienceModePicker
 import com.openjump.app.ui.components.OpenJumpTopAppBar
 import com.openjump.app.ui.components.StatusPill
+import com.openjump.app.ui.history.angleHistoryExerciseTitle
 import com.openjump.app.ui.theme.OpenJumpTheme
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
@@ -87,12 +90,13 @@ fun AthleteProfileScreen(
     onEdit: () -> Unit,
     onMeasurementSelected: (Long) -> Unit,
     onEncoderSelected: (Long) -> Unit,
+    onAngleSelected: (Long) -> Unit = {},
+    onAngleV2Selected: (Long) -> Unit = {},
     onRecordsSelected: () -> Unit = {},
     onProgressSelected: () -> Unit = {},
+    onMobilitySelected: (() -> Unit)? = null,
     onLoadVelocityProfileSelected: (() -> Unit)? = null,
     personalMode: Boolean = false,
-    mode: ExperienceMode = ExperienceMode.PERSONAL,
-    onModeSelected: (ExperienceMode) -> Unit = {},
     viewModel: AthleteProfileViewModel = viewModel(
         key = "athlete-profile-$athleteId",
         factory = AthleteProfileViewModel.factory(athleteId),
@@ -133,13 +137,6 @@ fun AthleteProfileScreen(
                             contentDescription = stringResource(R.string.athlete_edit),
                         )
                     }
-                    if (personalMode) {
-                        ExperienceModePicker(
-                            mode = mode,
-                            onModeSelected = onModeSelected,
-                            modifier = Modifier.padding(end = Spacing.sm),
-                        )
-                    }
                 },
             )
         },
@@ -176,6 +173,11 @@ fun AthleteProfileScreen(
                             counts = protocolCounts,
                         )
                     }
+                    // Entrada de movilidad con el mismo patrón visual que Progreso: existe para
+                    // cualquier atleta, tenga o no mediciones, y no compite con el resumen.
+                    if (onMobilitySelected != null) {
+                        item { MobilityEntry(onMobilitySelected) }
+                    }
                     if (shouldShowProfileEmptyState(total, history, pagination.loading)) {
                         item { ProfileEmptyState() }
                     } else if (total > 0) {
@@ -188,19 +190,19 @@ fun AthleteProfileScreen(
                         }
                     }
                     if (total > 0 || history.isNotEmpty() || pagination.loading) {
-                        item {
-                            ActivitySection(
-                                history = history,
-                                encoderLoadLabels = encoderLoadLabels,
-                                expanded = expandedActivity,
-                                canLoadMore = pagination.canLoadMore,
-                                loading = pagination.loading,
-                                onExpand = { expandedActivity = !expandedActivity },
-                                onLoadMore = viewModel::loadMore,
-                                onMeasurementSelected = onMeasurementSelected,
-                                onEncoderSelected = onEncoderSelected,
-                            )
-                        }
+                        activitySectionItems(
+                            history = history,
+                            encoderLoadLabels = encoderLoadLabels,
+                            expanded = expandedActivity,
+                            canLoadMore = pagination.canLoadMore,
+                            loading = pagination.loading,
+                            onExpand = { expandedActivity = !expandedActivity },
+                            onLoadMore = viewModel::loadMore,
+                            onMeasurementSelected = onMeasurementSelected,
+                            onEncoderSelected = onEncoderSelected,
+                            onAngleSelected = onAngleSelected,
+                            onAngleV2Selected = onAngleV2Selected,
+                        )
                     }
                 }
             }
@@ -436,6 +438,39 @@ private fun ProgressEntry(onClick: () -> Unit) {
 }
 
 @Composable
+private fun MobilityEntry(onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = ShapeTokens.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+    ) {
+        Row(
+            Modifier.padding(Spacing.lg),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                painterResource(R.drawable.ic_angles),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(24.dp),
+            )
+            Column(Modifier.weight(1f)) {
+                Text(stringResource(R.string.mobility_title), style = OpenJumpTypes.Body)
+                Text(
+                    stringResource(R.string.mobility_open_action),
+                    style = OpenJumpTypes.Secondary,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null)
+        }
+    }
+}
+
+@Composable
 private fun LoadVelocityProfileEntry(onClick: () -> Unit) {
     Surface(
         onClick = onClick,
@@ -468,8 +503,7 @@ private fun LoadVelocityProfileEntry(onClick: () -> Unit) {
     }
 }
 
-@Composable
-private fun ActivitySection(
+private fun LazyListScope.activitySectionItems(
     history: List<AthleteHistoryPage>,
     expanded: Boolean,
     canLoadMore: Boolean,
@@ -478,45 +512,80 @@ private fun ActivitySection(
     onLoadMore: () -> Unit,
     onMeasurementSelected: (Long) -> Unit,
     onEncoderSelected: (Long) -> Unit,
+    onAngleSelected: (Long) -> Unit,
+    onAngleV2Selected: (Long) -> Unit,
     encoderLoadLabels: Map<Double, String>,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+    item(key = "activity-header", contentType = "activity-header") {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(stringResource(R.string.athlete_history), style = OpenJumpTypes.SectionTitle, modifier = Modifier.weight(1f))
             if (history.size > 3) {
-                TextButton(onClick = onExpand) { Text(stringResource(if (expanded) R.string.athlete_show_less else R.string.athlete_show_all)) }
+                TextButton(onClick = onExpand) {
+                    Text(stringResource(if (expanded) R.string.athlete_show_less else R.string.athlete_show_all))
+                }
             }
         }
-        val visible = if (expanded) history else history.take(3)
-        Surface(
-            shape = ShapeTokens.medium,
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
-        ) {
-            Column {
-                when {
-                    history.isEmpty() && loading -> Box(
+    }
+    when {
+        history.isEmpty() && loading -> {
+            item(key = "activity-loading", contentType = "activity-state") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = ShapeTokens.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+                ) {
+                    Box(
                         Modifier.fillMaxWidth().padding(Spacing.xl),
                         contentAlignment = Alignment.Center,
                     ) { CircularProgressIndicator() }
-                    history.isEmpty() -> Text(
+                }
+            }
+        }
+        history.isEmpty() -> {
+            item(key = "activity-empty", contentType = "activity-state") {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = ShapeTokens.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+                ) {
+                    Text(
                         stringResource(R.string.athlete_activity_empty),
                         modifier = Modifier.padding(Spacing.lg),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    else -> visible.forEachIndexed { index, entry ->
-                        ActivityRow(
-                            entry = entry,
-                            showDivider = index < visible.lastIndex,
-                            onMeasurementSelected = onMeasurementSelected,
-                            onEncoderSelected = onEncoderSelected,
-                            encoderLoadLabels = encoderLoadLabels,
-                        )
-                    }
                 }
             }
         }
-        if (expanded && canLoadMore) {
+        else -> {
+            val visible = if (expanded) history else history.take(3)
+            itemsIndexed(
+                items = visible,
+                key = { _, entry -> "${entry.kind}-${entry.id}" },
+                contentType = { _, _ -> "activity-row" },
+            ) { _, entry ->
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+                ) {
+                    ActivityRow(
+                        entry = entry,
+                        showDivider = false,
+                        onMeasurementSelected = onMeasurementSelected,
+                        onEncoderSelected = onEncoderSelected,
+                        onAngleSelected = onAngleSelected,
+                        onAngleV2Selected = onAngleV2Selected,
+                        encoderLoadLabels = encoderLoadLabels,
+                    )
+                }
+            }
+        }
+    }
+    if (expanded && canLoadMore) {
+        item(key = "activity-load-more", contentType = "activity-load-more") {
             TextButton(onClick = onLoadMore, enabled = !loading, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.athlete_load_more))
             }
@@ -530,25 +599,34 @@ private fun ActivityRow(
     showDivider: Boolean,
     onMeasurementSelected: (Long) -> Unit,
     onEncoderSelected: (Long) -> Unit,
+    onAngleSelected: (Long) -> Unit,
+    onAngleV2Selected: (Long) -> Unit,
     encoderLoadLabels: Map<Double, String>,
 ) {
     val jump = entry.kind == "JUMP"
-    val title = if (jump) {
-        ProtocolId.fromStorageKey(entry.protocolId.orEmpty())?.let { stringResource(it.titleResource()) } ?: entry.protocolId.orEmpty()
-    } else {
-        entry.loadKg?.let { encoderSeriesLabel(entry.exercise.orEmpty(), it, R.string.athlete_series_encoder_label, encoderLoadLabels) }
+    val angle = entry.kind == "ANGLE" || entry.kind == "ANGLE_V2"
+    val angleV2 = entry.kind == "ANGLE_V2"
+    val defaultAnglePrefix = stringResource(R.string.angle_default_name_prefix)
+    val title = when {
+        jump -> ProtocolId.fromStorageKey(entry.protocolId.orEmpty())?.let { stringResource(it.titleResource()) }
+            ?: entry.protocolId.orEmpty()
+        angle -> angleHistoryExerciseTitle(entry.exercise, defaultAnglePrefix)
+            ?: stringResource(R.string.angle_chip_free_video)
+        else -> entry.loadKg?.let { encoderSeriesLabel(entry.exercise.orEmpty(), it, R.string.athlete_series_encoder_label, encoderLoadLabels) }
             ?: (runCatching { EncoderExercise.valueOf(entry.exercise.orEmpty()) }.getOrNull()?.let { stringResource(it.titleResource()) } ?: entry.exercise.orEmpty())
     }
-    val value = if (jump) {
-        entry.primaryMetricValue?.let { value ->
+    val value = when {
+        jump -> entry.primaryMetricValue?.let { value ->
             formatMetricStorageValue(
                 value,
                 entry.primaryMetricKey.orEmpty(),
                 entry.primaryMetricUnit.orEmpty(),
             )
         }
-    } else {
-        entry.bestMcv?.let {
+        angle -> entry.validRepetitions?.let { count ->
+            pluralStringResource(R.plurals.history_angle_count, count, count)
+        }
+        else -> entry.bestMcv?.let {
             MeasurementFormatting.format(
                 it,
                 MeasurementQuantity.SPEED_MPS,
@@ -564,13 +642,21 @@ private fun ActivityRow(
         modifier = Modifier.fillMaxWidth().heightIn(min = 72.dp).clickable(role = Role.Button) {
             when {
                 jump -> onMeasurementSelected(entry.id)
+                angleV2 -> onAngleV2Selected(entry.id)
+                angle -> onAngleSelected(entry.id)
                 else -> onEncoderSelected(entry.id)
             }
         },
         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         overlineContent = {
             Text(
-                stringResource(when { jump -> R.string.history_type_jump; else -> R.string.history_type_encoder }),
+                stringResource(
+                    when {
+                        jump -> R.string.history_type_jump
+                        angle -> R.string.history_type_angle
+                        else -> R.string.history_type_encoder
+                    },
+                ),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontWeight = FontWeight.SemiBold,
                 style = OpenJumpTypes.Label,

@@ -24,6 +24,7 @@ Thumbs.db
 
 # Artefactos pesados / videos de prueba (no versionar)
 *.mp4
+!app/src/main/res/raw/demo_*_sample.mp4
 .tmp-frames/
 .tmp-shots/
 media-examples/

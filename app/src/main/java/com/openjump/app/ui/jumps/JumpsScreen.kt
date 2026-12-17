@@ -1,6 +1,7 @@
 package com.openjump.app.ui.jumps
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -8,13 +9,11 @@ import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -30,11 +29,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -43,21 +39,19 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -83,6 +77,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -100,7 +95,8 @@ import com.openjump.app.ui.LocalUnitSystem
 import com.openjump.app.ui.MeasurementFormatting
 import com.openjump.app.ui.MeasurementQuantity
 import com.openjump.app.ui.UnitAwareNumericInputState
-import com.openjump.app.ui.components.AthleteSelector
+import com.openjump.app.ui.components.AthleteHeaderChip
+import com.openjump.app.ui.components.TopBarInfoButton
 import com.openjump.app.ui.components.DropHeightRulerSheet
 import com.openjump.app.ui.components.InfoBanner
 import com.openjump.app.ui.components.OpenJumpTopAppBar
@@ -109,6 +105,7 @@ import com.openjump.app.ui.currentAppLocale
 import com.openjump.app.ui.descriptionResource
 import com.openjump.app.ui.protocol.HorizontalManualDistanceDialog
 import com.openjump.app.ui.protocol.ProtocolGuidanceCatalog
+import com.openjump.app.ui.selector.PlayPauseIcon
 import com.openjump.app.ui.theme.OpenJumpTheme
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
@@ -149,6 +146,7 @@ fun JumpsScreen(
     initialDropHeightCm: Double? = null,
     onTryDemoJump: ((Long) -> Unit)? = null,
     onManualHorizontalDistance: ((Double, Long) -> Unit)? = null,
+    onOpenGuide: ((ProtocolId, MeasurementSide?) -> Unit)? = null,
 ) {
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val unitSystem = LocalUnitSystem.current
@@ -238,6 +236,25 @@ fun JumpsScreen(
         }
     }
 
+    val triggerOpenGuide = {
+        if (onOpenGuide != null) {
+            onOpenGuide(selectedProtocol, side)
+        } else {
+            showFullGuide = true
+        }
+    }
+
+    if (showFullGuide) {
+        BackHandler { showFullGuide = false }
+        JumpsGuideScreen(
+            initialProtocol = selectedProtocol,
+            selectedSide = side,
+            markMovementStart = markMovementStart,
+            onBack = { showFullGuide = false },
+        )
+        return
+    }
+
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -248,15 +265,21 @@ fun JumpsScreen(
                 navigationContentDescription = stringResource(R.string.common_back),
                 scrollBehavior = scrollBehavior,
                 actions = {
-                    IconButton(
-                        onClick = { showFullGuide = true },
+                    TopBarInfoButton(
+                        onClick = triggerOpenGuide,
                         modifier = Modifier.testTag("jumps-open-guide"),
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_info),
-                            contentDescription = stringResource(R.string.protocol_full_guide),
-                        )
-                    }
+                        contentDescription = stringResource(R.string.protocol_full_guide),
+                    )
+                    AthleteHeaderChip(
+                        athletes = activeAthletes,
+                        selectedAthleteId = setupAthleteId,
+                        loading = athletesLoading,
+                        modifier = Modifier.testTag("jumps-athlete-selector"),
+                        onAthleteSelected = {
+                            setupAthleteId = it
+                            onAthleteSelected(it)
+                        },
+                    )
                 },
             )
         },
@@ -267,14 +290,34 @@ fun JumpsScreen(
                     .testTag("jumps-footer"),
                 color = MaterialTheme.colorScheme.surface,
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                     Column(
                         modifier = Modifier
+                            .widthIn(max = 600.dp)
                             .fillMaxWidth()
                             .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
                         verticalArrangement = Arrangement.spacedBy(Spacing.xs),
                     ) {
+                        val disabledHint = when {
+                            !athleteSelected -> stringResource(R.string.athlete_selector_select)
+                            SetupField.SIDE in definition.requiredSetup && side == null ->
+                                stringResource(R.string.protocol_select_side_error)
+                            SetupField.DROP_HEIGHT_CM in definition.requiredSetup && setupError != null ->
+                                stringResource(R.string.protocol_drop_height_required)
+                            else -> null
+                        }
+                        if (!canStart && !startDispatched && disabledHint != null) {
+                            Text(
+                                text = disabledHint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(bottom = 2.dp),
+                            )
+                        }
                         Button(
                             onClick = {
                                 setupAthleteId?.let { athleteId ->
@@ -285,7 +328,7 @@ fun JumpsScreen(
                             enabled = canStart,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 50.dp)
+                                .heightIn(min = 52.dp)
                                 .testTag("jumps-record"),
                         ) {
                             Text(stringResource(R.string.common_record_camera))
@@ -310,45 +353,31 @@ fun JumpsScreen(
             }
         },
     ) { padding ->
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
+                .padding(padding),
+            contentAlignment = Alignment.TopCenter,
+        ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 600.dp)
+                .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(top = Spacing.sm, bottom = Spacing.lg)
                 .testTag("jumps-screen-content"),
             verticalArrangement = Arrangement.spacedBy(Spacing.md),
         ) {
-            // Athlete first, matching Force & Velocity for app-wide consistency.
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = Spacing.screenHorizontal),
-                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
-            ) {
-                AthleteSelector(
-                    athletes = activeAthletes,
-                    selectedAthleteId = setupAthleteId,
-                    loading = athletesLoading,
-                    compact = true,
-                    softSurface = true,
-                    modifier = Modifier.testTag("jumps-athlete-selector"),
-                    onAthleteSelected = {
-                        setupAthleteId = it
-                        onAthleteSelected(it)
-                    },
+            if (!athletesLoading && !athleteSelected) {
+                Text(
+                    stringResource(
+                        if (activeAthletes.isEmpty()) R.string.athlete_selector_empty
+                        else R.string.protocol_select_athlete_error,
+                    ),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = Spacing.screenHorizontal + Spacing.xs),
                 )
-                if (!athletesLoading && !athleteSelected) {
-                    Text(
-                        stringResource(
-                            if (activeAthletes.isEmpty()) R.string.athlete_selector_empty
-                            else R.string.protocol_select_athlete_error,
-                        ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(horizontal = Spacing.xs),
-                    )
-                }
             }
 
             // Quick protocol pills synchronized with the swipeable visual card below.
@@ -386,17 +415,10 @@ fun JumpsScreen(
                 JumpProtocolShowcaseCard(
                     protocolId = pageProtocol,
                     selectedSide = side,
-                    pageIndex = pageIndex,
-                    pageCount = orderedJumpProtocols.size,
+                    onOpenGuide = triggerOpenGuide,
                 )
             }
 
-            // Consistent ordering across all 7 jumps: attempts always right below the illustration,
-            // followed by any protocol-specific setup card (side, box height, manual tape entry).
-            val cardBorder = BorderStroke(
-                width = 1.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-            )
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -404,12 +426,7 @@ fun JumpsScreen(
                     .animateContentSize(animationSpec = tween(durationMillis = 180)),
                 verticalArrangement = Arrangement.spacedBy(Spacing.sm),
             ) {
-                JumpAttemptsStepperRow(
-                    protocolId = selectedProtocol,
-                    targetAttempts = targetAttempts,
-                    onAttemptsSelected = { targetAttempts = it },
-                )
-
+                // Protocol-specific required fields come BEFORE attempts so they stay above the fold.
                 AnimatedVisibility(
                     visible = SetupField.SIDE in definition.requiredSetup,
                     enter = fadeIn(tween(180)) + expandVertically(tween(180)),
@@ -432,7 +449,7 @@ fun JumpsScreen(
                         unitSymbol = heightUnit.symbol,
                         onClick = { showDropHeightRuler = true },
                         compact = true,
-                        border = cardBorder,
+                        border = null,
                         isError = dropHeightInput.requiresReview || dropHeightInvalid ||
                             (dropHeightText.isNotBlank() && (dropHeight == null || !dropHeight.isFinite() || dropHeight <= 0.0)),
                         supportingText = when {
@@ -446,6 +463,12 @@ fun JumpsScreen(
                         modifier = Modifier.testTag("jumps-drop-height-picker"),
                     )
                 }
+
+                JumpAttemptsStepperRow(
+                    protocolId = selectedProtocol,
+                    targetAttempts = targetAttempts,
+                    onAttemptsSelected = { targetAttempts = it },
+                )
 
                 AnimatedVisibility(
                     visible = selectedProtocol == ProtocolId.HORIZONTAL,
@@ -471,7 +494,7 @@ fun JumpsScreen(
                     enter = fadeIn(tween(180)) + expandVertically(tween(180)),
                     exit = fadeOut(tween(140)) + shrinkVertically(tween(160)),
                 ) {
-                    OutlinedButton(
+                    TextButton(
                         onClick = {
                             setupAthleteId?.let { athleteId ->
                                 if (!startDispatched) {
@@ -500,6 +523,7 @@ fun JumpsScreen(
 
             Spacer(Modifier.height(4.dp))
         }
+        }
     }
 
     if (showDropHeightRuler) {
@@ -519,15 +543,6 @@ fun JumpsScreen(
                 dropHeightInput = UnitAwareNumericInputState.initial(formatted, unitSystem, canonicalCm)
                 showDropHeightRuler = false
             },
-        )
-    }
-
-    if (showFullGuide) {
-        JumpAllProtocolsGuideSheet(
-            initialProtocol = selectedProtocol,
-            selectedSide = side,
-            markMovementStart = markMovementStart,
-            onDismiss = { showFullGuide = false },
         )
     }
 
@@ -559,7 +574,7 @@ private fun JumpProtocolChip(
             MaterialTheme.colorScheme.surfaceContainerHigh
         },
         modifier = Modifier
-            .heightIn(min = 40.dp)
+            .heightIn(min = 48.dp)
             .clip(ShapeTokens.small)
             .selectable(
                 selected = selected,
@@ -593,8 +608,7 @@ private fun JumpProtocolChip(
 private fun JumpProtocolShowcaseCard(
     protocolId: ProtocolId,
     selectedSide: MeasurementSide?,
-    pageIndex: Int,
-    pageCount: Int,
+    onOpenGuide: () -> Unit,
 ) {
     val illustrationDescription = stringResource(
         ProtocolGuidanceCatalog.forProtocol(protocolId)?.illustrationDescription
@@ -606,10 +620,6 @@ private fun JumpProtocolShowcaseCard(
             .testTag("jumps-protocol-card-${protocolId.storageKey}"),
         shape = ShapeTokens.large,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(
-            width = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-        ),
     ) {
         Column(
             modifier = Modifier
@@ -622,35 +632,42 @@ private fun JumpProtocolShowcaseCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
             ) {
-                Text(
-                    text = stringResource(categoryTitleResource(protocolId)),
-                    style = OpenJumpTypes.Label,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                PagerDotsIndicator(
-                    currentPage = pageIndex,
-                    pageCount = pageCount,
-                )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                    Text(
+                        text = stringResource(categoryTitleResource(protocolId)),
+                        style = OpenJumpTypes.Label,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = stringResource(protocolId.titleResource()),
+                        style = OpenJumpTypes.SectionTitle,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                TextButton(
+                    onClick = onOpenGuide,
+                    modifier = Modifier.testTag("${protocolId.storageKey.lowercase()}-open-animation"),
+                ) {
+                    PlayPauseIcon(isPlaying = false)
+                    Text(
+                        stringResource(R.string.visual_guide_show),
+                        modifier = Modifier.padding(start = Spacing.xs),
+                    )
+                }
             }
-            Text(
-                text = stringResource(protocolId.titleResource()),
-                style = OpenJumpTypes.SectionTitle,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
             JumpIllustration(
                 protocolId = protocolId,
                 selectedSide = selectedSide,
                 contentDescription = illustrationDescription,
-                singleHeight = 148.dp,
-                pairedHeight = 112.dp,
-                fixedContainerHeight = 148.dp,
+                singleHeight = 120.dp,
+                pairedHeight = 104.dp,
+                fixedContainerHeight = 120.dp,
                 modifier = Modifier.fillMaxWidth(),
             )
             Text(
@@ -658,39 +675,6 @@ private fun JumpProtocolShowcaseCard(
                 style = OpenJumpTypes.Secondary,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 minLines = 2,
-            )
-        }
-    }
-}
-
-@Composable
-private fun PagerDotsIndicator(
-    currentPage: Int,
-    pageCount: Int,
-) {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        repeat(pageCount) { index ->
-            val active = index == currentPage
-            val dotWidth by animateDpAsState(
-                targetValue = if (active) 16.dp else 6.dp,
-                animationSpec = tween(durationMillis = 180),
-                label = "pager-dot-width",
-            )
-            Box(
-                modifier = Modifier
-                    .width(dotWidth)
-                    .height(6.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (active) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
-                        },
-                    ),
             )
         }
     }
@@ -705,7 +689,6 @@ private fun JumpSideSelectorCard(
         modifier = Modifier.fillMaxWidth(),
         shape = ShapeTokens.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
     ) {
         Column(
             modifier = Modifier
@@ -726,6 +709,7 @@ private fun JumpSideSelectorCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .selectableGroup()
                         .padding(3.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
@@ -737,7 +721,7 @@ private fun JumpSideSelectorCard(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .heightIn(min = 40.dp)
+                                .heightIn(min = 48.dp)
                                 .clip(ShapeTokens.small)
                                 .background(
                                     if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
@@ -789,7 +773,6 @@ private fun HorizontalManualEntryCard(
             .testTag("protocol-horizontal-manual-entry"),
         shape = ShapeTokens.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
     ) {
         Row(
             modifier = Modifier
@@ -854,7 +837,6 @@ private fun JumpAttemptsStepperRow(
         modifier = Modifier.fillMaxWidth(),
         shape = ShapeTokens.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
     ) {
         Row(
             modifier = Modifier
@@ -895,11 +877,14 @@ private fun JumpAttemptsStepperRow(
                         ),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
+            val decreaseDescription = stringResource(R.string.jump_attempts_decrease_description)
+            val increaseDescription = stringResource(R.string.jump_attempts_increase_description)
+            val currentAttemptsState = "$targetAttempts"
             Surface(
                 shape = ShapeTokens.small,
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -911,13 +896,17 @@ private fun JumpAttemptsStepperRow(
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(42.dp)
+                            .size(48.dp)
                             .clip(ShapeTokens.small)
                             .clickable(
                                 enabled = canDecrease,
                                 role = Role.Button,
                                 onClick = { onAttemptsSelected((targetAttempts - 1).coerceAtLeast(1)) },
                             )
+                            .semantics {
+                                contentDescription = decreaseDescription
+                                stateDescription = currentAttemptsState
+                            }
                             .testTag("jumps-attempts-minus"),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -946,13 +935,17 @@ private fun JumpAttemptsStepperRow(
                     )
                     Box(
                         modifier = Modifier
-                            .size(42.dp)
+                            .size(48.dp)
                             .clip(ShapeTokens.small)
                             .clickable(
                                 enabled = canIncrease,
                                 role = Role.Button,
                                 onClick = { onAttemptsSelected((targetAttempts + 1).coerceAtMost(5)) },
                             )
+                            .semantics {
+                                contentDescription = increaseDescription
+                                stateDescription = currentAttemptsState
+                            }
                             .testTag("jumps-attempts-plus"),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -974,17 +967,17 @@ private fun JumpAttemptsStepperRow(
 }
 
 /**
- * Full jump-protocol reference sheet opened from the top-bar info action.
+ * Full jump-protocol reference screen opened from the top-bar guide action or showcase card.
  * Opens on [initialProtocol] and lets the user browse execution, camera, marking, and limits
- * for all 7 jump protocols without leaving the sheet.
+ * for all 7 jump protocols without leaving the screen.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun JumpAllProtocolsGuideSheet(
+fun JumpsGuideScreen(
     initialProtocol: ProtocolId,
     selectedSide: MeasurementSide?,
     markMovementStart: Boolean,
-    onDismiss: () -> Unit,
+    onBack: () -> Unit,
 ) {
     var activeKey by rememberSaveable(initialProtocol) { mutableStateOf(initialProtocol.storageKey) }
     val activeProtocol = orderedJumpProtocols.firstOrNull { it.storageKey == activeKey } ?: ProtocolId.CMJ
@@ -994,33 +987,33 @@ private fun JumpAllProtocolsGuideSheet(
     val chipsState = rememberLazyListState(
         initialFirstVisibleItemIndex = (orderedJumpProtocols.indexOf(activeProtocol) - 1).coerceAtLeast(0),
     )
+    val guideScrollState = rememberScrollState()
     LaunchedEffect(activeProtocol) {
         chipsState.animateScrollToItem((orderedJumpProtocols.indexOf(activeProtocol) - 1).coerceAtLeast(0))
+        guideScrollState.scrollTo(0)
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        contentWindowInsets = { WindowInsets.navigationBars },
-    ) {
+    Scaffold(
+        modifier = Modifier.testTag("jumps-guide-root"),
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            OpenJumpTopAppBar(
+                title = stringResource(R.string.protocol_full_guide),
+                onNavigationClick = onBack,
+                navigationContentDescription = stringResource(R.string.common_back),
+            )
+        },
+    ) { padding ->
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding(),
+                .fillMaxSize()
+                .padding(padding),
         ) {
-            Text(
-                text = stringResource(R.string.protocol_full_guide),
-                style = OpenJumpTypes.ScreenTitle,
-                modifier = Modifier
-                    .padding(horizontal = Spacing.screenHorizontal)
-                    .padding(bottom = Spacing.sm)
-                    .semantics { heading() },
-            )
             LazyRow(
                 state = chipsState,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = Spacing.sm),
+                    .padding(top = Spacing.sm, bottom = Spacing.sm),
                 contentPadding = PaddingValues(horizontal = Spacing.screenHorizontal),
                 horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
             ) {
@@ -1032,69 +1025,26 @@ private fun JumpAllProtocolsGuideSheet(
                     )
                 }
             }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
             guide?.let { activeGuide ->
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .verticalScroll(rememberScrollState())
+                        .weight(1f)
+                        .verticalScroll(guideScrollState)
                         .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.md),
                     verticalArrangement = Arrangement.spacedBy(Spacing.lg),
                 ) {
-                    JumpIllustration(
+                    JumpProtocolGuideContent(
                         protocolId = activeProtocol,
+                        guidance = activeGuide,
                         selectedSide = selectedSide,
-                        contentDescription = stringResource(activeGuide.illustrationDescription),
-                        singleHeight = 128.dp,
-                        pairedHeight = 96.dp,
-                        modifier = Modifier.fillMaxWidth(),
+                        markMovementStart = markMovementStart,
                     )
-                    JumpGuideSection(R.string.protocol_guide_execution) {
-                        activeGuide.executionCues.forEachIndexed { index, cue ->
-                            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.md)) {
-                                Text(
-                                    text = "${index + 1}",
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                Text(stringResource(cue), style = OpenJumpTypes.Body)
-                            }
-                        }
-                    }
-                    JumpGuideSection(R.string.protocol_guide_camera) {
-                        Text(stringResource(activeGuide.cameraCue), style = OpenJumpTypes.Body)
-                    }
-                    JumpGuideSection(R.string.protocol_guide_marking) {
-                        Text(stringResource(activeGuide.markingSummary), style = OpenJumpTypes.Body)
-                    }
-                    JumpGuideSection(R.string.protocol_guide_limits) {
-                        Text(
-                            stringResource(activeGuide.limits),
-                            style = OpenJumpTypes.Body,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
                     Spacer(Modifier.height(Spacing.sm))
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun JumpGuideSection(
-    @StringRes title: Int,
-    content: @Composable () -> Unit,
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-        Text(
-            text = stringResource(title),
-            modifier = Modifier.semantics { heading() },
-            style = OpenJumpTypes.SectionTitle,
-            fontWeight = FontWeight.SemiBold,
-        )
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        content()
     }
 }
 
@@ -1107,7 +1057,7 @@ private fun JumpGuideSection(
  *   and green cues razor-sharp.
  */
 @Composable
-private fun JumpIllustration(
+internal fun JumpIllustration(
     protocolId: ProtocolId,
     selectedSide: MeasurementSide?,
     contentDescription: String,

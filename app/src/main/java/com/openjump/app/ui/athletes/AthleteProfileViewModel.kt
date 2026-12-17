@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.openjump.app.OpenJumpApp
+import com.openjump.app.data.AngleHistoryPage
+import com.openjump.app.data.AngleV2HistoryPage
 import com.openjump.app.data.AthleteEncoderRecord
 import com.openjump.app.data.AthleteEntity
 import com.openjump.app.data.AthleteHistoryCursor
@@ -14,13 +16,18 @@ import com.openjump.app.data.AthletePermanentDeleteResult
 import com.openjump.app.data.AthleteProtocolCount
 import com.openjump.app.data.AthleteRepository
 import com.openjump.app.data.EncoderRepository
+import com.openjump.app.data.HistoryQuery
 import com.openjump.app.data.JumpRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class AthleteProfileViewModel(
     private val athleteId: Long,
@@ -46,11 +53,46 @@ class AthleteProfileViewModel(
     private var historyRequestId = 0L
 
     fun refreshHistory() {
-        historyRequestId++
+        val requestId = ++historyRequestId
         cursor = null
-        _history.value = emptyList()
-        _pagination.value = AthleteHistoryPagination()
-        loadMore()
+        // Keep currently rendered rows visible during ON_RESUME refresh so returning from a
+        // measurement detail never flashes an empty spinner; replace atomically once page 1 arrives.
+        _pagination.value = AthleteHistoryPagination(loading = true, canLoadMore = true)
+        viewModelScope.launch {
+            try {
+                val (jumpPage, encoderPage, anglePages) = coroutineScope {
+                    val query = HistoryQuery(athleteId = athleteId)
+                    val j = async { jumps.athleteHistoryPage(athleteId, null) }
+                    val e = async { encoder.athleteHistoryPage(athleteId, null) }
+                    val al = async { jumps.angleHistoryPage(query, null, PAGE_SIZE) }
+                    val av2 = async { jumps.angleV2HistoryPage(query, null, PAGE_SIZE) }
+                    Triple(
+                        j.await(),
+                        e.await(),
+                        al.await().map { it.toAthleteHistoryPage() } +
+                            av2.await().map { it.toAthleteHistoryPage() },
+                    )
+                }
+                if (requestId != historyRequestId) return@launch
+                val merged = withContext(Dispatchers.Default) {
+                    mergeAthleteHistory(jumpPage, encoderPage, PAGE_SIZE, anglePages)
+                }
+                _history.value = merged
+                if (merged.isEmpty()) {
+                    cursor = null
+                    _pagination.value = AthleteHistoryPagination(loading = false, canLoadMore = false)
+                } else {
+                    val last = merged.last()
+                    cursor = AthleteHistoryCursor(last.dateTime, last.id, last.kind)
+                    _pagination.value = AthleteHistoryPagination(
+                        loading = false,
+                        canLoadMore = merged.size == PAGE_SIZE,
+                    )
+                }
+            } finally {
+                if (requestId == historyRequestId) _pagination.value = _pagination.value.copy(loading = false)
+            }
+        }
     }
 
     fun update(
@@ -109,10 +151,23 @@ class AthleteProfileViewModel(
         val nextCursor = cursor
         viewModelScope.launch {
             try {
-                val jumpPage = jumps.athleteHistoryPage(athleteId, nextCursor)
-                val encoderPage = encoder.athleteHistoryPage(athleteId, nextCursor)
+                val (jumpPage, encoderPage, anglePages) = coroutineScope {
+                    val query = HistoryQuery(athleteId = athleteId)
+                    val j = async { jumps.athleteHistoryPage(athleteId, nextCursor) }
+                    val e = async { encoder.athleteHistoryPage(athleteId, nextCursor) }
+                    val al = async { jumps.angleHistoryPage(query, nextCursor, PAGE_SIZE) }
+                    val av2 = async { jumps.angleV2HistoryPage(query, nextCursor, PAGE_SIZE) }
+                    Triple(
+                        j.await(),
+                        e.await(),
+                        al.await().map { it.toAthleteHistoryPage() } +
+                            av2.await().map { it.toAthleteHistoryPage() },
+                    )
+                }
                 if (requestId != historyRequestId) return@launch
-                val merged = mergeAthleteHistory(jumpPage, encoderPage, PAGE_SIZE)
+                val merged = withContext(Dispatchers.Default) {
+                    mergeAthleteHistory(jumpPage, encoderPage, PAGE_SIZE, anglePages)
+                }
                 if (merged.isEmpty()) {
                     _pagination.value = AthleteHistoryPagination(canLoadMore = false)
                 } else {
@@ -147,11 +202,40 @@ internal fun mergeAthleteHistory(
     jumps: List<AthleteHistoryPage>,
     encoder: List<AthleteHistoryPage>,
     limit: Int,
-): List<AthleteHistoryPage> = (jumps + encoder).sortedWith(
+    angles: List<AthleteHistoryPage> = emptyList(),
+): List<AthleteHistoryPage> = (jumps + encoder + angles).sortedWith(
     compareByDescending<AthleteHistoryPage> { it.dateTime }
         .thenByDescending { it.id }
-        .thenBy { it.kind },
+        .thenBy { athleteHistoryKindOrder(it.kind) },
 ).take(limit)
+
+private fun athleteHistoryKindOrder(kind: String): Int = when (kind) {
+    "ENCODER" -> 0
+    "JUMP" -> 1
+    "ANGLE" -> 2
+    "ANGLE_V2" -> 3
+    else -> 4
+}
+
+private fun AngleHistoryPage.toAthleteHistoryPage() = AthleteHistoryPage(
+    id = id,
+    dateTime = dateTime,
+    kind = "ANGLE",
+    athleteId = athleteId,
+    athleteName = athleteName,
+    exercise = firstMarkName,
+    validRepetitions = markCount,
+)
+
+private fun AngleV2HistoryPage.toAthleteHistoryPage() = AthleteHistoryPage(
+    id = id,
+    dateTime = dateTime,
+    kind = "ANGLE_V2",
+    athleteId = athleteId,
+    athleteName = athleteName,
+    exercise = firstMarkName,
+    validRepetitions = markCount,
+)
 
 sealed interface EvolutionSelection {
     data class Jump(val protocolId: String, val side: String?) : EvolutionSelection

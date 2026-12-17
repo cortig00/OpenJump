@@ -107,8 +107,10 @@ compacto cuando:
 widthDp < 360  o  fontScale >= 1.3
 ```
 
-Las cabeceras de fila también se apilan con ancho <340 dp o fuente ≥1.3. No se
-permite scroll horizontal para leer una ecuación.
+Las ecuaciones se centran con una escala común de 17 sp para el cuerpo de
+10 pt de LaTeX. La escala respeta el tamaño de letra de Android. Si la fórmula
+supera el ancho disponible, se reduce proporcionalmente para evitar el
+desplazamiento horizontal.
 
 Los paths no contienen texto accesible. La semántica vive deliberadamente en
 `EncoderFormulaCatalog.kt` mediante `spokenEquation` y se asigna como

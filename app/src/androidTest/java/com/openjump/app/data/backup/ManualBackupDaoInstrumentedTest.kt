@@ -211,9 +211,9 @@ class ManualBackupDaoInstrumentedTest {
         // El esquema actual es Room 14 (el agregado V2 es aditivo y la barrera vive en el DAO); la
         // procedencia F-V-P nacio en Room 12 y por eso su compatibilidad se prueba aparte con
         // documentos declarados 12.
-        assertEquals(14, MANUAL_BACKUP_ROOM_VERSION)
-        assertEquals(14, document.sourceRoomSchemaVersion)
-        assertEquals(14, ManualBackupCodec.decode(ManualBackupCodec.encode(document)).sourceRoomSchemaVersion)
+        assertEquals(17, MANUAL_BACKUP_ROOM_VERSION)
+        assertEquals(17, document.sourceRoomSchemaVersion)
+        assertEquals(17, ManualBackupCodec.decode(ManualBackupCodec.encode(document)).sourceRoomSchemaVersion)
 
         database.manualBackupDao().replaceAll(document)
         val captured = database.manualBackupDao().snapshot()

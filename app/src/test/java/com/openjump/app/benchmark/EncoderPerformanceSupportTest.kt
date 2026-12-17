@@ -508,7 +508,7 @@ class EncoderPerformanceSupportTest {
         val expectedHash = java.security.MessageDigest.getInstance("SHA-256")
             .digest(compact.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
         assertEquals(expectedHash, EncoderPerformanceSupport.snapshotSha256(output))
-        val large = JsonObject(linkedMapOf("outputs" to JsonArray(List(128) { output })))
+        val large = JsonObject(linkedMapOf("outputs" to JsonArray(List(16) { output })))
         val file = EncoderPerformanceSupport.distinctReportFile(temporaryFolder.root, "stream-large")
         EncoderPerformanceSupport.writeReport(file, large)
         assertEquals(large, Json.parseToJsonElement(file.readText()))

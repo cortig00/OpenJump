@@ -219,16 +219,18 @@ class AngleWorkspacePresentationInstrumentedTest {
         val before = host.frame(frameId).editor.angles.single()
         composeWorkspace()
 
-        // Volver al vídeo muestra el zoom REAL de la fuente; aplicarlo y resetear no toca ningún
-        // dato del fotograma congelado.
+        // El vídeo en directo y el fotograma a 1× arrancan sin barra fija de zoom; cambiar entre
+        // vídeo y fotograma conserva intactos los puntos medidos.
         rule.onNodeWithText(
             rule.activity.getString(com.openjump.app.R.string.angle_workspace_video_tile),
         ).performClick()
         rule.waitForIdle()
-        rule.onNodeWithTag(ANGLE_WORKSPACE_SOURCE_ZOOM_IN_TAG).assertExists().performClick()
-        rule.onNodeWithTag(ANGLE_WORKSPACE_SOURCE_ZOOM_RESET_TAG).assertExists().performClick()
+        rule.onNodeWithTag(ANGLE_WORKSPACE_SOURCE_ZOOM_IN_TAG).assertDoesNotExist()
+        rule.onNodeWithTag(ANGLE_WORKSPACE_SOURCE_ZOOM_RESET_TAG).assertDoesNotExist()
         rule.onNodeWithTag(angleWorkspaceThumbTag(frameId)).performClick()
         rule.waitForIdle()
+        rule.onNodeWithTag(ANGLE_WORKSPACE_SOURCE_ZOOM_IN_TAG).assertDoesNotExist()
+        rule.onNodeWithTag(ANGLE_WORKSPACE_SOURCE_ZOOM_RESET_TAG).assertDoesNotExist()
         val after = host.frame(frameId).editor.angles.single()
         assertEquals(angleId, after.id)
         assertEquals(before.measurement, after.measurement)
@@ -244,7 +246,9 @@ class AngleWorkspacePresentationInstrumentedTest {
 
         rule.onNodeWithTag(ANGLE_WORKSPACE_ADD_ANGLE_TAG).performClick()
         rule.waitForIdle()
-        // El workspace abre el inspector real desde Precisión.
+        // El workspace abre el inspector real desde Precisión en el menú ⋯.
+        rule.onNodeWithTag(ANGLE_WORKSPACE_OVERFLOW_TAG).performClick()
+        rule.waitForIdle()
         rule.onNodeWithTag(ANGLE_WORKSPACE_PRECISION_TAG).performClick()
         rule.waitForIdle()
         rule.onNodeWithTag(ANGLE_INSPECTOR_TAG).assertExists()
@@ -312,6 +316,8 @@ class AngleWorkspacePresentationInstrumentedTest {
         host.viewModel.placeMultiFramePoint(frameId, AnglePoint(80.0, 20.0))
         composeWorkspace()
         val draftBefore = host.frame(frameId).editor.draft.points
+        rule.onNodeWithTag(ANGLE_WORKSPACE_OVERFLOW_TAG).performClick()
+        rule.waitForIdle()
         rule.onNodeWithTag(ANGLE_WORKSPACE_PRECISION_TAG).performClick()
         rule.waitForIdle()
 

@@ -112,88 +112,108 @@ internal fun JumpMarkingActionBar(
     previewLabel: String? = null,
 ) {
     if (action is JumpMarkingAction.Hidden) return
+    val locale = com.openjump.app.ui.currentAppLocale()
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        tonalElevation = 3.dp,
+        color = MaterialTheme.colorScheme.surface,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-        ) {
-            when (action) {
-                is JumpMarkingAction.Mark -> {
-                    val eventHint = stringResource(action.hintResource)
-                    val activeState = listOfNotNull(contextText, eventHint).joinToString(". ")
-                    contextText?.let {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            androidx.compose.material3.HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = com.openjump.app.ui.theme.Spacing.screenHorizontal, vertical = com.openjump.app.ui.theme.Spacing.sm),
+            ) {
+                when (action) {
+                    is JumpMarkingAction.Mark -> {
+                        val eventHint = stringResource(action.hintResource)
+                        val activeState = listOfNotNull(contextText, eventHint).joinToString(". ")
+                        contextText?.let {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         Text(
-                            it,
-                            style = MaterialTheme.typography.labelSmall,
+                            eventHint,
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .padding(bottom = com.openjump.app.ui.theme.Spacing.xs)
+                                .semantics {
+                                    stateDescription = activeState
+                                    liveRegion = LiveRegionMode.Polite
+                                },
                         )
+                        Button(
+                            onClick = { onMark(action.event) },
+                            enabled = action.enabled,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                        ) {
+                            Text(
+                                stringResource(
+                                    R.string.selector_mark_event,
+                                    stringResource(action.event.titleResource()).lowercase(locale),
+                                ),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            )
+                        }
                     }
-                    Text(
-                        eventHint,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier
-                            .padding(bottom = 4.dp)
-                            .semantics {
-                                stateDescription = activeState
-                                liveRegion = LiveRegionMode.Polite
-                            },
-                    )
-                    Button(
-                        onClick = { onMark(action.event) },
-                        enabled = action.enabled,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    ) {
-                        Text(
-                            stringResource(
-                                R.string.selector_mark_event,
-                                stringResource(action.event.titleResource()).lowercase(),
-                            ),
-                        )
-                    }
-                }
 
-                is JumpMarkingAction.Compute -> {
-                    action.issue?.let { issue ->
-                        Text(
-                            text = stringResource(
+                    is JumpMarkingAction.Compute -> {
+                        val issueText = action.issue?.let { issue ->
+                            stringResource(
                                 when (issue) {
                                     MeasurementValidationIssue.MISSING_EVENTS -> R.string.selector_issue_missing_events
                                     MeasurementValidationIssue.EVENT_ORDER -> R.string.selector_issue_event_order
                                     MeasurementValidationIssue.SETUP -> R.string.selector_issue_invalid_setup
                                     else -> R.string.selector_issue_invalid_setup
                                 },
-                            ),
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(bottom = 4.dp),
-                        )
-                    }
-                    Button(
-                        onClick = onCompute,
-                        enabled = action.enabled,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        contentPadding = PaddingValues(vertical = 10.dp),
-                    ) {
-                        val baseLabel = stringResource(
-                            seriesPresentation.computeResource,
-                            *seriesPresentation.computeArgs.toTypedArray(),
-                        )
-                        val buttonLabel = if (action.enabled && !previewLabel.isNullOrBlank()) {
-                            "$baseLabel · $previewLabel"
-                        } else {
-                            baseLabel
+                            )
                         }
-                        Text(buttonLabel)
+                        val cleanPreview = previewLabel?.trimStart('~')?.takeIf { action.enabled && it.isNotBlank() }
+                        val helperText = issueText ?: cleanPreview
+                        if (helperText != null) {
+                            Text(
+                                text = helperText,
+                                color = if (issueText != null) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFeatureSettings = "tnum",
+                                    fontWeight = if (issueText == null) {
+                                        androidx.compose.ui.text.font.FontWeight.SemiBold
+                                    } else {
+                                        androidx.compose.ui.text.font.FontWeight.Normal
+                                    },
+                                ),
+                                modifier = Modifier.padding(bottom = com.openjump.app.ui.theme.Spacing.xs),
+                            )
+                        }
+                        Button(
+                            onClick = onCompute,
+                            enabled = action.enabled,
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                            contentPadding = PaddingValues(vertical = com.openjump.app.ui.theme.Spacing.sm),
+                        ) {
+                            Text(
+                                stringResource(
+                                    seriesPresentation.computeResource,
+                                    *seriesPresentation.computeArgs.toTypedArray(),
+                                ),
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            )
+                        }
                     }
-                }
 
-                JumpMarkingAction.Hidden -> Unit
+                    JumpMarkingAction.Hidden -> Unit
+                }
             }
         }
     }

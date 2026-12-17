@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -195,5 +196,105 @@ class CameraViewfinderHudInstrumentedTest {
         compose.onNodeWithContentDescription(text(R.string.camera_preparing))
             .assertIsNotEnabled().assertHeightIsAtLeast(48.dp).performClick()
         assertEquals(0, clicks)
+    }
+
+    @Test fun hintButtonsAreDiscoverableWithAccessibleTargets() {
+        var tipsClicked = false
+        compose.setContent {
+            OpenJumpTheme { CameraHintButton(onClick = { tipsClicked = true }) }
+        }
+        compose.onNodeWithContentDescription(text(R.string.camera_capture_tips))
+            .assertHasClickAction().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).performClick()
+        assertTrue(tipsClicked)
+
+        var guideClicked = false
+        compose.setContent {
+            OpenJumpTheme {
+                CameraHintButton(onClick = { guideClicked = true }, descriptionRes = R.string.jump_recording_guide_open)
+            }
+        }
+        compose.onNodeWithContentDescription(text(R.string.jump_recording_guide_open))
+            .assertHasClickAction().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).performClick()
+        assertTrue(guideClicked)
+    }
+
+    @Test fun quickFpsShowsResolvedAutoAndDisablesRuntimeUnavailableProfile() {
+        var selection: Int? = null
+        compose.setContent {
+            OpenJumpTheme {
+                CameraQuickFpsSelector(
+                    selectedFps = CameraSettings.AUTO,
+                    activeFps = 30,
+                    availableFps = listOf(120, 60),
+                    unavailableFps = setOf(120),
+                    onSelect = { selection = it },
+                )
+            }
+        }
+        compose.onNodeWithText(
+            compose.activity.getString(R.string.camera_fps_quick_auto, text(R.string.camera_fps_auto), 30),
+        ).performClick()
+        compose.onNodeWithText(compose.activity.getString(R.string.camera_fps_unavailable_chip, "120"))
+            .assertIsDisplayed().assertIsNotEnabled()
+        compose.onNodeWithText(compose.activity.getString(R.string.camera_fps_quick_fixed, 60)).performClick()
+        assertEquals(60, selection)
+    }
+
+    @Test fun informationGateAllowsToggleInErrorStateAndHidesDuringRecording() {
+        fun renderGate(state: JumpCameraState) {
+            compose.setContent {
+                OpenJumpTheme {
+                    var information by rememberCameraInformationVisibility()
+                    if (state == JumpCameraState.RECORDING || state == JumpCameraState.STARTING || state == JumpCameraState.FINALIZING) {
+                        information = false
+                    }
+                    val hud = CameraHudPolicy.forState(state)
+                    CameraViewfinderHud(
+                        showControls = hud.showFps,
+                        onBack = {},
+                        onInformation = { information = !information },
+                        informationDescriptionRes = R.string.camera_capture_tips,
+                        informationExpanded = information,
+                        controls = { includeInformation ->
+                            CameraCaptureControlsGroup(
+                                selectedFps = CameraSettings.AUTO, activeFps = 30,
+                                fpsChoices = listOf(120, 60), previewUnavailableFps = emptySet(),
+                                scopedUnavailableFps = emptySet(),
+                                selectedResolution = CameraResolutionPreference.AUTO,
+                                isResolutionEnabled = { true }, activeProfile = null,
+                                onFpsSelect = {}, onResolutionSelect = {},
+                                onHintClick = { information = !information },
+                                hintDescriptionRes = R.string.camera_capture_tips,
+                                includeInformationButton = includeInformation,
+                                informationExpanded = information,
+                            )
+                        },
+                        information = if (shouldShowCameraInformation(information, true, state)) ({
+                            CameraHintOverlay(
+                                guidance = text(R.string.camera_capture_vertical),
+                                progress = null, warnings = emptyList(),
+                                onDismiss = { information = false },
+                            )
+                        }) else null,
+                        record = null, status = null, blockingError = null,
+                    )
+                }
+            }
+            compose.waitForIdle()
+        }
+
+        renderGate(JumpCameraState.ERROR)
+        val toggle = compose.onNodeWithContentDescription(text(R.string.camera_capture_tips))
+        toggle.assertIsOff().performClick().assertIsOn()
+        compose.onNodeWithTag("camera-information-panel").assertExists()
+        toggle.performClick().assertIsOff()
+        compose.onAllNodesWithTag("camera-information-panel").assertCountEquals(0)
+        toggle.performClick()
+        compose.onNodeWithContentDescription(text(R.string.video_source_close)).performClick()
+        toggle.assertIsOff()
+
+        renderGate(JumpCameraState.RECORDING)
+        compose.onNodeWithContentDescription(text(R.string.camera_capture_tips)).assertDoesNotExist()
+        compose.onAllNodesWithTag("camera-information-panel").assertCountEquals(0)
     }
 }

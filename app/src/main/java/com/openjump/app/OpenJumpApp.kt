@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.core.content.FileProvider
 import com.openjump.app.data.AngleRepository
 import com.openjump.app.data.AthleteRepository
+import com.openjump.app.data.DatabaseMaintenance
 import com.openjump.app.data.EncoderRepository
 import com.openjump.app.data.FvpRepository
 import com.openjump.app.data.JumpDatabase
@@ -16,6 +17,7 @@ import com.openjump.app.data.angles.AngleImageReadResult
 import com.openjump.app.data.angles.AngleMediaCoordination
 import com.openjump.app.data.angles.AngleV2DeleteOwnership
 import com.openjump.app.data.angles.AngleV2DeleteRepository
+import com.openjump.app.data.angles.AngleV2OrphanImageReclaimer
 import com.openjump.app.data.angles.AngleV2SaveRepository
 import com.openjump.app.data.angles.PrivateAngleImageStore
 import com.openjump.app.data.export.DataExportRepository
@@ -97,21 +99,65 @@ open class OpenJumpApp : Application() {
         withContext(Dispatchers.IO) {
             AppSession.reset()
             requestVideoUriReconciliation()
+            runCatching { angleV2OrphanImageReclaimer.reclaimOrphans() }
+            compactDatabaseAfterBulkMutation()
             selectedAthleteStore.resolve(athleteRepository)
         }
     }
+
+    suspend fun compactDatabaseAfterBulkMutation() {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                DatabaseMaintenance.compactAfterBulkMutation(database.openHelper.writableDatabase)
+            }
+        }
+    }
+
+    private val grantReconcileRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val grantReconcilePending = java.util.concurrent.atomic.AtomicBoolean(false)
 
     suspend fun reconcileVideoUriGrants() = withContext(Dispatchers.IO) {
         videoUriGrantReconciler.reconcile()
     }
 
+    /**
+     * Single-flight coalescing grant sweep: collapses rapid bursts of AppSession transitions
+     * into at most one active sweep plus one trailing sweep instead of queueing N full-table scans.
+     */
     fun requestVideoUriReconciliation() {
-        grantCleanupScope.launch { videoUriGrantReconciler.reconcile() }
+        grantReconcilePending.set(true)
+        if (!grantReconcileRunning.compareAndSet(false, true)) return
+        grantCleanupScope.launch {
+            try {
+                while (grantReconcilePending.getAndSet(false)) {
+                    videoUriGrantReconciler.reconcile()
+                }
+            } finally {
+                grantReconcileRunning.set(false)
+                if (grantReconcilePending.get()) {
+                    requestVideoUriReconciliation()
+                }
+            }
+        }
     }
 
     val repository: JumpRepository by lazy { JumpRepository(database.jumpDao(), ::reconcileVideoUriGrants) }
-    val encoderRepository: EncoderRepository by lazy { EncoderRepository(database.encoderDao(), ::reconcileVideoUriGrants) }
-    val athleteRepository: AthleteRepository by lazy { AthleteRepository(database.athleteDao(), ::reconcileVideoUriGrants) }
+    val encoderRepository: EncoderRepository by lazy {
+        EncoderRepository(database.encoderDao()) {
+            reconcileVideoUriGrants()
+            compactDatabaseAfterBulkMutation()
+        }
+    }
+    val athleteRepository: AthleteRepository by lazy {
+        AthleteRepository(
+            dao = database.athleteDao(),
+            onSuccessfulDelete = {
+                reconcileVideoUriGrants()
+                runCatching { angleV2OrphanImageReclaimer.reclaimOrphans() }
+                compactDatabaseAfterBulkMutation()
+            },
+        )
+    }
     val groupRepository: com.openjump.app.data.GroupRepository by lazy { com.openjump.app.data.GroupRepository(database.groupDao()) }
     /** Angle analyses are transactional over the shared database, like [repository] and [encoderRepository]. */
     val angleRepository: AngleRepository by lazy { AngleRepository(database) }
@@ -125,6 +171,14 @@ open class OpenJumpApp : Application() {
      */
     private val angleImageStore: PrivateAngleImageStore by lazy {
         PrivateAngleImageStore(rootDirectory = filesDir, fileIo = AndroidAngleImageFileIo())
+    }
+
+    private val angleV2OrphanImageReclaimer: AngleV2OrphanImageReclaimer by lazy {
+        AngleV2OrphanImageReclaimer(
+            dao = database.angleAnalysisV2Dao(),
+            imageStore = angleImageStore,
+            coordinationMutex = AngleMediaCoordination.mutex,
+        )
     }
 
     /**
@@ -142,7 +196,7 @@ open class OpenJumpApp : Application() {
         imageKey: String,
         integrity: AngleImageIntegrity,
     ): AngleImageReadResult<ByteArray> =
-        angleImageStore.readVerified(imageKey, integrity) { input -> input.readBytes() }
+        angleImageStore.readVerifiedBytes(imageKey, integrity)
 
     /**
      * Raiz del directorio de comparticion de fotogramas ya verificados.
@@ -309,6 +363,9 @@ open class OpenJumpApp : Application() {
 
     val experienceModeStore: ExperienceModeStore by lazy { ExperienceModeStore(this) }
     val displayPreferencesStore: DisplayPreferencesStore by lazy { DisplayPreferencesStore(this) }
+
+    internal val mobilityEvaluationStore get() = database.mobilityDao()
+    internal val angleAnalysisV2Dao get() = database.angleAnalysisV2Dao()
 }
 
 /**

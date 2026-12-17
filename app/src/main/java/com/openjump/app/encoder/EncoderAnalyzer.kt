@@ -151,6 +151,7 @@ object EncoderAnalyzer {
                 concentric,
                 samples,
                 timeline.medianDeltaUs,
+                timeline.effectiveFps,
                 config,
                 unrecoveredMissing,
                 maximumBridgedMissingFrames,
@@ -181,6 +182,7 @@ object EncoderAnalyzer {
         concentric: MovementPhase,
         samples: List<EncoderSample>,
         medianDeltaUs: Long?,
+        knownEffectiveFps: Double?,
         config: EncoderAnalysisConfig,
         unrecoveredMissing: Set<Int>,
         maximumBridgedMissingFrames: Int,
@@ -315,7 +317,7 @@ object EncoderAnalyzer {
         val eccentricStart = samples[eccentric.startSample].verticalPositionM
         val eccentricEnd = samples[eccentric.endSample].verticalPositionM
         val mcv = if (concentricTime > 0.0 && concentricStart != null && concentricEnd != null) {
-            (concentricEnd - concentricStart) / concentricTime
+            ((concentricEnd - concentricStart) / concentricTime).takeIf { it.isFinite() && it > 0.0 }
         } else null
         val mev = if (eccentricTime > 0.0 && eccentricStart != null && eccentricEnd != null) {
             (eccentricEnd - eccentricStart) / eccentricTime
@@ -325,7 +327,7 @@ object EncoderAnalyzer {
         val rom = if (positions.isNotEmpty()) positions.max() - positions.min() else null
         val peak = samples.subList(concentric.startSample, concentric.endSample + 1)
             .mapNotNull { it.verticalVelocityMps }.maxOrNull()
-        val fps = effectiveFps(samples)
+        val fps = knownEffectiveFps ?: effectiveFps(samples)
         val peakValidity = when {
             quality == RepetitionQuality.INVALID || peak == null -> MetricValidity.INVALID
             fps != null && fps >= 119.5 -> MetricValidity.VALID

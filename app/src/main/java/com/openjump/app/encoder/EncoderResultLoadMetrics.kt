@@ -17,6 +17,8 @@ data class EncoderResultDerivedMetrics(
     /** Distinct loads that actually fed the Load–Velocity profile (0 when unavailable). */
     val lvpLoadCount: Int = 0,
     val lvpWarnings: Set<LvpWarning> = emptySet(),
+    /** Resolved positive athlete body weight in kg used for PULL_UP effective mass, or null when unknown. */
+    val bodyWeightKg: Double? = null,
 ) {
     val hasPower: Boolean get() = power != null
     val hasEstimate: Boolean get() = estimated1RmKg != null
@@ -98,9 +100,10 @@ object EncoderResultLoadMetrics {
         sessionId: Long? = null,
         dateTime: Long = 0L,
     ): EncoderResultDerivedMetrics {
-        if (analysis == null || !isValidLoad(loadKg)) return EncoderResultDerivedMetrics()
+        val resolvedBodyWeight = bodyWeightKg?.takeIf { it.isFinite() && it > 0.0 }
+        if (analysis == null || !isValidLoad(loadKg)) return EncoderResultDerivedMetrics(bodyWeightKg = resolvedBodyWeight)
         val bestMcv = analysis.bestMcv?.takeIf { it.isFinite() && it > 0.0 }
-            ?: return EncoderResultDerivedMetrics()
+            ?: return EncoderResultDerivedMetrics(bodyWeightKg = resolvedBodyWeight)
         val exercise = analysis.setup.exercise
         val power = power(analysis, loadKg, bodyWeightKg)
         val points = LoadVelocityProfileEngine.aggregateByLoad(
@@ -120,10 +123,12 @@ object EncoderResultLoadMetrics {
                 estimated1RmKg = profile.estimatedExternal1RmKg.takeIf { it.isFinite() && it > 0.0 },
                 lvpLoadCount = profile.points.size,
                 lvpWarnings = profile.warnings,
+                bodyWeightKg = resolvedBodyWeight,
             )
             is LvpComputationResult.Unavailable -> EncoderResultDerivedMetrics(
                 power = power,
                 lvpLoadCount = profile.points.size,
+                bodyWeightKg = resolvedBodyWeight,
             )
         }
     }

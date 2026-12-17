@@ -19,7 +19,9 @@ import androidx.room.PrimaryKey
     indices = [
         Index(value = ["sessionKey"], unique = true),
         Index(value = ["athleteId", "dateTime", "id"]),
+        Index(value = ["athleteId", "protocolId", "dateTime", "id"]),
         Index(value = ["testingSessionId", "dateTime", "id"]),
+        Index(value = ["testingSessionId", "athleteId"]),
         Index(value = ["dateTime", "id"]),
     ],
 )
@@ -49,8 +51,8 @@ data class AssessmentEntity(
         ),
     ],
     indices = [
-        Index("assessmentId"),
         Index(value = ["assessmentId", "ordinal"], unique = true),
+        Index(value = ["videoUri"]),
     ],
 )
 data class AttemptEntity(
@@ -76,7 +78,6 @@ data class AttemptEntity(
             onDelete = ForeignKey.CASCADE,
         ),
     ],
-    indices = [Index("attemptId")],
 )
 data class AttemptEventEntity(
     val attemptId: Long,
@@ -99,7 +100,6 @@ data class AttemptEventEntity(
             onDelete = ForeignKey.CASCADE,
         ),
     ],
-    indices = [Index("attemptId")],
 )
 data class AttemptMetricEntity(
     val attemptId: Long,
@@ -142,7 +142,6 @@ data class AttemptCalibrationEntity(
             onDelete = ForeignKey.CASCADE,
         ),
     ],
-    indices = [Index("attemptId")],
 )
 data class AttemptSpatialMarkEntity(
     val attemptId: Long,
@@ -210,4 +209,5 @@ data class RecentMeasurement(
     val primaryMetricUnit: String,
     val side: String?,
     val hasNotes: Boolean = false,
+    val hasVideo: Boolean = false,
 )

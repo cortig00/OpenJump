@@ -36,6 +36,13 @@ class AngleSavedDetailTest {
     // --- proyección de la raíz --------------------------------------------------------------------
 
     @Test
+    fun `frame display number is one-based`() {
+        assertEquals(1, angleSavedFrameDisplayNumber(0))
+        assertEquals(43, angleSavedFrameDisplayNumber(42))
+        assertEquals(121, angleSavedFrameDisplayNumber(120))
+    }
+
+    @Test
     fun `a missing snapshot is reported as missing and never as empty content`() {
         assertEquals(AngleSavedDetailState.Missing, angleSavedDetailState(null))
     }

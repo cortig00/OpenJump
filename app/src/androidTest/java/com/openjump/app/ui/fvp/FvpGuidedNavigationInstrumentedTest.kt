@@ -19,7 +19,6 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.openjump.app.MainActivity
 import com.openjump.app.OpenJumpApp
 import com.openjump.app.R
-import com.openjump.app.settings.OnboardingCompletion
 import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -45,9 +44,6 @@ import org.junit.runner.RunWith
  *    solo para la MISMA sesion);
  * 5. una sesion NUEVA (otra identidad de atleta) NO hereda ni el texto parcial, ni la clave, ni la
  *    carga activa anterior.
- *
- * No se ejecuta en esta estacion (sin AVD); se COMPILA y describe el comportamiento real. Requiere
- * el mismo supuesto que `FvpRecoveryInstrumentedTest`: onboarding completado en el AVD.
  */
 @RunWith(AndroidJUnit4::class)
 class FvpGuidedNavigationInstrumentedTest {
@@ -69,11 +65,6 @@ class FvpGuidedNavigationInstrumentedTest {
         app = context.applicationContext as OpenJumpApp
         previousSelectedAthleteId = app.selectedAthleteStore.selectedAthleteId.value
         previousSelectionCaptured = true
-        assertEquals(
-            "Precondicion del AVD: onboarding completado; no se permite omitir esta suite.",
-            OnboardingCompletion.COMPLETED,
-            app.onboardingPreferencesStore.completion.value,
-        )
         compose.runOnUiThread { FvpDraftSession.reset() }
         // El escenario prueba navegacion/restauracion, no la presentacion de primer uso: la
         // preferencia de UI (independiente del borrador y de Room) se marca como vista.

@@ -18,4 +18,13 @@
     <cache-path
         name="jump_result_shares"
         path="shared-jump-cards/" />
+
+    <!--
+      Share only the CSV of stored encoder samples staged for an explicit share. Dedicated
+      directory: the rest of cacheDir and filesDir stay undeclared, and each Intent grants exactly
+      one file URI.
+    -->
+    <cache-path
+        name="encoder_sample_exports"
+        path="shared-encoder-samples/" />
 </paths>

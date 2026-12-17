@@ -4,6 +4,7 @@ import com.openjump.app.tracking.VideoPresentationGeometry
 import com.openjump.app.video.VideoFrameIndex
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.roundToLong
 
 /** Summary returned only after the encoded MP4 satisfies the compatible export contract. */
 data class VideoExportValidation(
@@ -54,14 +55,20 @@ object VideoExportValidator {
         ptsToleranceUs: Long = DEFAULT_PTS_TOLERANCE_US,
         allowEncoderResolutionFallback: Boolean = false,
         allowHdrFallback: Boolean = false,
+        playbackSpeed: Float = 1f,
     ): VideoExportValidation {
         require(expectedFrameCount > 0) { "El recorte debe contener al menos un frame." }
         require(ptsToleranceUs >= 0L)
+        require(playbackSpeed.isFinite() && playbackSpeed > 0f) {
+            "Velocidad de exportación inválida ($playbackSpeed)."
+        }
+        val timeScale = 1.0 / playbackSpeed.toDouble()
+        val effectivePtsToleranceUs = max(ptsToleranceUs, (ptsToleranceUs * max(1.0, timeScale)).roundToLong())
         require(output.frameCount == expectedFrameCount) {
             "El recorte perdió frames (${expectedFrameCount} → ${output.frameCount})."
         }
         val firstOutputPtsUs = output.frameTimesUs.first()
-        require(abs(firstOutputPtsUs) <= ptsToleranceUs) {
+        require(abs(firstOutputPtsUs) <= effectivePtsToleranceUs) {
             "El recorte no arranca en el origen temporal (${firstOutputPtsUs} µs)."
         }
         return validate(
@@ -70,6 +77,7 @@ object VideoExportValidator {
             ptsToleranceUs = ptsToleranceUs,
             allowEncoderResolutionFallback = allowEncoderResolutionFallback,
             allowHdrFallback = allowHdrFallback,
+            playbackSpeed = playbackSpeed,
         )
     }
 
@@ -79,8 +87,14 @@ object VideoExportValidator {
         ptsToleranceUs: Long = DEFAULT_PTS_TOLERANCE_US,
         allowEncoderResolutionFallback: Boolean = false,
         allowHdrFallback: Boolean = false,
+        playbackSpeed: Float = 1f,
     ): VideoExportValidation {
         require(ptsToleranceUs >= 0L)
+        require(playbackSpeed.isFinite() && playbackSpeed > 0f) {
+            "Velocidad de exportación inválida ($playbackSpeed)."
+        }
+        val timeScale = 1.0 / playbackSpeed.toDouble()
+        val effectivePtsToleranceUs = max(ptsToleranceUs, (ptsToleranceUs * max(1.0, timeScale)).roundToLong())
         require(output.mimeType == "video/avc") {
             "La salida no usa H.264/AVC compatible (${output.mimeType ?: "codec desconocido"})."
         }
@@ -121,7 +135,8 @@ object VideoExportValidator {
             minTargetScale = if (allowEncoderResolutionFallback) MIN_FALLBACK_TARGET_SCALE else MIN_TARGET_SCALE,
         )
 
-        val medianStepUs = max(source.temporalContinuity.medianDeltaUs, output.temporalContinuity.medianDeltaUs)
+        val scaledSourceStepUs = (source.temporalContinuity.medianDeltaUs * timeScale).roundToLong()
+        val medianStepUs = max(scaledSourceStepUs, output.temporalContinuity.medianDeltaUs)
         var bestMaxDriftUs = Long.MAX_VALUE
         var bestWorstFrame = 0
         var bestSrcOffset = 0
@@ -134,9 +149,9 @@ object VideoExportValidator {
             var shiftMaxDriftUs = 0L
             var shiftWorstFrame = 0
             for (i in 0 until overlap) {
-                val srcPtsUs = source.frameTimesUs[srcOffset + i] - srcOriginUs
+                val expectedPtsUs = ((source.frameTimesUs[srcOffset + i] - srcOriginUs) * timeScale).roundToLong()
                 val outPtsUs = output.frameTimesUs[outOffset + i] - outOriginUs
-                val driftUs = abs(srcPtsUs - outPtsUs)
+                val driftUs = abs(expectedPtsUs - outPtsUs)
                 if (driftUs > shiftMaxDriftUs) {
                     shiftMaxDriftUs = driftUs
                     shiftWorstFrame = i
@@ -151,7 +166,8 @@ object VideoExportValidator {
                 var anchoredMaxDriftUs = 0L
                 var anchoredWorstFrame = 0
                 for (i in 1 until overlap) {
-                    val driftUs = abs(source.frameTimesUs[srcOffset + i] - output.frameTimesUs[outOffset + i])
+                    val expectedAnchoredUs = (source.frameTimesUs[srcOffset + i] * timeScale).roundToLong()
+                    val driftUs = abs(expectedAnchoredUs - output.frameTimesUs[outOffset + i])
                     if (driftUs > anchoredMaxDriftUs) {
                         anchoredMaxDriftUs = driftUs
                         anchoredWorstFrame = i
@@ -170,19 +186,22 @@ object VideoExportValidator {
                 bestUsedZeroAnchoredFirstFrame = shiftUsedZeroAnchor
             }
         }
-        require(bestMaxDriftUs <= ptsToleranceUs) {
+        require(bestMaxDriftUs <= effectivePtsToleranceUs) {
             "PTS desincronizado en el frame ${bestWorstFrame + 1}: $bestMaxDriftUs µs."
         }
 
-        val directDurationDriftUs = abs(source.playbackDurationUs - output.playbackDurationUs)
+        val expectedPlaybackDurationUs = (source.playbackDurationUs * timeScale).roundToLong()
+        val directDurationDriftUs = abs(expectedPlaybackDurationUs - output.playbackDurationUs)
         val alignedSourceSpanUs = if (bestUsedZeroAnchoredFirstFrame) {
-            source.frameTimesUs[bestSrcOffset + overlap - 1] + medianStepUs
+            (source.frameTimesUs[bestSrcOffset + overlap - 1] * timeScale).roundToLong() + medianStepUs
         } else {
-            (source.frameTimesUs[bestSrcOffset + overlap - 1] - source.frameTimesUs[bestSrcOffset]) + medianStepUs
+            ((source.frameTimesUs[bestSrcOffset + overlap - 1] - source.frameTimesUs[bestSrcOffset]) * timeScale).roundToLong() +
+                medianStepUs
         }
         val alignedDurationDriftUs = abs(alignedSourceSpanUs - output.playbackDurationUs)
         val sourceHasInflatedContainerDuration =
-            medianStepUs > 0L && source.durationUs > source.frameTimesUs.last() + medianStepUs * 2L
+            source.temporalContinuity.medianDeltaUs > 0L &&
+                source.durationUs > source.frameTimesUs.last() + source.temporalContinuity.medianDeltaUs * 2L
         val useAlignedDurationFallback =
             frameDiff > 0 || sourceHasInflatedContainerDuration || bestUsedZeroAnchoredFirstFrame
         val effectiveDurationDriftUs = if (useAlignedDurationFallback) {
@@ -197,7 +216,7 @@ object VideoExportValidator {
         }
         require(effectiveDurationDriftUs <= durationToleranceUs) {
             "La duración cambió $effectiveDurationDriftUs µs " +
-                "(${source.playbackDurationUs} → ${output.playbackDurationUs})."
+                "($expectedPlaybackDurationUs → ${output.playbackDurationUs})."
         }
 
         return VideoExportValidation(

@@ -403,7 +403,9 @@ class SavedEncoderResultViewModel(
                 check(withContext(Dispatchers.IO) { repository.replaceRepetitions(sessionId, corrected) })
                 // Re-read so a note/context change that landed meanwhile is not clobbered and the
                 // screen shows exactly what Room committed.
-                val latest = withContext(Dispatchers.IO) { repository.sessionById(sessionId) }
+                val latest = withContext(Dispatchers.IO) {
+                    repository.sessionByIdReusingSamples(sessionId, content.stored.analysis.samples)
+                }
                 if (latest == null) {
                     _state.value = SavedEncoderState.Missing
                 } else {

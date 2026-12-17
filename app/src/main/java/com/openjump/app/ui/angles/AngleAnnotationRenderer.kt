@@ -12,10 +12,12 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.openjump.app.angles.Angle
+import com.openjump.app.angles.AngleAutoAxis
 import com.openjump.app.angles.AngleEditorState
 import com.openjump.app.angles.AngleId
 import com.openjump.app.angles.AngleMarker
 import com.openjump.app.angles.AnglePoint
+import com.openjump.app.angles.AngleReadingFormula
 import com.openjump.app.tracking.VideoPresentationGeometry
 import com.openjump.app.ui.selector.ContentRect
 import com.openjump.app.ui.selector.VideoCoordinateMapper
@@ -486,6 +488,8 @@ internal object AngleAnnotationRenderer {
         request: AngleAnnotationRequest,
         formatLabel: (Angle, Double) -> String,
         markerLabel: (AngleMarker) -> String = { it.name },
+        readingFormula: AngleReadingFormula = AngleReadingFormula.DIRECT,
+        autoAxis: AngleAutoAxis = AngleAutoAxis.NONE,
     ): AngleAnnotationResult {
         val base = try {
             request.image.bitmap
@@ -542,7 +546,7 @@ internal object AngleAnnotationRenderer {
         }
 
         try {
-            drawPlan(context, annotated, plan, formatLabel, markerLabel)
+            drawPlan(context, annotated, plan, formatLabel, markerLabel, readingFormula, autoAxis)
         } catch (_: OutOfMemoryError) {
             annotated.recycle()
             return AngleAnnotationResult.Rejected(
@@ -562,6 +566,8 @@ internal object AngleAnnotationRenderer {
         plan: AngleAnnotationPlan,
         formatLabel: (Angle, Double) -> String,
         markerLabel: (AngleMarker) -> String,
+        readingFormula: AngleReadingFormula,
+        autoAxis: AngleAutoAxis,
     ) {
         val density = Density(plan.metrics.densityScale, plan.metrics.fontScale)
         val textMeasurer = TextMeasurer(
@@ -589,6 +595,8 @@ internal object AngleAnnotationRenderer {
                     editingAffordances = false,
                     alpha = 1f,
                     haloWidth = haloWidth,
+                    readingFormula = readingFormula,
+                    autoAxis = autoAxis,
                 )
             }
         }

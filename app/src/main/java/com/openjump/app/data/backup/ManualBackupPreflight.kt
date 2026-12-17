@@ -42,11 +42,14 @@ internal object ManualBackupPreflight {
             tables.fvpAttempts.size to BackupFvpAttempt.serializer().descriptor.elementsCount,
             tables.angleAnalyses.size to BackupAngleAnalysis.serializer().descriptor.elementsCount,
             tables.angleMarks.size to BackupAngleMark.serializer().descriptor.elementsCount,
+            // Six fields, including a nested owner (two values) and an array of readings.
+            tables.mobilityEvaluations.size to 8,
+            tables.mobilityEvaluations.sumOf { it.readings.size } to 3,
         )
         val rowCount = tableRowsAndFields.sumOf { it.first.toLong() }
         require(rowCount <= limits.maxArrayItems) { "Manual backup is too large (too many rows)" }
         // Root object + header/table values, then each table-row object and its fixed fields.
-        val jsonValues = 28L + tableRowsAndFields.sumOf { (rows, fields) -> rows.toLong() * (fields + 1L) }
+        val jsonValues = 29L + tableRowsAndFields.sumOf { (rows, fields) -> rows.toLong() * (fields + 1L) }
         require(jsonValues <= limits.maxJsonValues) { "Manual backup is too large (too much structure)" }
         val strings = StringBudget(limits)
         strings.add(document.contract)
@@ -67,6 +70,10 @@ internal object ManualBackupPreflight {
         tables.fvpAttempts.forEach { strings.add(it.method, it.sourceProtocolId, it.exclusionReason, it.notes, it.reuseConfirmationVersion, it.timeMapping, it.timeMappingEvidenceKey) }
         tables.angleAnalyses.forEach { strings.add(it.sessionKey) }
         tables.angleMarks.forEach { strings.add(it.name) }
+        tables.mobilityEvaluations.forEach { evaluation ->
+            strings.add(evaluation.id, evaluation.notes)
+            evaluation.readings.forEach { strings.add(it.test.name) }
+        }
     }
 
     private class StringBudget(private val limits: ManualBackupPreflightLimits) {

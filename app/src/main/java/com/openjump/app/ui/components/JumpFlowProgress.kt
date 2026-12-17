@@ -7,9 +7,9 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -24,10 +24,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
@@ -90,7 +92,7 @@ fun OpenJumpFlowProgress(
             .fillMaxWidth()
             .semantics { contentDescription = progressDescription },
         shape = ShapeTokens.medium,
-        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val useTwoLabelLines = maxWidth < 320.dp || fontScale > 1.15f
@@ -119,7 +121,7 @@ private fun ConnectedStepTimeline(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(trackHeight)
+            .heightIn(min = trackHeight)
             .padding(horizontal = Spacing.xs, vertical = Spacing.xs),
     ) {
         Canvas(
@@ -150,7 +152,7 @@ private fun ConnectedStepTimeline(
             }
         }
 
-        Row(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxWidth()) {
             labels.forEachIndexed { index, label ->
                 FlowStep(
                     stepIndex = index,
@@ -192,7 +194,7 @@ private fun FlowStep(
     }
 
     Column(
-        modifier = modifier.semantics { contentDescription = stepDescription },
+        modifier = modifier.clearAndSetSemantics { contentDescription = stepDescription },
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         StepNode(
@@ -208,6 +210,7 @@ private fun FlowStep(
             fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
             textAlign = TextAlign.Center,
             maxLines = if (allowTwoLabelLines) 2 else 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

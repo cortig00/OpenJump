@@ -1,110 +1,129 @@
 package com.openjump.app.ui.onboarding
 
+import android.animation.ValueAnimator
 import androidx.activity.compose.BackHandler
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.ime
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.openjump.app.OpenJumpApp
 import com.openjump.app.R
 import com.openjump.app.data.AthleteEntity
+import com.openjump.app.data.DEFAULT_ATHLETE_NAME
+import com.openjump.app.protocol.ProtocolId
 import com.openjump.app.settings.DisplayPreferences
 import com.openjump.app.settings.ExperienceMode
-import com.openjump.app.settings.ThemeMode
-import com.openjump.app.settings.UnitProfile
+import com.openjump.app.settings.DisplayPreferencesStore
+import com.openjump.app.settings.UnitPreset
+import com.openjump.app.ui.angles.AngleGuideIllustration
 import com.openjump.app.ui.components.AthleteAvatar
 import com.openjump.app.ui.components.AthleteAvatarPickerDialog
 import com.openjump.app.ui.components.AthleteSelector
 import com.openjump.app.ui.components.OpenJumpTopAppBar
+import com.openjump.app.ui.components.currentGuideModel
+import com.openjump.app.ui.currentAppLocale
+import com.openjump.app.ui.encoder.EncoderIllustration
+import com.openjump.app.ui.jumps.JumpWelcomeIllustration
+import com.openjump.app.ui.settings.CustomUnitsSheet
+import com.openjump.app.ui.settings.SportsPreview
+import com.openjump.app.ui.settings.ThemeChoices
+import com.openjump.app.ui.settings.UnitPresetChoices
 import com.openjump.app.ui.theme.OpenJumpTheme
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
-import androidx.compose.material3.Surface
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.KeyboardActions
 import kotlinx.coroutines.launch
 
-/** First-run and replay onboarding destinations. */
-enum class OnboardingExitDestination { HOME, JUMPS, ANGLES, ENCODER, DEMO_JUMP }
+private enum class Step { WELCOME, PROFILE, BASICS }
 
-private enum class OnboardingStep(val position: Int) {
-    WELCOME(1), MODE(2), ATHLETE(3), BASICS(4), FINISH(5);
-
-    fun previous(): OnboardingStep = when (this) {
-        WELCOME -> WELCOME
-        MODE -> WELCOME
-        ATHLETE -> MODE
-        BASICS -> ATHLETE
-        FINISH -> BASICS
-    }
-}
-
-/**
- * Standalone onboarding UI. Callers own navigation; all selections are persisted as made,
- * while athlete changes are saved and selected before this flow can advance.
- */
 @Composable
-fun OnboardingScreen(
+internal fun OnboardingScreen(
     app: OpenJumpApp,
     activeAthletes: List<AthleteEntity>,
     athletesLoading: Boolean,
     selectedAthleteId: Long?,
-    onExit: (OnboardingExitDestination) -> Unit,
-    onSkip: () -> Unit,
-    onBack: (() -> Unit)? = null,
+    replay: Boolean = false,
+    onClose: () -> Unit,
 ) {
-    // Preserve in-progress wizard state across configuration changes (e.g. rotation/font scaling).
-    var step by rememberSaveable { mutableStateOf(OnboardingStep.WELCOME) }
+    val store = app.onboardingPreferencesStore
+    var step by rememberSaveable {
+        mutableStateOf(if (replay) Step.WELCOME else Step.entries.getOrNull(store.progress) ?: Step.WELCOME)
+    }
+    fun goTo(next: Step) {
+        step = next
+        if (!replay) store.progress = next.ordinal
+    }
     var athleteName by rememberSaveable { mutableStateOf("") }
     var avatarKey by rememberSaveable { mutableStateOf<String?>(null) }
     var targetAthleteId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -118,24 +137,28 @@ fun OnboardingScreen(
     val mode by app.experienceModeStore.mode.collectAsStateWithLifecycle()
     val displayPreferences by app.displayPreferencesStore.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    val haptics = LocalHapticFeedback.current
+    // Hide only the bootstrap name. A blank prompt must never rename another profile.
+    val defaultProfile = activeAthletes.singleOrNull()?.takeIf { it.displayName == DEFAULT_ATHLETE_NAME }
+    val canUseDefault = activeAthletes.isEmpty() || (defaultProfile != null && targetAthleteId == defaultProfile.id)
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    val stepScroll = key(step) { rememberScrollState() }
     LaunchedEffect(step, athletesLoading, activeAthletes, selectedAthleteId) {
-        if (step == OnboardingStep.ATHLETE && !athletesLoading && !initializedProfile) {
+        if (step == Step.PROFILE && !athletesLoading && !initializedProfile) {
             val target = activeAthletes.firstOrNull { it.id == selectedAthleteId && it.archivedAt == null }
                 ?: activeAthletes.singleOrNull()
             targetAthleteId = target?.id
-            athleteName = target?.displayName.orEmpty()
+            athleteName = target?.takeUnless { it.id == defaultProfile?.id }?.displayName.orEmpty()
             avatarKey = target?.avatarKey
             initializedProfile = true
         }
     }
 
-    fun back() {
-        if (step == OnboardingStep.WELCOME) onBack?.invoke() else step = step.previous()
-    }
 
-    BackHandler(enabled = step != OnboardingStep.WELCOME || onBack != null) { back() }
+    fun back() {
+        if (savingAthlete) return
+        if (step == Step.WELCOME) onClose() else goTo(Step.entries[step.ordinal - 1])
+    }
+    BackHandler(enabled = replay || step != Step.WELCOME) { back() }
 
     fun selectProfile(athlete: AthleteEntity) {
         targetAthleteId = athlete.id
@@ -147,7 +170,8 @@ fun OnboardingScreen(
     }
 
     fun saveAthleteAndContinue() {
-        val cleanName = athleteName.trim()
+        if (savingAthlete || athletesLoading || !initializedProfile) return
+        val cleanName = athleteName.trim().ifEmpty { if (canUseDefault) DEFAULT_ATHLETE_NAME else "" }
         if (cleanName.isEmpty()) {
             nameError = true
             return
@@ -162,7 +186,8 @@ fun OnboardingScreen(
                 val athleteId = if (priorId != null) {
                     val existing = repository.activeById(priorId)
                         ?: throw IllegalStateException("The selected athlete is no longer active.")
-                    if (!repository.update(existing.copy(displayName = cleanName, avatarKey = avatarKey))) {
+                    val edited = existing.copy(displayName = cleanName, avatarKey = avatarKey)
+                    if (edited != existing && !repository.update(edited)) {
                         throw IllegalStateException("The athlete profile could not be updated.")
                     }
                     existing.id
@@ -186,7 +211,7 @@ fun OnboardingScreen(
                 }
                 targetAthleteId = athleteId
                 createdAthleteId = null
-                step = OnboardingStep.BASICS
+                goTo(Step.BASICS)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -199,11 +224,14 @@ fun OnboardingScreen(
 
     if (showAvatarPicker) {
         AthleteAvatarPickerDialog(
-            displayName = athleteName,
+            displayName = athleteName.ifBlank { if (canUseDefault) DEFAULT_ATHLETE_NAME else "" },
             selectedKey = avatarKey,
             onDismiss = { showAvatarPicker = false },
             onConfirm = {
-                avatarKey = it
+                if (avatarKey != it) {
+                    avatarKey = it
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
                 showAvatarPicker = false
             },
         )
@@ -214,188 +242,297 @@ fun OnboardingScreen(
             OpenJumpTopAppBar(
                 title = stringResource(R.string.app_name),
                 showBrandLogo = true,
-                onNavigationClick = if (step == OnboardingStep.WELCOME && onBack != null) ::back else null,
+                onNavigationClick = null,
                 navigationContentDescription = stringResource(R.string.common_back),
                 actions = {
-                    if (step != OnboardingStep.FINISH) {
-                        TextButton(
-                            onClick = onSkip,
-                            enabled = !athletesLoading && !savingAthlete,
-                            modifier = Modifier.heightIn(min = 48.dp).testTag("onboarding-skip"),
-                        ) { Text(stringResource(R.string.onboarding_skip)) }
-                    }
+                    TextButton(
+                        onClick = onClose,
+                        enabled = !savingAthlete,
+                        modifier = Modifier.testTag("onboarding-skip"),
+                    ) { Text(stringResource(if (replay) R.string.video_source_close else R.string.onboarding_skip)) }
                 },
             )
         },
-    ) { contentPadding ->
+    ) { padding ->
         Column(
-            modifier = Modifier.fillMaxSize().padding(contentPadding),
+            modifier = Modifier.fillMaxSize().padding(padding),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Box(
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentAlignment = Alignment.TopCenter,
-            ) {
+            val content = Modifier.widthIn(max = 600.dp).fillMaxWidth().padding(horizontal = Spacing.screenHorizontal)
+            if (!imeVisible) {
+                Row(
+                    modifier = content.padding(vertical = Spacing.md),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Step.entries.forEach { item ->
+                        Surface(
+                            modifier = Modifier.weight(1f).height(5.dp),
+                            shape = ShapeTokens.full,
+                            color = if (item <= step) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ) {}
+                    }
+                    Text(
+                        stringResource(R.string.onboarding_step, step.ordinal + 1, Step.entries.size),
+                        style = OpenJumpTypes.Label,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+            Crossfade(
+                targetState = step,
+                modifier = Modifier.weight(1f).widthIn(max = 600.dp).fillMaxWidth(),
+                animationSpec = tween(180),
+                label = "welcome-page",
+            ) { page ->
                 Column(
-                    modifier = Modifier.fillMaxWidth().widthIn(max = 640.dp)
-                        .verticalScroll(stepScroll)
-                        .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.lg),
+                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                        .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
                     verticalArrangement = Arrangement.spacedBy(Spacing.lg),
                 ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                        Text(
-                            stringResource(R.string.onboarding_step, step.position, OnboardingStep.entries.size),
-                            style = OpenJumpTypes.Label,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
-                        ) {
-                            repeat(OnboardingStep.entries.size) { index ->
-                                Surface(
-                                    modifier = Modifier.weight(1f).height(4.dp),
-                                    shape = ShapeTokens.full,
-                                    color = if (index < step.position) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.surfaceContainerHigh,
-                                ) {}
-                            }
+                    when (page) {
+                        Step.WELCOME -> WelcomeStep()
+                        Step.PROFILE -> {
+                            AthleteStep(
+                                mode = mode,
+                                canUseDefault = canUseDefault,
+                                athletes = activeAthletes,
+                                athletesLoading = athletesLoading || !initializedProfile,
+                                selectedAthleteId = targetAthleteId ?: selectedAthleteId,
+                                name = athleteName,
+                                avatarKey = avatarKey,
+                                nameError = nameError,
+                                profileError = profileError,
+                                saving = savingAthlete,
+                                onAthleteSelected = { id -> activeAthletes.firstOrNull { it.id == id }?.let(::selectProfile) },
+                                onNameChanged = { athleteName = it; nameError = false; profileError = false },
+                                onChooseAvatar = { showAvatarPicker = true },
+                                onDone = ::saveAthleteAndContinue,
+                            )
+                            ModeStep(mode, app.experienceModeStore::set)
                         }
-                    }
-                    when (step) {
-                        OnboardingStep.WELCOME -> WelcomeStep()
-                        OnboardingStep.MODE -> ModeStep(
-                            selected = mode,
-                            onSelected = app.experienceModeStore::set,
-                        )
-                        OnboardingStep.ATHLETE -> AthleteStep(
-                            athletes = activeAthletes,
-                            athletesLoading = athletesLoading,
-                            selectedAthleteId = targetAthleteId ?: selectedAthleteId,
-                            name = athleteName,
-                            avatarKey = avatarKey,
-                            nameError = nameError,
-                            profileError = profileError,
-                            saving = savingAthlete,
-                            onAthleteSelected = { id -> activeAthletes.firstOrNull { it.id == id }?.let(::selectProfile) },
-                            onNameChanged = { athleteName = it; nameError = false; profileError = false },
-                            onChooseAvatar = { showAvatarPicker = true },
-                        )
-                        OnboardingStep.BASICS -> BasicsStep(
+                        Step.BASICS -> BasicsStep(
                             preferences = displayPreferences,
-                            onUnitsSelected = app.displayPreferencesStore::setUnitProfile,
-                            onThemeSelected = app.displayPreferencesStore::setThemeMode,
-                        )
-                        OnboardingStep.FINISH -> FinishStep(
-                            onTryDemoJump = {
-                                app.onboardingPreferencesStore.completeOnboarding()
-                                onExit(OnboardingExitDestination.DEMO_JUMP)
-                            },
-                            onJumpsSelected = {
-                                app.onboardingPreferencesStore.completeOnboarding()
-                                onExit(OnboardingExitDestination.JUMPS)
-                            },
-                            onAnglesSelected = {
-                                app.onboardingPreferencesStore.completeOnboarding()
-                                onExit(OnboardingExitDestination.ANGLES)
-                            },
-                            onEncoderSelected = {
-                                app.onboardingPreferencesStore.completeOnboarding()
-                                onExit(OnboardingExitDestination.ENCODER)
-                            },
+                            store = app.displayPreferencesStore,
                         )
                     }
                 }
             }
-
-            if (!imeVisible) Column(
-                modifier = Modifier.fillMaxWidth().widthIn(max = 640.dp)
-                    .align(Alignment.CenterHorizontally)
-                    .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.md),
-                verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+            Row(
+                modifier = content.padding(vertical = Spacing.sm),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                    verticalAlignment = Alignment.CenterVertically,
+                if (step != Step.WELCOME) {
+                    TextButton(onClick = ::back, enabled = !savingAthlete, modifier = Modifier.testTag("onboarding-previous")) {
+                        Text(stringResource(R.string.common_back))
+                    }
+                }
+                val keyboard = LocalSoftwareKeyboardController.current
+                Button(
+                    onClick = {
+                        keyboard?.hide()
+                        when (step) {
+                            Step.WELCOME -> goTo(Step.PROFILE)
+                            Step.PROFILE -> saveAthleteAndContinue()
+                            Step.BASICS -> onClose()
+                        }
+                    },
+                    enabled = step != Step.PROFILE || (!athletesLoading && initializedProfile && !savingAthlete),
+                    modifier = Modifier.weight(1f).heightIn(min = 52.dp).testTag("onboarding-next"),
                 ) {
-                    if (step != OnboardingStep.WELCOME) {
-                        TextButton(
-                            onClick = ::back,
-                            modifier = Modifier.heightIn(min = 48.dp).testTag("onboarding-previous"),
-                        ) { Text(stringResource(R.string.common_back)) }
-                    }
-                    Button(
-                        onClick = {
-                            when (step) {
-                                OnboardingStep.WELCOME -> step = OnboardingStep.MODE
-                                OnboardingStep.MODE -> step = OnboardingStep.ATHLETE
-                                OnboardingStep.ATHLETE -> saveAthleteAndContinue()
-                                OnboardingStep.BASICS -> step = OnboardingStep.FINISH
-                                OnboardingStep.FINISH -> {
-                                    app.onboardingPreferencesStore.completeOnboarding()
-                                    onExit(OnboardingExitDestination.HOME)
-                                }
-                            }
-                        },
-                        enabled = step != OnboardingStep.ATHLETE || !athletesLoading && !savingAthlete,
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("onboarding-next"),
-                    ) {
-                        Text(
-                            when {
-                                step == OnboardingStep.ATHLETE && savingAthlete -> stringResource(R.string.onboarding_saving)
-                                step == OnboardingStep.ATHLETE -> stringResource(R.string.onboarding_save_continue)
-                                step == OnboardingStep.WELCOME -> stringResource(R.string.onboarding_finish_start)
-                                else -> stringResource(R.string.onboarding_next)
-                            },
-                        )
-                    }
+                    Text(stringResource(when {
+                        savingAthlete -> R.string.onboarding_saving
+                        step == Step.BASICS -> if (replay) R.string.video_source_close else R.string.onboarding_finish_start
+                        else -> R.string.onboarding_next
+                    }))
                 }
             }
         }
     }
 }
 
+private enum class Tool(val title: Int, val body: Int, val icon: Int, val end: Float, val still: Float) {
+    JUMP(R.string.home_jumps_title, R.string.home_jumps_description, R.drawable.ic_jumps, JumpWelcomeIllustration.END_MS, JumpWelcomeIllustration.END_MS),
+    ENCODER(R.string.home_encoder_title, R.string.home_encoder_description, R.drawable.ic_encoder, 11400f, 8650f),
+    ANGLES(R.string.home_angles_title, R.string.home_angles_description, R.drawable.ic_angles, 11200f, 9600f),
+}
+
 @Composable
 private fun WelcomeStep() {
-    Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
+    var selected by rememberSaveable { mutableStateOf(Tool.JUMP) }
+    var replay by remember { mutableStateOf(0) }
+    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
         Text(stringResource(R.string.onboarding_welcome_title), style = OpenJumpTypes.ScreenTitle)
         Text(stringResource(R.string.onboarding_welcome_body), style = OpenJumpTypes.Body, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        OnboardingIllustration(R.drawable.onboarding_welcome_activities, 240.dp, 200.dp)
+    }
+    Crossfade(
+        targetState = selected,
+        modifier = Modifier.widthIn(max = 396.dp).fillMaxWidth().aspectRatio(600f / 330f).clip(ShapeTokens.large),
+        animationSpec = tween(160),
+        label = "tool-preview",
+    ) { tool ->
+        key(replay) { Preview(tool) }
+    }
+    Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+        Tool.entries.forEach { tool ->
+            ChoiceRow(
+                title = stringResource(tool.title),
+                description = stringResource(tool.body),
+                selected = tool == selected,
+                onClick = { if (selected == tool) replay++ else selected = tool },
+                icon = tool.icon,
+            )
+        }
+    }
+}
+
+@Composable
+private fun Preview(tool: Tool) {
+    val dark = OpenJumpTheme.isDark
+    val model = currentGuideModel()
+    val locale = currentAppLocale()
+    val draw: (android.graphics.Canvas, Float, Float, Float) -> Unit = remember(tool, dark, model, locale) {
+        when (tool) {
+            Tool.JUMP -> JumpWelcomeIllustration(dark, model.resolve(ProtocolId.CMJ.storageKey), locale)::draw
+            Tool.ANGLES -> AngleGuideIllustration(dark, model.resolve("angle-squat"), locale)::draw
+            Tool.ENCODER -> EncoderIllustration(dark, model = model.resolve("PLATE"))::draw
+        }
+    }
+    val time = remember(tool) { Animatable(if (ValueAnimator.areAnimatorsEnabled()) 0f else tool.still) }
+    LaunchedEffect(tool) {
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            time.animateTo(tool.end, tween((tool.end / 2.4f).toInt(), easing = LinearEasing))
+        }
+    }
+    Canvas(Modifier.fillMaxSize()) {
+        draw(drawContext.canvas.nativeCanvas, time.value, size.width, size.height)
     }
 }
 
 @Composable
 private fun ModeStep(selected: ExperienceMode, onSelected: (ExperienceMode) -> Unit) {
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
-        Text(stringResource(R.string.onboarding_mode_prompt), style = OpenJumpTypes.ScreenTitle)
-        Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-            ModeOption(ExperienceMode.PERSONAL, selected, R.string.mode_personal, R.string.onboarding_mode_personal_body, onSelected)
-            ModeOption(ExperienceMode.COACH, selected, R.string.mode_coach, R.string.onboarding_mode_coach_body, onSelected)
+        Text(stringResource(R.string.onboarding_mode_prompt), style = OpenJumpTypes.SectionTitle)
+        BoxWithConstraints(Modifier.fillMaxWidth().selectableGroup()) {
+            val stacked = maxWidth < 290.dp || LocalDensity.current.fontScale > 1.3f
+            if (stacked) {
+                Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                    ExperienceMode.entries.forEach { mode ->
+                        ModeCard(mode, selected == mode, onSelected, Modifier.fillMaxWidth())
+                    }
+                }
+            } else {
+                Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(Spacing.md)) {
+                    ExperienceMode.entries.forEach { mode ->
+                        ModeCard(mode, selected == mode, onSelected, Modifier.weight(1f).fillMaxHeight())
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun ModeOption(
-    value: ExperienceMode,
-    selected: ExperienceMode,
-    titleResource: Int,
-    bodyResource: Int,
+private fun ModeCard(
+    mode: ExperienceMode,
+    selected: Boolean,
     onSelected: (ExperienceMode) -> Unit,
+    modifier: Modifier,
 ) {
-    ChoiceRow(
-        title = stringResource(titleResource),
-        description = stringResource(bodyResource),
-        selected = value == selected,
-        onClick = { onSelected(value) },
-        icon = when (value) {
-            ExperienceMode.PERSONAL -> R.drawable.ic_home
-            ExperienceMode.COACH -> R.drawable.ic_group
-        },
-    )
+    val personal = mode == ExperienceMode.PERSONAL
+    val scheme = MaterialTheme.colorScheme
+    Surface(
+        modifier = modifier.testTag("onboarding-mode-${mode.name}"),
+        shape = ShapeTokens.large,
+        color = if (selected) scheme.primaryContainer.copy(alpha = .46f) else scheme.surfaceContainerLow,
+        border = if (selected) BorderStroke(2.dp, scheme.primary) else BorderStroke(1.dp, scheme.outlineVariant),
+    ) {
+        Box(
+            Modifier.selectable(selected = selected, role = Role.RadioButton) { onSelected(mode) }
+                .padding(Spacing.md),
+        ) {
+            if (selected) {
+                Icon(
+                    painterResource(R.drawable.ic_check),
+                    contentDescription = null,
+                    tint = scheme.onPrimary,
+                    modifier = Modifier.align(Alignment.TopEnd).size(20.dp)
+                        .background(scheme.primary, CircleShape).padding(3.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+            ) {
+                Image(
+                    painterResource(if (personal) R.drawable.avatar_frog_jump else R.drawable.avatar_frog_coach),
+                    contentDescription = null,
+                    modifier = Modifier.size(72.dp).clip(CircleShape),
+                )
+                Text(
+                    stringResource(if (personal) R.string.mode_personal else R.string.mode_coach),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    stringResource(
+                        if (personal) R.string.onboarding_mode_personal_body else R.string.onboarding_mode_coach_body,
+                    ),
+                    style = OpenJumpTypes.Secondary,
+                    color = scheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditableAvatar(name: String, avatarKey: String?, enabled: Boolean, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val changeLabel = stringResource(R.string.athlete_avatar_change)
+    val scale = remember { Animatable(if (ValueAnimator.areAnimatorsEnabled()) .86f else 1f) }
+    LaunchedEffect(avatarKey) {
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            scale.snapTo(.86f)
+            scale.animateTo(1f, spring(dampingRatio = .62f, stiffness = 360f))
+        } else {
+            scale.snapTo(1f)
+        }
+    }
+    Box(
+        modifier = Modifier.size(124.dp)
+            .graphicsLayer {
+                scaleX = scale.value
+                scaleY = scale.value
+            }
+            .clip(ShapeTokens.large)
+            .background(scheme.primaryContainer, CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = changeLabel }
+            .testTag("onboarding-avatar"),
+        contentAlignment = Alignment.Center,
+    ) {
+        AthleteAvatar(name, avatarKey, size = 112.dp)
+        Icon(
+            painterResource(R.drawable.ic_edit),
+            contentDescription = null,
+            tint = scheme.onPrimary,
+            modifier = Modifier.align(Alignment.BottomEnd).padding(5.dp)
+                .size(36.dp).background(scheme.surface, CircleShape).padding(3.dp)
+                .background(scheme.primary, CircleShape).padding(6.dp),
+        )
+    }
 }
 
 @Composable
 private fun AthleteStep(
+    mode: ExperienceMode,
+    canUseDefault: Boolean,
     athletes: List<AthleteEntity>,
     athletesLoading: Boolean,
     selectedAthleteId: Long?,
@@ -407,11 +544,26 @@ private fun AthleteStep(
     onAthleteSelected: (Long) -> Unit,
     onNameChanged: (String) -> Unit,
     onChooseAvatar: () -> Unit,
+    onDone: () -> Unit,
 ) {
     val keyboardController = LocalSoftwareKeyboardController.current
-    Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
-        Text(stringResource(R.string.onboarding_athlete_title), style = OpenJumpTypes.ScreenTitle)
-        Text(stringResource(R.string.onboarding_athlete_body), style = OpenJumpTypes.Body, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val prompt = stringResource(
+        when {
+            athletes.size > 1 -> R.string.athlete_name
+            mode == ExperienceMode.COACH -> R.string.onboarding_first_athlete
+            else -> R.string.onboarding_your_name
+        },
+    )
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(Spacing.lg),
+    ) {
+        Text(
+            stringResource(R.string.onboarding_profile_title),
+            style = OpenJumpTypes.ScreenTitle,
+            modifier = Modifier.fillMaxWidth(),
+        )
         if (athletesLoading) {
             Row(
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -429,35 +581,38 @@ private fun AthleteStep(
                 loading = false,
             )
         }
+        if (!athletesLoading) {
+            EditableAvatar(
+                name = name.ifBlank { if (canUseDefault) DEFAULT_ATHLETE_NAME else "" },
+                avatarKey = avatarKey,
+                enabled = !saving,
+                onClick = {
+                    keyboardController?.hide()
+                    onChooseAvatar()
+                },
+            )
+        }
         OutlinedTextField(
             value = name,
             onValueChange = onNameChanged,
-            modifier = Modifier.fillMaxWidth().testTag("onboarding-athlete-name"),
+            modifier = Modifier.widthIn(max = 360.dp).fillMaxWidth()
+                .semantics { contentDescription = prompt }
+                .testTag("onboarding-athlete-name"),
             enabled = !saving && !athletesLoading,
             singleLine = true,
-            label = { Text(stringResource(R.string.athlete_name)) },
+            shape = ShapeTokens.large,
+            textStyle = MaterialTheme.typography.titleMedium.copy(textAlign = TextAlign.Center),
+            placeholder = { Text(prompt, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center) },
             isError = nameError,
             supportingText = if (nameError) {
                 { Text(stringResource(R.string.onboarding_name_required)) }
             } else null,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { keyboardController?.hide() }),
+            keyboardActions = KeyboardActions(onDone = {
+                keyboardController?.hide()
+                onDone()
+            }),
         )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(Spacing.md),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            AthleteAvatar(name, avatarKey, size = 72.dp)
-            OutlinedButton(
-                onClick = onChooseAvatar,
-                modifier = Modifier.heightIn(min = 48.dp),
-                enabled = !saving,
-            ) { Text(stringResource(R.string.athlete_avatar_change)) }
-        }
-        if (!athletesLoading) {
-            OnboardingIllustration(R.drawable.onboarding_athlete, 168.dp, 144.dp)
-        }
         if (profileError) {
             Text(
                 stringResource(R.string.onboarding_profile_error),
@@ -469,109 +624,29 @@ private fun AthleteStep(
 }
 
 @Composable
-private fun BasicsStep(
-    preferences: DisplayPreferences,
-    onUnitsSelected: (UnitProfile) -> Unit,
-    onThemeSelected: (ThemeMode) -> Unit,
-) {
+private fun BasicsStep(preferences: DisplayPreferences, store: DisplayPreferencesStore) {
+    var showCustomUnits by rememberSaveable { mutableStateOf(false) }
     Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
         Text(stringResource(R.string.onboarding_basics_title), style = OpenJumpTypes.ScreenTitle)
         Text(stringResource(R.string.onboarding_basics_body), style = OpenJumpTypes.Body, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(stringResource(R.string.onboarding_units_label), style = OpenJumpTypes.SectionTitle)
-        Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-            ChoiceRow(
-                title = stringResource(R.string.settings_units_metric),
-                description = stringResource(R.string.onboarding_units_metric_description),
-                selected = preferences.unitProfile == UnitProfile.METRIC,
-                onClick = { onUnitsSelected(UnitProfile.METRIC) },
-            )
-            ChoiceRow(
-                title = stringResource(R.string.settings_units_us),
-                description = stringResource(R.string.onboarding_units_us_description),
-                selected = preferences.unitProfile == UnitProfile.UNITED_STATES,
-                onClick = { onUnitsSelected(UnitProfile.UNITED_STATES) },
-            )
+        UnitPresetChoices(preferences) { profile ->
+            if (profile != null) store.setUnitProfile(profile)
+            showCustomUnits = profile == null || profile.preset() == UnitPreset.CUSTOM
         }
-        Text(stringResource(R.string.onboarding_theme_label), style = OpenJumpTypes.SectionTitle)
-        Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-            ThemeMode.entries.forEach { theme ->
-                val title = when (theme) {
-                    ThemeMode.SYSTEM -> R.string.settings_theme_system
-                    ThemeMode.LIGHT -> R.string.settings_theme_light
-                    ThemeMode.DARK -> R.string.settings_theme_dark
-                }
-                ChoiceRow(
-                    title = stringResource(title),
-                    description = null,
-                    selected = preferences.themeMode == theme,
-                    onClick = { onThemeSelected(theme) },
-                )
-            }
-        }
+        SportsPreview(preferences.unitProfile)
+        ThemeChoices(
+            selectedTheme = preferences.themeMode,
+            dynamicColor = preferences.dynamicColor,
+            colorblindMode = preferences.colorblindMode,
+            onSelectTheme = store::setThemeMode,
+        )
     }
-}
-
-@Composable
-private fun FinishStep(
-    onTryDemoJump: () -> Unit,
-    onJumpsSelected: () -> Unit,
-    onAnglesSelected: () -> Unit,
-    onEncoderSelected: () -> Unit,
-) {
-    // Keep destinations accessible above the fixed footer on shorter phones.
-    val compact = LocalConfiguration.current.screenHeightDp < 700
-    Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
-        Text(stringResource(R.string.onboarding_finish_title), style = OpenJumpTypes.ScreenTitle)
-        Text(stringResource(R.string.onboarding_finish_body), style = OpenJumpTypes.Body, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        OnboardingIllustration(R.drawable.onboarding_finish, if (compact) 140.dp else 184.dp, if (compact) 116.dp else 156.dp)
-        Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-            OutlinedButton(
-                onClick = onTryDemoJump,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("onboarding-demo-jump"),
-            ) {
-                Icon(painterResource(R.drawable.ic_jumps), contentDescription = null)
-                Text(stringResource(R.string.home_try_sample_video), modifier = Modifier.padding(start = Spacing.sm))
-            }
-            OutlinedButton(
-                onClick = onJumpsSelected,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("onboarding-jumps"),
-            ) {
-                Icon(painterResource(R.drawable.ic_jumps), contentDescription = null)
-                Text(stringResource(R.string.home_jumps_title), modifier = Modifier.padding(start = Spacing.sm))
-            }
-            OutlinedButton(
-                onClick = onAnglesSelected,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("onboarding-angles"),
-            ) {
-                Icon(painterResource(R.drawable.ic_angles), contentDescription = null)
-                Text(stringResource(R.string.home_angles_title), modifier = Modifier.padding(start = Spacing.sm))
-            }
-            OutlinedButton(
-                onClick = onEncoderSelected,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp).testTag("onboarding-encoder"),
-            ) {
-                Icon(painterResource(R.drawable.ic_encoder), contentDescription = null)
-                Text(stringResource(R.string.home_encoder_title), modifier = Modifier.padding(start = Spacing.sm))
-            }
-        }
-    }
-}
-
-@Composable
-private fun OnboardingIllustration(@DrawableRes drawable: Int, width: androidx.compose.ui.unit.Dp, height: androidx.compose.ui.unit.Dp) {
-    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-        Surface(
-            modifier = Modifier.size(width, height),
-            color = OpenJumpTheme.colors.onboardingIllustrationSurface,
-            shape = ShapeTokens.large,
-        ) {
-            Image(
-                painter = painterResource(drawable),
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.padding(Spacing.xs),
-            )
-        }
+    if (showCustomUnits) {
+        CustomUnitsSheet(
+            profile = preferences.unitProfile,
+            onChange = store::updateUnitProfile,
+            onDismiss = { showCustomUnits = false },
+        )
     }
 }
 

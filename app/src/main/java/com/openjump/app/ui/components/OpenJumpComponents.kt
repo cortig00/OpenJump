@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -138,6 +140,22 @@ fun OpenJumpLogoMark(
     OpenJumpBrandBadge(modifier = modifier, size = 32.dp, iconSize = 23.dp)
 }
 
+@Composable
+fun TopBarInfoButton(
+    contentDescription: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    IconButton(onClick = onClick, modifier = modifier) {
+        Icon(
+            painter = painterResource(R.drawable.ic_info),
+            contentDescription = contentDescription,
+            modifier = Modifier.size(20.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OpenJumpTopAppBar(
@@ -145,22 +163,22 @@ fun OpenJumpTopAppBar(
     onNavigationClick: (() -> Unit)? = null,
     navigationContentDescription: String? = null,
     showBrandLogo: Boolean = false,
-    isHome: Boolean = false,
     iconBadge: Int? = null,
     titleLeadingContent: (@Composable () -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
     subtitle: String? = null,
+    compactTitle: Boolean = false,
 ) {
     OpenJumpTopAppBarImpl(
         title = title,
         onNavigationClick = onNavigationClick,
         navigationContentDescription = navigationContentDescription,
         showBrandLogo = showBrandLogo,
-        isHome = isHome,
         iconBadge = iconBadge,
         titleLeadingContent = titleLeadingContent,
         actions = actions,
         subtitle = subtitle,
+        compactTitle = compactTitle,
         scrollBehavior = null,
     )
 }
@@ -173,22 +191,22 @@ fun OpenJumpTopAppBar(
     onNavigationClick: (() -> Unit)? = null,
     navigationContentDescription: String? = null,
     showBrandLogo: Boolean = false,
-    isHome: Boolean = false,
     iconBadge: Int? = null,
     titleLeadingContent: (@Composable () -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
     subtitle: String? = null,
+    compactTitle: Boolean = false,
 ) {
     OpenJumpTopAppBarImpl(
         title = title,
         onNavigationClick = onNavigationClick,
         navigationContentDescription = navigationContentDescription,
         showBrandLogo = showBrandLogo,
-        isHome = isHome,
         iconBadge = iconBadge,
         titleLeadingContent = titleLeadingContent,
         actions = actions,
         subtitle = subtitle,
+        compactTitle = compactTitle,
         scrollBehavior = scrollBehavior,
     )
 }
@@ -200,21 +218,17 @@ private fun OpenJumpTopAppBarImpl(
     onNavigationClick: (() -> Unit)?,
     navigationContentDescription: String?,
     showBrandLogo: Boolean,
-    isHome: Boolean,
     iconBadge: Int?,
     titleLeadingContent: (@Composable () -> Unit)?,
     actions: @Composable RowScope.() -> Unit,
     subtitle: String?,
+    compactTitle: Boolean,
     scrollBehavior: TopAppBarScrollBehavior?,
 ) {
     val leading = titleLeadingContent ?: when {
         showBrandLogo -> {
             {
-                if (isHome) {
-                    OpenJumpBrandBadge(size = 36.dp, iconSize = 26.dp)
-                } else {
-                    OpenJumpBrandBadge(size = 32.dp, iconSize = 23.dp)
-                }
+                OpenJumpBrandBadge(size = 32.dp, iconSize = 23.dp)
             }
         }
         iconBadge != null -> {
@@ -231,7 +245,7 @@ private fun OpenJumpTopAppBarImpl(
                 if (leading != null) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(if (isHome) 10.dp else Spacing.sm),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                     ) {
                         leading()
                         Column {
@@ -239,21 +253,12 @@ private fun OpenJumpTopAppBarImpl(
                                 text = title,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                style = if (isHome) {
-                                    OpenJumpTypes.ScreenTitle.copy(
-                                        fontSize = 23.sp,
-                                        lineHeight = 28.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        letterSpacing = (-0.6).sp,
-                                    )
-                                } else {
-                                    OpenJumpTypes.ScreenTitle.copy(
-                                        fontSize = 20.sp,
-                                        lineHeight = 26.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = (-0.3).sp,
-                                    )
-                                },
+                                style = OpenJumpTypes.ScreenTitle.copy(
+                                    fontSize = 20.sp,
+                                    lineHeight = 26.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = (-0.3).sp,
+                                ),
                             )
                             subtitle?.let {
                                 Text(
@@ -268,13 +273,32 @@ private fun OpenJumpTopAppBarImpl(
                     }
                 } else {
                     Column {
-                        Text(
-                            modifier = Modifier.fillMaxWidth(),
-                            text = title,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            style = OpenJumpTypes.ScreenTitle.copy(letterSpacing = (-0.3).sp),
-                        )
+                        if (compactTitle) {
+                            Text(
+                                modifier = Modifier.fillMaxWidth(),
+                                text = title,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                autoSize = TextAutoSize.StepBased(
+                                    minFontSize = 15.sp,
+                                    maxFontSize = 20.sp,
+                                    stepSize = 1.sp,
+                                ),
+                                style = OpenJumpTypes.ScreenTitle.copy(
+                                    fontSize = 20.sp,
+                                    lineHeight = 26.sp,
+                                    letterSpacing = (-0.4).sp,
+                                ),
+                            )
+                        } else {
+                            Text(
+                                modifier = Modifier.fillMaxWidth(),
+                                text = title,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = OpenJumpTypes.ScreenTitle.copy(letterSpacing = (-0.3).sp),
+                            )
+                        }
                         subtitle?.let {
                             Text(
                                 text = it,
@@ -329,10 +353,6 @@ fun StatusPill(
         shape = ShapeTokens.full,
         color = containerColor,
         contentColor = contentColor,
-        border = BorderStroke(
-            width = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
-        ),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -448,38 +468,77 @@ fun MetricCard(
     value: String,
     modifier: Modifier = Modifier,
     primary: Boolean = false,
+    unit: String? = null,
 ) {
     Surface(
-        modifier = modifier,
-        shape = ShapeTokens.large,
+        modifier = modifier.semantics(mergeDescendants = true) {},
+        shape = if (primary) ShapeTokens.extraLarge else ShapeTokens.large,
         color = if (primary) {
-            MaterialTheme.colorScheme.primaryContainer
+            MaterialTheme.colorScheme.surfaceContainerHigh
         } else {
             MaterialTheme.colorScheme.surfaceContainerLow
-        },
-        border = if (primary) {
-            null
-        } else {
-            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
         },
     ) {
         Column(Modifier.padding(Spacing.lg)) {
             Text(
                 label.uppercase(),
                 style = OpenJumpTypes.MetricLabel,
-                color = if (primary) {
-                    MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(Spacing.xs + Spacing.xs))
-            Text(
-                value,
-                style = if (primary) OpenJumpTypes.MetricHero else OpenJumpTypes.MetricValue,
-                color = if (primary) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                fontWeight = FontWeight.Bold,
-            )
+            val valueColor = if (primary) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            }
+            val unitColor = MaterialTheme.colorScheme.onSurfaceVariant
+            if (unit != null) {
+                Row(
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = value,
+                        style = (if (primary) OpenJumpTypes.MetricHero else OpenJumpTypes.MetricValue)
+                            .copy(fontFeatureSettings = "tnum"),
+                        color = valueColor,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        autoSize = TextAutoSize.StepBased(
+                            minFontSize = if (primary) 22.sp else 16.sp,
+                            maxFontSize = if (primary) 44.sp else 24.sp,
+                            stepSize = if (primary) 2.sp else 1.sp,
+                        ),
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Text(
+                        text = unit,
+                        style = OpenJumpTypes.MetricUnit,
+                        color = unitColor,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.padding(bottom = if (primary) 6.dp else 2.dp),
+                    )
+                }
+            } else {
+                Text(
+                    text = value,
+                    style = (if (primary) OpenJumpTypes.MetricHero else OpenJumpTypes.MetricValue)
+                        .copy(fontFeatureSettings = "tnum"),
+                    color = valueColor,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    autoSize = TextAutoSize.StepBased(
+                        minFontSize = if (primary) 20.sp else 15.sp,
+                        maxFontSize = if (primary) 44.sp else 24.sp,
+                        stepSize = if (primary) 2.sp else 1.sp,
+                    ),
+                )
+            }
         }
     }
 }
@@ -502,11 +561,30 @@ fun InfoBanner(
         } else {
             MaterialTheme.colorScheme.surfaceContainerLow
         },
+        contentColor = if (warning) {
+            MaterialTheme.colorScheme.onTertiaryContainer
+        } else {
+            MaterialTheme.colorScheme.onSurface
+        },
     ) {
-        Column(Modifier.padding(16.dp)) {
-            Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(4.dp))
-            Text(body, style = MaterialTheme.typography.bodyMedium)
+        Row(
+            modifier = Modifier.padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+            verticalAlignment = Alignment.Top,
+        ) {
+            if (warning) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_info),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(top = 2.dp).size(18.dp),
+                )
+            }
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
+                Text(body, style = MaterialTheme.typography.bodyMedium)
+            }
         }
     }
 }

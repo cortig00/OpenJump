@@ -1452,7 +1452,7 @@ class FvpFlowRecoveryTest {
      * llegase a avanzar, pudiese aplicar efectos: la prueba exige despues que no haya aplicado
      * ninguno. Es una espera de COMPROBACION, no una condicion de exito.
      */
-    private fun awaitQuiet(owner: OwnerUnderTest, millis: Long = 60L) {
+    private fun awaitQuiet(owner: OwnerUnderTest, millis: Long = 15L) {
         Thread.sleep(millis)
         assertFalse("una resolucion obsoleta no puede dejarla pendiente", owner.viewModel.reconciliationPending.value)
     }

@@ -1,11 +1,8 @@
 package com.openjump.app.ui.angles
 
 import android.graphics.Bitmap
-import com.openjump.app.data.AngleAnalysisV2Dao
-import com.openjump.app.data.AngleAnalysisV2FrameEntity
-import com.openjump.app.data.AngleAnalysisV2MarkEntity
-import com.openjump.app.data.AngleAnalysisV2RootEntity
 import com.openjump.app.data.angles.AngleImageReadResult
+import com.openjump.app.data.angles.FakeAngleAnalysisV2Dao
 import com.openjump.app.data.angles.StoredAngleImage
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -43,7 +40,7 @@ class AngleV2SavedDetailImageCacheTest {
         var readCount = 0
         val cachedBitmap = fakeBitmap()
         val vm = AngleV2SavedDetailViewModel(
-            dao = StubAngleV2Dao(),
+            dao = FakeAngleAnalysisV2Dao(),
             readImageBytes = { key, integrity ->
                 readCount++
                 AngleImageReadResult.Delivered(
@@ -88,19 +85,5 @@ class AngleV2SavedDetailImageCacheTest {
         val theUnsafe = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
         val allocate = unsafeClass.getMethod("allocateInstance", Class::class.java)
         return allocate.invoke(theUnsafe, Bitmap::class.java) as Bitmap
-    }
-
-    private class StubAngleV2Dao : AngleAnalysisV2Dao {
-        override suspend fun rootById(rootId: Long): AngleAnalysisV2RootEntity? = null
-        override suspend fun rootBySessionKey(sessionKey: String): AngleAnalysisV2RootEntity? = null
-        override suspend fun framesForRoot(rootId: Long): List<AngleAnalysisV2FrameEntity> = emptyList()
-        override suspend fun frameById(rootId: Long, frameId: Long): AngleAnalysisV2FrameEntity? = null
-        override suspend fun marksForFrame(frameId: Long): List<AngleAnalysisV2MarkEntity> = emptyList()
-        override suspend fun frameCount(rootId: Long): Int = 0
-        override suspend fun frameImageReferenceCount(imageKey: String): Int = 0
-        override suspend fun insertRoot(root: AngleAnalysisV2RootEntity): Long = 0L
-        override suspend fun insertFrame(frame: AngleAnalysisV2FrameEntity): Long = 0L
-        override suspend fun insertMarks(marks: List<AngleAnalysisV2MarkEntity>) = Unit
-        override suspend fun deleteRootRow(rootId: Long): Int = 0
     }
 }

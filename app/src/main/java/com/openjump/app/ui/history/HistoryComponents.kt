@@ -1,6 +1,9 @@
 package com.openjump.app.ui.history
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.ui.draw.clip
+import com.openjump.app.ui.theme.ShapeTokens
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,6 +16,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
@@ -28,6 +32,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -36,6 +41,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
+import com.openjump.app.data.mobility.MobilityEvaluation
+import com.openjump.app.data.mobility.MobilityReading
+import com.openjump.app.data.mobility.MobilityTest
+import com.openjump.app.ui.mobility.formatMobilityValue
+import com.openjump.app.ui.mobility.mobilityDisplayDecimals
+import com.openjump.app.ui.mobility.mobilityTestNameRes
+import com.openjump.app.ui.mobility.mobilityUnitLabel
+import com.openjump.app.ui.mobility.mobilityUnitSuffix
 import com.openjump.app.encoder.EncoderExercise
 import com.openjump.app.protocol.MeasurementSide
 import com.openjump.app.protocol.MetricKey
@@ -62,38 +75,42 @@ fun HistoryEntryRow(
     // The row stays listed until a confirmed deletion; cancel never calls this.
     onDelete: (() -> Unit)? = null,
     deleting: Boolean = false,
+    timestamp: String = Formatting.dateTimeToText(item.dateTime),
+    onShare: (() -> Unit)? = null,
+    selectedTest: MobilityTest? = null,
+    onOpenEvaluation: ((MobilityEvaluation) -> Unit)? = null,
 ) {
-    // Sólo la familia Ángulos delega: tiene fila propia (icono genérico de ángulo + menú secundario
-    // de borrado) y no comparte el aspecto de saltos/encoder, que quedan exactamente como están.
+    // Angle items own their source-specific actions and restore guards.
     if (item is MeasurementHistoryItem.Angle) {
         AngleHistoryEntryRow(
             entry = item.entry,
+            recent = recent,
             onClick = onClick,
             modifier = modifier,
             showDivider = showDivider,
             onDelete = onDelete,
             deleting = deleting,
+            timestamp = timestamp,
+            onShare = onShare,
+            onOpenEvaluation = onOpenEvaluation,
         )
         return
     }
-    val presentation = historyEntryPresentation(item, recent)
-    Column(modifier = modifier.fillMaxWidth()) {
+    val presentation = historyEntryPresentation(item, recent, selectedTest)
+    Column(modifier = modifier.fillMaxWidth().then(if (recent) Modifier else Modifier.clip(ShapeTokens.medium))) {
         ListItem(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 72.dp)
                 .clickable(role = Role.Button, onClick = onClick),
-            colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surface),
+            colors = ListItemDefaults.colors(
+                containerColor = if (recent) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainerLow,
+            ),
             overlineContent = {
-                Text(
-                    presentation.type,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontWeight = FontWeight.SemiBold,
-                    style = OpenJumpTypes.Label,
-                )
+                HistoryRowLabel(presentation.type, presentation.family, presentation.video, recent)
             },
             headlineContent = {
-                Text(presentation.title, style = MaterialTheme.typography.titleMedium)
+                Text(presentation.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             },
             supportingContent = {
                 Column(Modifier.padding(top = Spacing.xs)) {
@@ -101,13 +118,15 @@ fun HistoryEntryRow(
                         Text(presentation.context)
                     }
                     presentation.supportingDetail?.let { detail ->
-                        Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = OpenJumpTypes.Secondary)
+                        Text(detail, color = MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.bodyMedium.copy(
+                            fontFeatureSettings = "tnum", fontWeight = FontWeight.SemiBold,
+                        ))
                     }
                     if (presentation.hasNotes) {
                         Text(stringResource(R.string.history_has_notes), color = MaterialTheme.colorScheme.primary, style = OpenJumpTypes.Label)
                     }
                     Text(
-                        Formatting.dateTimeToText(item.dateTime),
+                        timestamp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -115,11 +134,11 @@ fun HistoryEntryRow(
             },
             // El botón de borrado no puede depender del valor de la fila: un análisis de ángulos no
             // proyecta ningún valor y aun así debe ofrecer la acción (con su valor ausente).
-            trailingContent = if (presentation.value == null && onDelete == null) {
+            trailingContent = if (presentation.value == null && onDelete == null && onShare == null) {
                 null
             } else {
                 {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(horizontalAlignment = Alignment.End) {
                         val value = presentation.value
                         if (value != null && presentation.valuePlaceholder) {
                             // Los estados sin dato no deben competir con las cifras reales:
@@ -130,9 +149,10 @@ fun HistoryEntryRow(
                                 style = OpenJumpTypes.Secondary,
                             )
                         } else if (value != null) {
-                            Text(value, color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+                            Text(value, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.titleLarge.copy(fontFeatureSettings = "tnum"))
                         }
-                        if (onDelete != null) {
+                        if (onDelete != null || onShare != null) {
                             var menuOpen by remember(item) { mutableStateOf(false) }
                             val moreDescription = stringResource(R.string.encoder_reference_more_options)
                             Box {
@@ -156,19 +176,38 @@ fun HistoryEntryRow(
                                     expanded = menuOpen,
                                     onDismissRequest = { menuOpen = false },
                                 ) {
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                stringResource(R.string.result_delete_action),
-                                                color = MaterialTheme.colorScheme.error,
-                                            )
-                                        },
-                                        enabled = !deleting,
-                                        onClick = {
-                                            menuOpen = false
-                                            onDelete()
-                                        },
-                                    )
+                                    if (onShare != null) {
+                                        DropdownMenuItem(
+                                            text = { Text(stringResource(R.string.result_share_action)) },
+                                            leadingIcon = {
+                                                Icon(
+                                                    painter = painterResource(R.drawable.ic_angle_share),
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                            },
+                                            enabled = !deleting,
+                                            onClick = {
+                                                menuOpen = false
+                                                onShare()
+                                            },
+                                        )
+                                    }
+                                    if (onDelete != null) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    stringResource(R.string.result_delete_action),
+                                                    color = MaterialTheme.colorScheme.error,
+                                                )
+                                            },
+                                            enabled = !deleting,
+                                            onClick = {
+                                                menuOpen = false
+                                                onDelete()
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -185,7 +224,20 @@ fun HistoryEntryRow(
     }
 }
 
+@Composable
+internal fun HistoryRowLabel(label: String, family: HistoryFamily, video: Boolean, recent: Boolean) {
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (!recent) Icon(painterResource(family.icon), null, Modifier.size(17.dp), tint = MaterialTheme.colorScheme.primary)
+        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = FontWeight.SemiBold,
+            style = OpenJumpTypes.Label, modifier = Modifier.weight(1f, fill = false))
+        if (video && !recent) Icon(painterResource(R.drawable.ic_videocam), stringResource(R.string.jump_flow_video),
+            Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
 private data class HistoryEntryPresentation(
+    val family: HistoryFamily,
+    val video: Boolean = false,
     val type: String,
     val title: String,
     val context: String,
@@ -196,12 +248,41 @@ private data class HistoryEntryPresentation(
 )
 
 @Composable
-private fun historyEntryPresentation(item: MeasurementHistoryItem, recent: Boolean): HistoryEntryPresentation = when (item) {
+internal fun mobilityReadingSummary(reading: MobilityReading): String {
+    val locale = currentAppLocale()
+    val suffix = mobilityUnitSuffix(reading.test, mobilityUnitLabel(reading.test))
+    fun side(value: Double?) = value?.let {
+        formatMobilityValue(it, locale, mobilityDisplayDecimals(reading.test)) + suffix
+    } ?: "—"
+    return stringResource(R.string.mobility_field_left) + " " + side(reading.left) +
+        " · " + stringResource(R.string.mobility_field_right) + " " + side(reading.right)
+}
+
+@Composable
+private fun historyEntryPresentation(
+    item: MeasurementHistoryItem, recent: Boolean, selectedTest: MobilityTest?,
+): HistoryEntryPresentation = when (item) {
+    is MeasurementHistoryItem.Mobility -> {
+        val readings = item.evaluation.readings
+        val reading = readings.singleOrNull() ?: readings.find { it.test == selectedTest }
+        HistoryEntryPresentation(
+            family = HistoryFamily.ANGLE,
+            type = stringResource(R.string.mobility_title) + " · " + stringResource(R.string.fvp_method_manual),
+            title = reading?.let { stringResource(mobilityTestNameRes(it.test)) }
+                ?: stringResource(R.string.share_studio_mobility_battery),
+            context = item.athleteName,
+            supportingDetail = reading?.let { mobilityReadingSummary(it) }
+                ?: readings.map { stringResource(mobilityTestNameRes(it.test)) }.joinToString(" · "),
+            value = null,
+            hasNotes = item.evaluation.notes.isNotBlank(),
+        )
+    }
     is MeasurementHistoryItem.Jump -> {
         val measurement = item.measurement
         val protocol = ProtocolId.fromStorageKey(measurement.protocolId)
         val side = MeasurementSide.fromStorageKey(measurement.side)
         HistoryEntryPresentation(
+            family = HistoryFamily.JUMP, video = measurement.hasVideo,
             type = stringResource(R.string.history_type_jump),
             title = protocol?.let { stringResource(it.titleResource()) } ?: measurement.protocolId,
             context = listOfNotNull(
@@ -238,6 +319,7 @@ private fun historyEntryPresentation(item: MeasurementHistoryItem, recent: Boole
             session.validRepetitions,
         )
         HistoryEntryPresentation(
+            family = HistoryFamily.ENCODER, video = session.hasVideo,
             type = stringResource(R.string.history_type_encoder),
             title = exercise?.let { stringResource(it.titleResource()) } ?: session.exercise,
             context = listOf(

@@ -213,6 +213,7 @@ fun TeamHubScreen(
                                     item = item,
                                     onClick = {
                                         when (item) {
+                                            is MeasurementHistoryItem.Mobility -> Unit
                                             is MeasurementHistoryItem.Jump -> onMeasurementSelected(item.id)
                                             is MeasurementHistoryItem.Encoder -> onEncoderSelected(item.id)
                                             is MeasurementHistoryItem.Angle -> Unit

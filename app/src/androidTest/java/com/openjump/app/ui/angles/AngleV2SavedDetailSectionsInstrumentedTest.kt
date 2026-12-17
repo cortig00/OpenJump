@@ -388,23 +388,20 @@ class AngleV2SavedDetailSectionsInstrumentedTest {
         val frames = listOf(frame(FRAME_A, assignedFrameIndex = 0, sha = SHA_A))
         composeHost(contentOf(ROOT_A, frames))
 
-        rule.onNodeWithTag(tabTag("info")).performClick()
-        rule.waitForIdle()
-        // El plegable REAL de Información del detalle guardado se abre por su TÍTULO a todo el
-        // ancho: la etiqueta vieja pertenecía a la sección pública heredada y en este host no
-        // existe. No se añade ninguna etiqueta de prueba al código de producción.
+        // Con un solo fotograma no hay barra de pestañas y la info técnica vive al pie de la vista.
+        rule.onNodeWithTag(tabTag("info")).assertDoesNotExist()
         rule.onNodeWithText(strings(R.string.angle_polish_info_technical))
             .performScrollTo()
             .performClick()
         rule.waitForIdle()
 
-        // Las DOS marcas conservan sus coordenadas y cada bloque lleva su nombre.
-        rule.onAllNodesWithText(markVisible.name).assertCountEquals(1)
-        rule.onAllNodesWithText(markHidden.name).assertCountEquals(1)
+        // Las DOS marcas conservan sus coordenadas y cada bloque lleva su nombre (visible en marcas + ficha técnica).
+        rule.onAllNodesWithText(markVisible.name).assertCountEquals(2)
+        rule.onAllNodesWithText(markHidden.name).assertCountEquals(2)
         rule.onAllNodesWithText(pointsText(markVisible)).assertCountEquals(1)
         rule.onAllNodesWithText(pointsText(markHidden)).assertCountEquals(1)
-        rule.onAllNodesWithText(strings(R.string.angle_hidden)).assertCountEquals(1)
-        rule.onNodeWithText(markVisible.name).assertExists()
+        rule.onAllNodesWithText(strings(R.string.angle_hidden)).assertCountEquals(2)
+        rule.onAllNodesWithText(markVisible.name)[0].assertExists()
         rule.onNodeWithText(pointsText(markHidden)).assertExists()
     }
 

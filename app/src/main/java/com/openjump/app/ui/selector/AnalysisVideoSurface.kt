@@ -52,6 +52,8 @@ internal fun AnalysisVideoSurface(
                 resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                 setShutterBackgroundColor(android.graphics.Color.BLACK)
                 setKeepContentOnPlayerReset(true)
+                // Cache exo_content_frame once in factory so update() avoids findViewById per frame.
+                tag = findViewById<View>(Media3UiR.id.exo_content_frame)
                 this.player = player
                 (videoSurfaceView as? SurfaceView)?.holder?.addCallback(
                     object : SurfaceHolder.Callback {
@@ -74,14 +76,21 @@ internal fun AnalysisVideoSurface(
             }
         },
         update = { playerView ->
-            playerView.resizeMode = analysisVideoResizeMode(scaleMode)
-            val contentFrame = playerView.findViewById<View>(Media3UiR.id.exo_content_frame)
+            val desiredResizeMode = analysisVideoResizeMode(scaleMode)
+            if (playerView.resizeMode != desiredResizeMode) {
+                playerView.resizeMode = desiredResizeMode
+            }
+            val contentFrame = (playerView.tag as? View)
+                ?: playerView.findViewById<View>(Media3UiR.id.exo_content_frame)?.also { playerView.tag = it }
             val translation = coordinateMapper?.contentTranslation
+            val desiredScale = coordinateMapper?.nativeScale?.toFloat() ?: 1f
+            val desiredTx = translation?.x?.toFloat() ?: 0f
+            val desiredTy = translation?.y?.toFloat() ?: 0f
             contentFrame?.apply {
-                scaleX = coordinateMapper?.nativeScale?.toFloat() ?: 1f
-                scaleY = coordinateMapper?.nativeScale?.toFloat() ?: 1f
-                translationX = translation?.x?.toFloat() ?: 0f
-                translationY = translation?.y?.toFloat() ?: 0f
+                if (scaleX != desiredScale) scaleX = desiredScale
+                if (scaleY != desiredScale) scaleY = desiredScale
+                if (translationX != desiredTx) translationX = desiredTx
+                if (translationY != desiredTy) translationY = desiredTy
             }
             if (playerView.player !== player) {
                 playerView.player = player

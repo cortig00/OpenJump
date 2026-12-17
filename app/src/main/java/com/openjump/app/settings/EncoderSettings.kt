@@ -38,8 +38,19 @@ class EncoderSettings internal constructor(private val prefs: SharedPreferences)
     constructor(context: Context) : this(context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE))
 
     /** Exact canonical kilograms. Unit preferences affect presentation only. */
-    fun defaultLoadKg(exercise: EncoderExercise): Double =
-        decodeDefaultLoadKg(prefs.all[loadKey(exercise)] as? String)
+    fun defaultLoadKg(exercise: EncoderExercise): Double {
+        val key = loadKey(exercise)
+        val raw = if (!prefs.contains(key)) {
+            null
+        } else {
+            try {
+                prefs.getString(key, null)
+            } catch (_: ClassCastException) {
+                null
+            }
+        }
+        return decodeDefaultLoadKg(raw)
+    }
 
     fun setDefaultLoadKg(exercise: EncoderExercise, value: Double) {
         require(isValidLoadKg(value)) { "La carga debe ser finita y mayor o igual que cero." }
@@ -101,6 +112,7 @@ class EncoderSettings internal constructor(private val prefs: SharedPreferences)
             val speakRom = prefs.getBoolean(KEY_LIVE_SPEAK_ROM_ALERTS, false)
             val pauseCueSec = prefs.getInt(KEY_LIVE_ECCENTRIC_PAUSE_CUE_SEC, 0).takeIf { it in 1..5 }
             val advancedMode = LiveAdvancedMetricsMode.decode(prefs.getString(KEY_LIVE_ADVANCED_METRICS_MODE, null))
+            val recordVideo = prefs.getBoolean(KEY_LIVE_RECORD_VIDEO, false)
             return LiveEncoderAlertConfig(
                 minVelocityMps = minVel,
                 targetMaxVelocityMps = maxVel,
@@ -116,6 +128,7 @@ class EncoderSettings internal constructor(private val prefs: SharedPreferences)
                 speakRomAlerts = speakRom,
                 eccentricPauseCueSeconds = pauseCueSec,
                 advancedMetricsMode = advancedMode,
+                recordVideo = recordVideo,
             )
         }
         set(value) {
@@ -134,6 +147,7 @@ class EncoderSettings internal constructor(private val prefs: SharedPreferences)
                 .putBoolean(KEY_LIVE_SPEAK_ROM_ALERTS, value.speakRomAlerts)
                 .putInt(KEY_LIVE_ECCENTRIC_PAUSE_CUE_SEC, value.eccentricPauseCueSeconds ?: 0)
                 .putString(KEY_LIVE_ADVANCED_METRICS_MODE, value.advancedMetricsMode.storageKey)
+                .putBoolean(KEY_LIVE_RECORD_VIDEO, value.recordVideo)
                 .apply()
         }
 
@@ -161,6 +175,7 @@ class EncoderSettings internal constructor(private val prefs: SharedPreferences)
         private const val KEY_LIVE_SPEAK_ROM_ALERTS = "encoder_live_speak_rom_alerts"
         private const val KEY_LIVE_ECCENTRIC_PAUSE_CUE_SEC = "encoder_live_eccentric_pause_cue_sec"
         private const val KEY_LIVE_ADVANCED_METRICS_MODE = "encoder_live_advanced_metrics_mode"
+        private const val KEY_LIVE_RECORD_VIDEO = "encoder_live_record_video"
 
         private fun loadKey(exercise: EncoderExercise) = "encoder_default_load_kg_${exercise.name}"
 

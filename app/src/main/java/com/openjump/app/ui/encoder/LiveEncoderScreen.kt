@@ -5,12 +5,16 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.compose.CameraXViewfinder
 import androidx.camera.core.CameraSelector
+import androidx.camera.viewfinder.core.ImplementationMode
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
@@ -88,6 +92,8 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -99,7 +105,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -114,6 +119,8 @@ import com.openjump.app.camera.LiveCompletedSetResult
 import com.openjump.app.camera.LiveEncoderCameraController
 import com.openjump.app.camera.LiveEncoderStage
 import com.openjump.app.camera.LiveEncoderStreamState
+import com.openjump.app.camera.LivePlateCalibrationState
+import com.openjump.app.camera.LiveTrackingOverlayState
 import com.openjump.app.encoder.EncoderDraft
 import com.openjump.app.encoder.EncoderSetup
 import com.openjump.app.encoder.LiveAdvancedMetricsMode
@@ -168,6 +175,7 @@ import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
 import com.openjump.app.ui.titleResource
 import com.openjump.app.video.AppSession
+import com.openjump.app.video.RecordedVideoPublisher
 import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.atan2
@@ -192,6 +200,7 @@ fun LiveEncoderScreen(
     onOpenFullAnalysis: () -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val app = context.applicationContext as OpenJumpApp
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -248,7 +257,7 @@ fun LiveEncoderScreen(
             limitSpokenWord = spokenLimitWord,
             romShortSpokenWord = spokenShortRomWord,
             lossPercentSpokenTemplate = { pct ->
-                context.getString(R.string.encoder_live_spoken_loss_percent, pct)
+                resources.getString(R.string.encoder_live_spoken_loss_percent, pct)
             },
         )
     }
@@ -270,8 +279,9 @@ fun LiveEncoderScreen(
     var summaryVersion by remember { mutableIntStateOf(0) }
 
     // Forward-referenced auto-stop handler (Feature #2) updated once stopActiveSet is declared.
-    var autoStopCallback by remember { mutableStateOf<() -> Unit>({}) }
-    val latestAutoStop by rememberUpdatedState(autoStopCallback)
+    // Stored in AtomicReference (not Compose State) so SideEffect never triggers an infinite
+    // full-screen recomposition loop.
+    val autoStopCallbackRef = remember { java.util.concurrent.atomic.AtomicReference<() -> Unit>({}) }
 
     val controller = remember(context) {
         LiveEncoderCameraController(
@@ -293,7 +303,7 @@ fun LiveEncoderScreen(
                 audioFeedback.onTrackingLost(latestAlerts)
             },
             onAutoStopRequested = {
-                latestAutoStop()
+                autoStopCallbackRef.get().invoke()
             },
             onEccentricPauseCue = {
                 audioFeedback.onEccentricPauseCue(latestAlerts)
@@ -303,6 +313,10 @@ fun LiveEncoderScreen(
     }
 
     val streamState by controller.state.collectAsStateWithLifecycle()
+    val surfaceRequest by controller.surfaceRequest.collectAsStateWithLifecycle()
+    SideEffect {
+        controller.updateDisplayRotation(view.display?.rotation)
+    }
 
     // Feature #1: Live readiness estimate (expected velocity pre-set + delta after Rep 1).
     val readinessEstimate = remember(
@@ -537,7 +551,7 @@ fun LiveEncoderScreen(
         }
     }
     SideEffect {
-        autoStopCallback = { stopActiveSet(triggeredByAutoStop = true) }
+        autoStopCallbackRef.set { stopActiveSet(triggeredByAutoStop = true) }
     }
 
     LaunchedEffect(countdownRunId) {
@@ -609,26 +623,39 @@ fun LiveEncoderScreen(
         if (savingSet) return
         savingSet = true
         saveErrorMessage = null
-        val persistDraft = EncoderDraft(
-            sessionKey = UUID.randomUUID().toString(),
-            athleteId = initialDraft.athleteId,
-            testingSessionId = initialDraft.testingSessionId,
-            setup = activeSetup,
-            sessionPlateDiameterCm = currentPlateDiameterCm,
-            source = VideoSource.RECORDED,
-            videoUri = null,
-            timingDecision = analysis.timingDecision,
-            calibrationPointA = completed.calibration.pointA,
-            calibrationPointB = completed.calibration.pointB,
-            calibrationFrameIndex = completed.calibration.frameIndex,
-            calibration = completed.calibration,
-            automaticPlateCalibration = !completed.isFreePoint,
-            tracking = completed.tracking,
-        )
         scope.launch {
             val saved = runCatching {
                 withContext(Dispatchers.IO) {
-                    app.encoderRepository.save(persistDraft, analysis, index = null)
+                    val tempVideo = completed.recordedVideoFile
+                    val videoIndex = completed.recordedVideoIndex
+                    val publishedUri = if (tempVideo != null && videoIndex != null && tempVideo.isFile && tempVideo.length() > 0L) {
+                        val claimed = controller.consumeCompletedVideoFile() ?: tempVideo
+                        val galleryUri = RecordedVideoPublisher.publish(context, claimed)
+                        (galleryUri ?: Uri.fromFile(claimed)).toString()
+                    } else {
+                        null
+                    }
+                    val persistDraft = EncoderDraft(
+                        sessionKey = UUID.randomUUID().toString(),
+                        athleteId = initialDraft.athleteId,
+                        testingSessionId = initialDraft.testingSessionId,
+                        setup = activeSetup,
+                        sessionPlateDiameterCm = currentPlateDiameterCm,
+                        source = VideoSource.RECORDED,
+                        videoUri = publishedUri,
+                        timingDecision = analysis.timingDecision,
+                        calibrationPointA = completed.calibration.pointA,
+                        calibrationPointB = completed.calibration.pointB,
+                        calibrationFrameIndex = completed.calibration.frameIndex,
+                        calibration = completed.calibration,
+                        automaticPlateCalibration = !completed.isFreePoint,
+                        tracking = completed.tracking,
+                    )
+                    app.encoderRepository.save(
+                        persistDraft,
+                        analysis,
+                        index = if (publishedUri != null) videoIndex else null,
+                    )
                 }
             }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.isSuccess
             savingSet = false
@@ -636,21 +663,47 @@ fun LiveEncoderScreen(
                 savedBannerVisible = true
                 controller.prepareNextSet()
             } else {
-                saveErrorMessage = context.getString(R.string.encoder_live_save_error)
+                saveErrorMessage = resources.getString(R.string.encoder_live_save_error)
             }
         }
     }
 
     fun openFullAnalysis(completed: LiveCompletedSetResult) {
         val analysis = completed.analysis ?: return
-        AppSession.attachLiveEncoderResult(
-            setup = activeSetup,
-            plateDiameterCm = currentPlateDiameterCm,
-            calibration = completed.calibration,
-            tracking = completed.tracking,
-            analysis = analysis,
-        )
-        onOpenFullAnalysis()
+        val tempVideo = completed.recordedVideoFile
+        val videoIndex = completed.recordedVideoIndex
+        if (tempVideo != null && videoIndex != null && tempVideo.isFile && tempVideo.length() > 0L) {
+            if (savingSet) return
+            savingSet = true
+            scope.launch {
+                val publishedUri = runCatching {
+                    withContext(Dispatchers.IO) {
+                        val claimed = controller.consumeCompletedVideoFile() ?: tempVideo
+                        RecordedVideoPublisher.publish(context, claimed) ?: Uri.fromFile(claimed)
+                    }
+                }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrNull()
+                savingSet = false
+                AppSession.attachLiveEncoderResult(
+                    setup = activeSetup,
+                    plateDiameterCm = currentPlateDiameterCm,
+                    calibration = completed.calibration,
+                    tracking = completed.tracking,
+                    analysis = analysis,
+                    videoUri = publishedUri,
+                    videoIndex = if (publishedUri != null) videoIndex else null,
+                )
+                onOpenFullAnalysis()
+            }
+        } else {
+            AppSession.attachLiveEncoderResult(
+                setup = activeSetup,
+                plateDiameterCm = currentPlateDiameterCm,
+                calibration = completed.calibration,
+                tracking = completed.tracking,
+                analysis = analysis,
+            )
+            onOpenFullAnalysis()
+        }
     }
 
     BoxWithConstraints(
@@ -680,10 +733,14 @@ fun LiveEncoderScreen(
                     } else null
                 }
 
-                AndroidView(
-                    factory = { controller.previewView },
-                    modifier = Modifier.fillMaxSize(),
-                )
+                surfaceRequest?.let { request ->
+                    CameraXViewfinder(
+                        surfaceRequest = request,
+                        modifier = Modifier.fillMaxSize(),
+                        implementationMode = ImplementationMode.EMBEDDED,
+                        contentScale = ContentScale.Fit,
+                    )
+                }
 
                 val liveFourPointEligible = streamState.calibrationMode == LiveCalibrationMode.PLATE &&
                     countdownRemaining == null &&
@@ -837,11 +894,12 @@ fun LiveEncoderScreen(
                     }
                 }
 
-                // Live tracking ellipse & motion trail during TRACKING
+                // Live tracking ellipse & motion trail during TRACKING (isolated 60Hz Flow leaf)
                 if (mapper != null && streamState.stage == LiveEncoderStage.TRACKING) {
-                    LiveTrackingCanvasOverlay(
+                    LiveTrackingCanvasOverlayHost(
+                        controller = controller,
                         mapper = mapper,
-                        state = streamState,
+                        plate = streamState.plate,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -878,6 +936,9 @@ fun LiveEncoderScreen(
                 focusLocked = streamState.focusLocked,
                 editable = streamState.stage != LiveEncoderStage.TRACKING && countdownRemaining == null,
                 alertsActive = alertConfig.minVelocityMps != null || alertConfig.maxVelocityLossPercent != null,
+                recordVideoEnabled = alertConfig.recordVideo,
+                isRecordingVideo = streamState.isRecordingVideo,
+                videoRecordingUnavailable = streamState.videoRecordingUnavailable,
                 hasFlashUnit = streamState.hasFlashUnit && lensFacing == CameraSelector.LENS_FACING_BACK,
                 torchEnabled = streamState.torchEnabled,
                 onBack = {
@@ -887,6 +948,12 @@ fun LiveEncoderScreen(
                 onEditLoad = { showLoadRuler = true },
                 onEditPlate = {
                     if (isFreeMode) showFreeLengthDialog = true else showPlateRuler = true
+                },
+                onToggleRecordVideo = {
+                    val next = alertConfig.copy(recordVideo = !alertConfig.recordVideo)
+                    alertConfig = next
+                    encoderSettings.liveAlertConfig = next
+                    controller.setVideoRecordingEnabled(lifecycleOwner, next.recordVideo)
                 },
                 onToggleTorch = { controller.setTorchEnabled(!streamState.torchEnabled) },
                 onFlipCamera = {
@@ -950,6 +1017,35 @@ fun LiveEncoderScreen(
                         modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.xs),
                         color = LiveAmber,
                         style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+            }
+
+            // Camera HAL 3-stream fallback notice when concurrent video capture isn't supported
+            AnimatedVisibility(
+                visible = streamState.videoRecordingUnavailable &&
+                    alertConfig.recordVideo &&
+                    streamState.stage != LiveEncoderStage.TRACKING &&
+                    streamState.stage != LiveEncoderStage.SUMMARY &&
+                    !noRepsNotice &&
+                    !savedBannerVisible,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 60.dp),
+            ) {
+                Surface(
+                    shape = ShapeTokens.full,
+                    color = LiveChromeSurface,
+                    border = BorderStroke(1.dp, LiveAmber),
+                ) {
+                    Text(
+                        text = stringResource(R.string.encoder_live_video_unavailable_hint),
+                        modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.xs),
+                        color = LiveAmber,
+                        style = MaterialTheme.typography.labelMedium,
                     )
                 }
             }
@@ -1063,17 +1159,15 @@ fun LiveEncoderScreen(
                 else -> Unit
             }
 
-            // Phase A: Tripod horizon leveling guide while framing in CALIBRATING
+            // Phase A: Tripod horizon leveling guide while framing in CALIBRATING.
+            // Isolated in a leaf composable so sensor updates do not recompose the full camera HUD.
             val horizonActive = alertConfig.showHorizonLevel &&
                 streamState.stage == LiveEncoderStage.CALIBRATING &&
                 countdownRemaining == null
-            val horizonReading = rememberCameraHorizonReading(enabled = horizonActive)
-            if (horizonActive) {
-                CameraHorizonLevelOverlay(
-                    reading = horizonReading,
-                    modifier = Modifier.align(Alignment.Center),
-                )
-            }
+            LiveHorizonLevelHost(
+                enabled = horizonActive,
+                modifier = Modifier.align(Alignment.Center),
+            )
 
             // Countdown overlay
             countdownRemaining?.let { sec ->
@@ -1312,9 +1406,14 @@ fun LiveEncoderScreen(
             onTestAudio = { cfg -> audioFeedback.onTestAlert(cfg, latestUnitSystem) },
             onDismiss = { showAlertsSheet = false },
             onApply = { updated ->
+                val videoChanged = updated.recordVideo != alertConfig.recordVideo
                 alertConfig = updated
                 encoderSettings.liveAlertConfig = updated
-                controller.updateAlertConfig(updated)
+                if (videoChanged) {
+                    controller.setVideoRecordingEnabled(lifecycleOwner, updated.recordVideo)
+                } else {
+                    controller.updateAlertConfig(updated)
+                }
             },
         )
     }
@@ -1417,11 +1516,15 @@ private fun LiveTopOverlayBar(
     focusLocked: Boolean,
     editable: Boolean,
     alertsActive: Boolean,
+    recordVideoEnabled: Boolean,
+    isRecordingVideo: Boolean,
+    videoRecordingUnavailable: Boolean,
     hasFlashUnit: Boolean,
     torchEnabled: Boolean,
     onBack: () -> Unit,
     onEditLoad: () -> Unit,
     onEditPlate: () -> Unit,
+    onToggleRecordVideo: () -> Unit,
     onToggleTorch: () -> Unit,
     onFlipCamera: () -> Unit,
     onOpenAlerts: () -> Unit,
@@ -1497,22 +1600,74 @@ private fun LiveTopOverlayBar(
             Surface(
                 shape = ShapeTokens.full,
                 color = LiveChromeSurface,
-                border = BorderStroke(1.dp, if (focusLocked) LiveGreen.copy(alpha = 0.7f) else LiveChromeBorder),
-            ) {
-                Text(
-                    text = if (focusLocked) {
-                        "${stringResource(R.string.encoder_live_fps_badge, fps)} · AF"
-                    } else {
-                        stringResource(R.string.encoder_live_fps_badge, fps)
+                border = BorderStroke(
+                    1.dp,
+                    when {
+                        isRecordingVideo -> LiveRed.copy(alpha = 0.85f)
+                        focusLocked -> LiveGreen.copy(alpha = 0.7f)
+                        else -> LiveChromeBorder
                     },
+                ),
+            ) {
+                Row(
                     modifier = Modifier.padding(horizontal = Spacing.sm, vertical = 8.dp),
-                    color = LiveGreen,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontWeight = FontWeight.Bold,
-                        fontFeatureSettings = "tnum",
-                    ),
-                    maxLines = 1,
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (isRecordingVideo) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(LiveRed),
+                        )
+                    }
+                    Text(
+                        text = if (focusLocked) {
+                            "${stringResource(R.string.encoder_live_fps_badge, fps)} · AF"
+                        } else {
+                            stringResource(R.string.encoder_live_fps_badge, fps)
+                        },
+                        color = LiveGreen,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = FontWeight.Bold,
+                            fontFeatureSettings = "tnum",
+                        ),
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        if (editable) {
+            Surface(
+                shape = CircleShape,
+                color = if (recordVideoEnabled) LiveRed.copy(alpha = 0.28f) else LiveChromeSurface,
+                border = BorderStroke(
+                    1.dp,
+                    when {
+                        videoRecordingUnavailable -> LiveAmber
+                        recordVideoEnabled -> LiveRed
+                        else -> LiveChromeBorder
+                    },
+                ),
+            ) {
+                IconButton(
+                    onClick = onToggleRecordVideo,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .testTag("encoder-live-record-video-button"),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_videocam),
+                        contentDescription = stringResource(R.string.encoder_live_record_video_toggle),
+                        tint = when {
+                            videoRecordingUnavailable -> LiveAmber
+                            recordVideoEnabled -> LiveRed
+                            else -> Color.White
+                        },
+                    )
+                }
             }
         }
 
@@ -1582,8 +1737,8 @@ private fun LiveFreeCalibrationOverlay(
     targetCenter: ImagePoint?,
     modifier: Modifier = Modifier,
 ) {
+    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f) }
     Canvas(modifier = modifier) {
-        val dashEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
         val viewA = pointA?.let(mapper::videoToView)?.let { Offset(it.x.toFloat(), it.y.toFloat()) }
         val viewB = pointB?.let(mapper::videoToView)?.let { Offset(it.x.toFloat(), it.y.toFloat()) }
         val lineAlpha = if (targetCenter != null) 0.55f else 0.92f
@@ -1630,33 +1785,58 @@ private fun LiveFreeCalibrationOverlay(
 }
 
 @Composable
-private fun LiveTrackingCanvasOverlay(
+private fun LiveTrackingCanvasOverlayHost(
+    controller: LiveEncoderCameraController,
     mapper: VideoCoordinateMapper,
-    state: LiveEncoderStreamState,
+    plate: LivePlateCalibrationState?,
     modifier: Modifier = Modifier,
 ) {
-    val color = when (state.trackingStatus) {
+    val overlayState by controller.trackingOverlayState.collectAsStateWithLifecycle()
+    LiveTrackingCanvasOverlay(
+        mapper = mapper,
+        overlayState = overlayState,
+        plate = plate,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun LiveTrackingCanvasOverlay(
+    mapper: VideoCoordinateMapper,
+    overlayState: LiveTrackingOverlayState,
+    plate: LivePlateCalibrationState?,
+    modifier: Modifier = Modifier,
+) {
+    val color = when (overlayState.trackingStatus) {
         TrackingStatus.LOST -> LiveRed
         TrackingStatus.UNCERTAIN -> LiveAmber
         else -> LiveGreen
     }
-    val isFreePoint = state.plate?.isFreePoint == true
-    val perspective = if (isFreePoint) null else state.plate?.perspective
+    val isFreePoint = plate?.isFreePoint == true
+    val perspective = if (isFreePoint) null else plate?.perspective
+    val density = LocalDensity.current
+    val trailPath = remember { Path() }
+    val trailOutlineStroke = remember { Stroke(width = 6f, cap = StrokeCap.Round) }
+    val trailFillStroke = remember { Stroke(width = 3.5f, cap = StrokeCap.Round) }
+    val targetHaloStroke = remember(density) { Stroke(width = with(density) { 4.5.dp.toPx() }) }
+    val targetMainStroke = remember(density) { Stroke(width = with(density) { 2.2.dp.toPx() }) }
+    val reticleHaloStroke = remember(density) { Stroke(width = with(density) { 3.dp.toPx() }) }
+    val reticleMainStroke = remember(density) { Stroke(width = with(density) { 1.6.dp.toPx() }) }
     Canvas(modifier = modifier) {
         // Motion trail
-        val trail = state.recentTrail
+        val trail = overlayState.recentTrail
         if (trail.size >= 2) {
-            val path = Path()
-            trail.forEachIndexed { i, pt ->
-                val v = mapper.videoToView(pt)
-                if (i == 0) path.moveTo(v.x.toFloat(), v.y.toFloat())
-                else path.lineTo(v.x.toFloat(), v.y.toFloat())
+            trailPath.rewind()
+            for (i in trail.indices) {
+                val v = mapper.videoToView(trail[i])
+                if (i == 0) trailPath.moveTo(v.x.toFloat(), v.y.toFloat())
+                else trailPath.lineTo(v.x.toFloat(), v.y.toFloat())
             }
-            drawPath(path, Color.Black.copy(alpha = 0.45f), style = Stroke(width = 6f, cap = StrokeCap.Round))
-            drawPath(path, color.copy(alpha = 0.85f), style = Stroke(width = 3.5f, cap = StrokeCap.Round))
+            drawPath(trailPath, Color.Black.copy(alpha = 0.45f), style = trailOutlineStroke)
+            drawPath(trailPath, color.copy(alpha = 0.85f), style = trailFillStroke)
         }
 
-        val centerPt = state.currentCenter ?: return@Canvas
+        val centerPt = overlayState.currentCenter ?: return@Canvas
         val mappedCenter = mapper.videoToView(centerPt)
         val c = Offset(mappedCenter.x.toFloat(), mappedCenter.y.toFloat())
 
@@ -1665,8 +1845,8 @@ private fun LiveTrackingCanvasOverlay(
             val topLeft = Offset(c.x - boxHalf, c.y - boxHalf)
             val boxSize = Size(boxHalf * 2f, boxHalf * 2f)
             val corner = CornerRadius(8.dp.toPx(), 8.dp.toPx())
-            drawRoundRect(Color.Black.copy(alpha = 0.7f), topLeft, boxSize, corner, style = Stroke(4.5.dp.toPx()))
-            drawRoundRect(color, topLeft, boxSize, corner, style = Stroke(2.2.dp.toPx()))
+            drawRoundRect(Color.Black.copy(alpha = 0.7f), topLeft, boxSize, corner, style = targetHaloStroke)
+            drawRoundRect(color, topLeft, boxSize, corner, style = targetMainStroke)
         } else if (perspective != null) {
             val cosPhi = cos(perspective.angleRadians)
             val sinPhi = sin(perspective.angleRadians)
@@ -1688,15 +1868,15 @@ private fun LiveTrackingCanvasOverlay(
             rotate(angleDeg, c) {
                 val topLeft = Offset(c.x - majR, c.y - minR)
                 val ovalSize = Size(majR * 2f, minR * 2f)
-                drawOval(Color.Black.copy(alpha = 0.7f), topLeft, ovalSize, style = Stroke(width = 4.5.dp.toPx()))
-                drawOval(color, topLeft, ovalSize, style = Stroke(width = 2.2.dp.toPx()))
+                drawOval(Color.Black.copy(alpha = 0.7f), topLeft, ovalSize, style = targetHaloStroke)
+                drawOval(color, topLeft, ovalSize, style = targetMainStroke)
             }
         }
 
         // Precision hollow center reticle
         val ringR = 5.dp.toPx()
-        drawCircle(Color.Black.copy(alpha = 0.8f), ringR, c, style = Stroke(3.dp.toPx()))
-        drawCircle(color, ringR, c, style = Stroke(1.6.dp.toPx()))
+        drawCircle(Color.Black.copy(alpha = 0.8f), ringR, c, style = reticleHaloStroke)
+        drawCircle(color, ringR, c, style = reticleMainStroke)
     }
 }
 
@@ -3143,6 +3323,33 @@ private fun LiveSetSummaryOverlay(
                 }
             }
 
+            if (completed.recordedVideoFile != null) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = ShapeTokens.small,
+                    color = LiveGreen.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, LiveGreen.copy(alpha = 0.45f)),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = Spacing.sm, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_videocam),
+                            contentDescription = null,
+                            tint = LiveGreen,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.encoder_live_video_ready_badge),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+            }
+
             // Feature #5: Per-rep chips with 1-tap outlier removal when >1 rep
             if (reps.isNotEmpty()) {
                 val canRemove = reps.size > 1 && !saving
@@ -3286,6 +3493,19 @@ private fun SummaryMetricTile(
             )
         }
     }
+}
+
+@Composable
+private fun LiveHorizonLevelHost(
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    if (!enabled) return
+    val horizonReading = rememberCameraHorizonReading(enabled = true)
+    CameraHorizonLevelOverlay(
+        reading = horizonReading,
+        modifier = modifier,
+    )
 }
 
 private fun Context.findHostingActivity(): Activity? = when (this) {

@@ -36,9 +36,9 @@ class AwaitStateFlowTest {
         runBlocking {
             val flow = MutableStateFlow(1)
             launch(Dispatchers.Default) {
-                delay(20L)
+                delay(5L)
                 flow.value = 2
-                delay(20L)
+                delay(5L)
                 flow.value = 3
             }
 
@@ -51,7 +51,7 @@ class AwaitStateFlowTest {
         runBlocking {
             val flow = MutableStateFlow<String?>("pendiente")
             launch(Dispatchers.Default) {
-                delay(20L)
+                delay(5L)
                 flow.value = null
             }
 
@@ -73,12 +73,12 @@ class AwaitStateFlowTest {
         runBlocking {
             val flow = MutableStateFlow("pendiente")
             launch(Dispatchers.Default) {
-                delay(10L)
+                delay(5L)
                 flow.value = "pendiente-2"
             }
 
             val failure = runCatching {
-                flow.awaitValue("el valor listo", timeoutMillis = 500L) { it == "listo" }
+                flow.awaitValue("el valor listo", timeoutMillis = 60L) { it == "listo" }
             }.exceptionOrNull()
 
             assertTrue("un timeout no puede devolver un valor: $failure", failure is AssertionError)
@@ -112,7 +112,7 @@ class AwaitStateFlowTest {
     fun `el adaptador bloqueante espera la emision y devuelve el valor`() {
         val flow = MutableStateFlow("pendiente")
         val producer = thread(name = "await-state-flow-producer") {
-            Thread.sleep(20L)
+            Thread.sleep(5L)
             flow.value = "listo"
         }
         try {

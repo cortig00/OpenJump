@@ -1,5 +1,6 @@
 package com.openjump.app.ui.selector
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -31,7 +33,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -73,10 +78,15 @@ fun SportsTimeline(
     selectedTimeLabel: String = "--",
     highlightedRangePtsUs: Pair<Long, Long>? = null,
     highlightedRangeColor: Color = MaterialTheme.colorScheme.primary.copy(alpha = 0.28f),
+    onMarkerTap: ((Int) -> Unit)? = null,
+    showDragTooltip: Boolean = false,
+    darkSurface: Boolean = false,
 ) {
     var isDragging by remember(mapper) { mutableStateOf(false) }
     var dragFraction by remember(mapper) { mutableStateOf(0f) }
     var lastDragIndex by remember(mapper) { mutableStateOf<Int?>(null) }
+    var containerWidthPx by remember { mutableIntStateOf(0) }
+    var tooltipWidthPx by remember { mutableIntStateOf(0) }
     val markerDescriptions = remember(markers) { markers.joinToString { it.label } }
     val timelineDescription = stringResource(R.string.selector_timeline_description) +
         if (markerDescriptions.isNotBlank()) {
@@ -90,11 +100,16 @@ fun SportsTimeline(
         mapper.frameCount,
         selectedTimeLabel,
     )
-    val markerTopPx = with(LocalDensity.current) { 7.dp.toPx() }
-    val markerBottomPx = with(LocalDensity.current) { 22.dp.toPx() }
-    val rangeHalfHeightPx = with(LocalDensity.current) { 5.dp.toPx() }
-    val rangeCornerPx = with(LocalDensity.current) { 4.dp.toPx() }
-    val markerDotRadiusPx = with(LocalDensity.current) { 3.dp.toPx() }
+    val density = LocalDensity.current
+    val tickColor = if (darkSurface) {
+        Color.White.copy(alpha = 0.28f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+    }
+    val haptics = LocalHapticFeedback.current
+    val markerFrames = remember(markers, mapper) {
+        markers.map { mapper.indexAtFraction(mapper.fractionAtPts(it.ptsUs)) }.toSet()
+    }
 
     DisposableEffect(mapper) {
         onDispose {
@@ -102,42 +117,55 @@ fun SportsTimeline(
         }
     }
 
-    Box(
-        modifier = modifier.semantics { contentDescription = timelineDescription },
-    ) {
-        Canvas(
-            Modifier
-                .matchParentSize()
-                .padding(horizontal = 10.dp),
-        ) {
-            highlightedRangePtsUs?.let { (startPts, endPts) ->
-                val startX = mapper.fractionAtPts(startPts) * size.width
-                val endX = mapper.fractionAtPts(endPts) * size.width
-                val left = minOf(startX, endX)
-                val width = (maxOf(startX, endX) - left).coerceAtLeast(4f)
-                drawRoundRect(
-                    color = highlightedRangeColor,
-                    topLeft = Offset(left, center.y - rangeHalfHeightPx),
-                    size = Size(width, rangeHalfHeightPx * 2f),
-                    cornerRadius = CornerRadius(rangeCornerPx, rangeCornerPx),
-                )
-            }
-            markers.forEach { marker ->
-                val fraction = mapper.fractionAtPts(marker.ptsUs)
-                val x = fraction * size.width
-                drawLine(
-                    color = marker.color,
-                    start = Offset(x, markerTopPx),
-                    end = Offset(x, markerBottomPx),
-                    strokeWidth = 4f,
-                )
-                drawCircle(
-                    color = marker.color,
-                    radius = markerDotRadiusPx,
-                    center = Offset(x, markerTopPx),
-                )
+    val tapMarker by rememberUpdatedState(onMarkerTap)
+    val markerActions = if (enabled && onMarkerTap != null) {
+        markers.mapIndexed { i, marker ->
+            CustomAccessibilityAction(stringResource(R.string.selector_event_change_description, marker.label)) {
+                onMarkerTap(i)
+                true
             }
         }
+    } else emptyList()
+    val markerInput = if (markerActions.isEmpty()) Modifier else {
+        Modifier.pointerInput(markers, mapper) {
+            // Observe before Slider, but only claim the up of a tap. Drags still belong to Slider.
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                if (down.position.y > 24.dp.toPx()) return@awaitEachGesture
+                val inset = 10.dp.toPx()
+                val width = size.width - 2 * inset
+                val nearest = markers.indices.minByOrNull {
+                    abs(inset + mapper.fractionAtPts(markers[it].ptsUs) * width - down.position.x)
+                } ?: return@awaitEachGesture
+                val x = inset + mapper.fractionAtPts(markers[nearest].ptsUs) * width
+                if (abs(x - down.position.x) > 14.dp.toPx()) return@awaitEachGesture
+                while (true) {
+                    val change = awaitPointerEvent(PointerEventPass.Initial).changes.singleOrNull() ?: break
+                    if (change.id != down.id || change.isConsumed ||
+                        (change.position - down.position).getDistance() > viewConfiguration.touchSlop
+                    ) break
+                    if (!change.pressed) {
+                        change.consume()
+                        tapMarker?.invoke(nearest)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    Box(modifier = modifier.onSizeChanged { containerWidthPx = it.width }.then(markerInput)) {
+        // Isolated backdrop composable so scrubbing selectedIndex at 60Hz does not re-execute
+        // the static ruler ticks, range bar, and event markers Canvas.
+        SportsTimelineBackdrop(
+            mapper = mapper,
+            markers = markers,
+            highlightedRangePtsUs = highlightedRangePtsUs,
+            highlightedRangeColor = highlightedRangeColor,
+            tickColor = tickColor,
+            modifier = Modifier
+                .matchParentSize()
+                .padding(horizontal = 10.dp),
+        )
         Slider(
             value = if (isDragging) dragFraction else mapper.fractionAtIndex(selectedIndex),
             onValueChange = { fraction ->
@@ -149,6 +177,9 @@ fun SportsTimeline(
                 val frame = mapper.indexAtFraction(fraction)
                 onPreviewFrame(frame)
                 if (frame != lastDragIndex) {
+                    if (frame in markerFrames) {
+                        haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                    }
                     lastDragIndex = frame
                     onScrubToFrame(frame)
                 }
@@ -161,6 +192,18 @@ fun SportsTimeline(
             },
             enabled = enabled,
             valueRange = 0f..1f,
+            colors = if (darkSurface) {
+                SliderDefaults.colors(
+                    thumbColor = Color(0xFF71ECCC),
+                    activeTrackColor = Color(0xFF71ECCC),
+                    inactiveTrackColor = Color.White.copy(alpha = 0.24f),
+                    disabledThumbColor = Color.White.copy(alpha = 0.35f),
+                    disabledActiveTrackColor = Color.White.copy(alpha = 0.28f),
+                    disabledInactiveTrackColor = Color.White.copy(alpha = 0.14f),
+                )
+            } else {
+                SliderDefaults.colors()
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 // Keep Slider's native adjustable actions; only replace its
@@ -168,8 +211,100 @@ fun SportsTimeline(
                 .semantics {
                     contentDescription = timelineDescription
                     stateDescription = sliderDescription
+                    if (markerActions.isNotEmpty()) customActions = markerActions
                 },
         )
+        if (showDragTooltip && isDragging && containerWidthPx > 0) {
+            val insetPx = remember(density) { with(density) { 10.dp.toPx() } }
+            val offsetY = remember(density) { with(density) { (-20).dp.roundToPx() } }
+            val dragFrame = (lastDragIndex ?: selectedIndex) + 1
+            Surface(
+                color = if (darkSurface) Color(0xFF141916).copy(alpha = 0.94f) else MaterialTheme.colorScheme.inverseSurface,
+                contentColor = if (darkSurface) Color.White else MaterialTheme.colorScheme.inverseOnSurface,
+                border = if (darkSurface) BorderStroke(1.dp, Color(0xFF71ECCC).copy(alpha = 0.55f)) else null,
+                shape = CircleShape,
+                shadowElevation = 4.dp,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .zIndex(3f)
+                    .offset {
+                        val trackWidth = (containerWidthPx - insetPx * 2f).coerceAtLeast(1f)
+                        val anchorX = insetPx + dragFraction.coerceIn(0f, 1f) * trackWidth
+                        val maxOffset = (containerWidthPx - tooltipWidthPx).coerceAtLeast(0)
+                        val offsetX = (anchorX - tooltipWidthPx / 2f).roundToInt().coerceIn(0, maxOffset)
+                        IntOffset(offsetX, offsetY)
+                    }
+                    .onSizeChanged { tooltipWidthPx = it.width },
+            ) {
+                Text(
+                    text = "F$dragFrame · $selectedTimeLabel",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SportsTimelineBackdrop(
+    mapper: PtsTimelineMapper,
+    markers: List<TimelineMarker>,
+    highlightedRangePtsUs: Pair<Long, Long>?,
+    highlightedRangeColor: Color,
+    tickColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val markerTopPx = remember(density) { with(density) { 6.dp.toPx() } }
+    val markerBottomPx = remember(density) { with(density) { 24.dp.toPx() } }
+    val rangeHalfHeightPx = remember(density) { with(density) { 5.dp.toPx() } }
+    val rangeCornerPx = remember(density) { with(density) { 4.dp.toPx() } }
+    val markerDotRadiusPx = remember(density) { with(density) { 3.5.dp.toPx() } }
+    val markerStrokePx = remember(density) { with(density) { 2.dp.toPx() } }
+    val tickStrokePx = remember(density) { with(density) { 1.dp.toPx() } }
+    val majorHalfPx = remember(density) { with(density) { 4.dp.toPx() } }
+    val minorHalfPx = remember(density) { with(density) { 2.dp.toPx() } }
+    Canvas(modifier = modifier) {
+        val tickCount = 20
+        for (i in 0..tickCount) {
+            val tx = size.width * (i.toFloat() / tickCount)
+            val halfH = if (i % 5 == 0) majorHalfPx else minorHalfPx
+            drawLine(
+                color = tickColor,
+                start = Offset(tx, center.y - halfH),
+                end = Offset(tx, center.y + halfH),
+                strokeWidth = tickStrokePx,
+            )
+        }
+        highlightedRangePtsUs?.let { (startPts, endPts) ->
+            val startX = mapper.fractionAtPts(startPts) * size.width
+            val endX = mapper.fractionAtPts(endPts) * size.width
+            val left = minOf(startX, endX)
+            val width = (maxOf(startX, endX) - left).coerceAtLeast(4f)
+            drawRoundRect(
+                color = highlightedRangeColor,
+                topLeft = Offset(left, center.y - rangeHalfHeightPx),
+                size = Size(width, rangeHalfHeightPx * 2f),
+                cornerRadius = CornerRadius(rangeCornerPx, rangeCornerPx),
+            )
+        }
+        for (i in markers.indices) {
+            val marker = markers[i]
+            val x = mapper.fractionAtPts(marker.ptsUs) * size.width
+            drawLine(
+                color = marker.color,
+                start = Offset(x, markerTopPx),
+                end = Offset(x, markerBottomPx),
+                strokeWidth = markerStrokePx,
+            )
+            drawCircle(
+                color = marker.color,
+                radius = markerDotRadiusPx,
+                center = Offset(x, markerTopPx),
+            )
+        }
     }
 }
 
@@ -536,11 +671,7 @@ internal fun EncoderTrimTimeline(
         }
         val draggingTarget = activeDrag
         if (draggingTarget != null && containerWidthPx > 0) {
-            val trackWidth = (containerWidthPx - trackInsetPx * 2f).coerceAtLeast(1f)
-            val anchorX = trackInsetPx + mapper.fractionAtIndex(activeDragFrame) * trackWidth
-            val maxOffset = (containerWidthPx - tooltipWidthPx).coerceAtLeast(0)
-            val offsetX = (anchorX - tooltipWidthPx / 2f).roundToInt().coerceIn(0, maxOffset)
-            val offsetY = with(density) { (-26).dp.roundToPx() }
+            val offsetY = remember(density) { with(density) { (-26).dp.roundToPx() } }
             Surface(
                 color = MaterialTheme.colorScheme.inverseSurface,
                 contentColor = MaterialTheme.colorScheme.inverseOnSurface,
@@ -549,7 +680,13 @@ internal fun EncoderTrimTimeline(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .zIndex(3f)
-                    .offset { IntOffset(offsetX, offsetY) }
+                    .offset {
+                        val trackWidth = (containerWidthPx - trackInsetPx * 2f).coerceAtLeast(1f)
+                        val anchorX = trackInsetPx + mapper.fractionAtIndex(activeDragFrame) * trackWidth
+                        val maxOffset = (containerWidthPx - tooltipWidthPx).coerceAtLeast(0)
+                        val offsetX = (anchorX - tooltipWidthPx / 2f).roundToInt().coerceIn(0, maxOffset)
+                        IntOffset(offsetX, offsetY)
+                    }
                     .onSizeChanged { tooltipWidthPx = it.width },
             ) {
                 Text(

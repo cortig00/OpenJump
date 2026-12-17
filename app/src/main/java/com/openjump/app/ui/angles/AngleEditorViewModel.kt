@@ -10,6 +10,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.openjump.app.OpenJumpApp
 import com.openjump.app.R
 import com.openjump.app.angles.Angle
+import com.openjump.app.angles.AngleAutoAxis
+import com.openjump.app.angles.AngleClinicalMath
 import com.openjump.app.angles.AngleDiscardConfirmation
 import com.openjump.app.angles.AngleEditorDefaults
 import com.openjump.app.angles.AngleEditorOutcome
@@ -22,6 +24,7 @@ import com.openjump.app.angles.AngleId
 import com.openjump.app.angles.AngleMarker
 import com.openjump.app.angles.AngleMarkers
 import com.openjump.app.angles.AnglePoint
+import com.openjump.app.angles.AngleReadingFormula
 import com.openjump.app.data.AngleAnalysisDraft
 import com.openjump.app.data.AngleAnalysisEntity
 import com.openjump.app.data.AngleAnalysisSnapshot
@@ -726,6 +729,14 @@ private enum class OpeningFrameRender {
  *   suspendida vuelve a comprobar el cierre antes de publicar o mutar nada, así que un cierre
  *   durante `open`/`save`/`reopen` no resucita estado ni player.
  */
+internal class AnglePlacementSemanticsHolder {
+    @Volatile
+    var readingFormula: AngleReadingFormula = AngleReadingFormula.DIRECT
+
+    @Volatile
+    var autoAxis: AngleAutoAxis = AngleAutoAxis.NONE
+}
+
 internal class AngleEditorViewModel(
     private val store: AngleAnalysisStore,
     private val grants: AngleVideoGrants,
@@ -761,7 +772,13 @@ internal class AngleEditorViewModel(
      * test, no el de producción). La `factory` siempre lo aporta.
      */
     private val multiFrameSaveOwnership: AngleMultiFrameSaveOwnership? = null,
+    private val placementSemantics: AnglePlacementSemanticsHolder = AnglePlacementSemanticsHolder(),
 ) : ViewModel() {
+
+    fun setActivePlacementSemantics(formula: AngleReadingFormula, autoAxis: AngleAutoAxis) {
+        placementSemantics.readingFormula = formula
+        placementSemantics.autoAxis = autoAxis
+    }
 
     private val session = AngleViewerSession()
 
@@ -868,6 +885,7 @@ internal class AngleEditorViewModel(
     val videoUri: StateFlow<String?> = _videoUri.asStateFlow()
 
     val displayState: StateFlow<FrameDisplayState> get() = viewer.displayState
+    val playbackSpeed: StateFlow<Float> get() = viewer.playbackSpeed
     val loading: StateFlow<Boolean> get() = viewer.loading
     val error: StateFlow<String?> get() = viewer.error
     val player: StateFlow<ExoPlayer?> get() = viewer.player
@@ -1790,6 +1808,9 @@ internal class AngleEditorViewModel(
     /** Reproduce o pausa con el player existente; `false` si la acción se rechaza. */
     fun togglePlayback(): Boolean = withOpenVideo { viewer.togglePlayback() }
 
+    /** Ajusta la velocidad de reproducción del player existente (`0.1x`–`4x`). */
+    fun setPlaybackSpeed(speed: Float): Boolean = withOpenVideo { viewer.setPlaybackSpeed(speed) }
+
     /** Pausa explícita con el player existente (sin inventar frame si ya estaba en pausa). */
     fun pausePlayback(): Boolean = withOpenVideo { viewer.pausePlayback() }
 
@@ -2267,6 +2288,12 @@ internal class AngleEditorViewModel(
             session.editFrame(frameId) { editor, _ -> editor.cancelDraft() }
         }
 
+    /** Retrocede únicamente el último punto del borrador del fotograma indicado. */
+    fun undoMultiFrameDraftPoint(frameId: AngleFrameId): AngleMultiFrameResult =
+        multiFrameAction(mutating = true) { session ->
+            session.editFrame(frameId) { editor, _ -> editor.undoDraftPoint() }
+        }
+
     /** Selecciona un ángulo visible del fotograma, o limpia su selección con `null`. */
     fun selectMultiFrameAngle(frameId: AngleFrameId, angleId: AngleId?): AngleMultiFrameResult =
         multiFrameAction(mutating = true) { session ->
@@ -2619,6 +2646,7 @@ internal class AngleEditorViewModel(
         fun factory(defaults: AngleEditorDefaults): ViewModelProvider.Factory = viewModelFactory {
             initializer {
                 val app = this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY] as OpenJumpApp
+                val semanticsHolder = AnglePlacementSemanticsHolder()
                 AngleEditorViewModel(
                     store = RoomAngleAnalysisStore(app.angleRepository),
                     grants = ReconcilerAngleVideoGrants(app.videoUriGrantReconciler),
@@ -2657,24 +2685,31 @@ internal class AngleEditorViewModel(
                             metrics = AngleAnnotationMetrics(
                                 densityScale = app.resources.displayMetrics.density,
                             ),
-                            formatLabel = { _, degrees ->
+                            formatLabel = { angle, degrees ->
                                 val numberFormat = NumberFormat.getNumberInstance(
                                     app.resources.configuration.locales[0],
                                 ).apply {
                                     minimumFractionDigits = 1
                                     maximumFractionDigits = 1
                                 }
-                                app.getString(
-                                    R.string.angle_degrees_value,
-                                    numberFormat.format(degrees),
+                                val formula = semanticsHolder.readingFormula
+                                val reading = AngleClinicalMath.evaluate(angle.markers, degrees, formula)
+                                formatClinicalDegrees(
+                                    reading = reading,
+                                    formula = formula,
+                                    numberFormat = numberFormat,
+                                    degreesFormat = app.getString(R.string.angle_degrees_value),
                                 )
                             },
+                            readingFormulaProvider = { semanticsHolder.readingFormula },
+                            autoAxisProvider = { semanticsHolder.autoAxis },
                         ),
                     ),
                     // Dueño de aplicación: una vez comprometida la publicación, el resultado del
                     // guardado (y sus claves huérfanas) se entrega aunque este ViewModel se
                     // destruya. `viewModelScope` descartaría el valor de un tramo no cancelable.
                     multiFrameSaveOwnership = app.angleMultiFrameSaveOwnership,
+                    placementSemantics = semanticsHolder,
                 )
             }
         }

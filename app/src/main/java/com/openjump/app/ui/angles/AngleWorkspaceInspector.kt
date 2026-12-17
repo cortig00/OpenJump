@@ -29,6 +29,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import com.openjump.app.R
 import com.openjump.app.angles.Angle
+import com.openjump.app.angles.AngleAutoAxis
 import com.openjump.app.angles.AngleEditorState
 import com.openjump.app.angles.AngleMeasurement
 import com.openjump.app.angles.AngleId
@@ -93,6 +94,8 @@ internal fun AngleWorkspaceInspector(
     placementIntent: Boolean,
     enabled: Boolean,
     formatDegrees: (Double) -> String,
+    formatAngleLabel: ((Angle, Double) -> String)? = null,
+    autoAxis: AngleAutoAxis = AngleAutoAxis.NONE,
     onDismiss: () -> Unit,
     onStartAnotherAngle: () -> Unit,
     onSelectAngle: (AngleId) -> Unit,
@@ -192,10 +195,11 @@ internal fun AngleWorkspaceInspector(
                 Box(
                     modifier = Modifier.testTag(angleInspectorRowTag(angle.id)),
                 ) {
+                    val rawDeg = (angle.measurement as AngleMeasurement.Measured).degrees
                     AngleRow(
                         angle = angle,
                         selected = angle.id == editor?.selectedAngleId,
-                        degreesText = formatDegrees((angle.measurement as AngleMeasurement.Measured).degrees),
+                        degreesText = formatAngleLabel?.invoke(angle, rawDeg) ?: formatDegrees(rawDeg),
                         hiddenLabel = stringResource(R.string.angle_hidden),
                         onSelect = {
                             // Inspeccionar un ángulo conserva el borrador A/B pendiente; solo cambia
@@ -265,8 +269,20 @@ internal fun AngleWorkspaceInspector(
             }
             if (geometry != null) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                val controlTarget = target ?: AngleAccessibleTarget.Draft(
+                    if (autoAxis != AngleAutoAxis.NONE) AngleMarker.B else AngleMarker.A,
+                )
+                val resolvedControlTarget = if (
+                    autoAxis != AngleAutoAxis.NONE &&
+                    controlTarget is AngleAccessibleTarget.Draft &&
+                    controlTarget.marker == AngleMarker.A
+                ) {
+                    AngleAccessibleTarget.Draft(AngleMarker.B)
+                } else {
+                    controlTarget
+                }
                 AngleAccessiblePointControls(
-                    target = target ?: AngleAccessibleTarget.Draft(AngleMarker.A),
+                    target = resolvedControlTarget,
                     geometry = geometry,
                     marker = marker,
                     enabled = enabled,
@@ -292,47 +308,6 @@ internal fun AngleWorkspaceInspector(
                     },
                     showToggle = false,
                 )
-            }
-            // Encuadre real de la FOTO en el inspector: zoom relativo ± y reset 1x, mismo estado
-            // hoisted que el mapper del bitmap/overlay. Objetivos 48dp.
-            if (geometry != null && crop != null &&
-                onZoomIn != null && onZoomOut != null && onResetCrop != null
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                ) {
-                    TextButton(
-                        onClick = onZoomOut,
-                        enabled = enabled && crop.zoom > com.openjump.app.ui.selector.MIN_CROP_ZOOM,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = Spacing.xxxl)
-                            .testTag(ANGLE_INSPECTOR_ZOOM_OUT_TAG),
-                    ) {
-                        Text(stringResource(R.string.angle_workspace_zoom_out))
-                    }
-                    TextButton(
-                        onClick = onZoomIn,
-                        enabled = enabled && crop.zoom < com.openjump.app.ui.selector.MAX_CROP_ZOOM,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = Spacing.xxxl)
-                            .testTag(ANGLE_INSPECTOR_ZOOM_IN_TAG),
-                    ) {
-                        Text(stringResource(R.string.angle_workspace_zoom_in))
-                    }
-                    TextButton(
-                        onClick = onResetCrop,
-                        enabled = enabled,
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = Spacing.xxxl)
-                            .testTag(ANGLE_INSPECTOR_ZOOM_RESET_TAG),
-                    ) {
-                        Text(stringResource(R.string.angle_workspace_zoom_reset))
-                    }
-                }
             }
         }
     }

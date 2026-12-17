@@ -30,10 +30,14 @@ data class PlateEllipseTarget(
     val majorDiameterPx: Double get() = semiMajorPx * 2.0
     val minorDiameterPx: Double get() = semiMinorPx * 2.0
     val perspectiveRatio: Double get() = (semiMinorPx / semiMajorPx).coerceIn(0.0, 1.0)
+    internal val cosAngle: Double = cos(angleRadians)
+    internal val sinAngle: Double = sin(angleRadians)
+    private val invMajorSq: Double = 1.0 / (semiMajorPx * semiMajorPx)
+    private val invMinorSq: Double = 1.0 / (semiMinorPx * semiMinorPx)
 
     fun axisAlignedBoundingSize(): Pair<Double, Double> {
-        val c = cos(angleRadians)
-        val s = sin(angleRadians)
+        val c = cosAngle
+        val s = sinAngle
         return (2.0 * hypot(semiMajorPx * c, semiMinorPx * s)) to
             (2.0 * hypot(semiMajorPx * s, semiMinorPx * c))
     }
@@ -41,11 +45,9 @@ data class PlateEllipseTarget(
     fun normalizedDistance(point: ImagePoint, center: ImagePoint): Double {
         val dx = point.x - center.x
         val dy = point.y - center.y
-        val c = cos(angleRadians)
-        val s = sin(angleRadians)
-        val u = dx * c + dy * s
-        val v = -dx * s + dy * c
-        return sqrt((u * u) / (semiMajorPx * semiMajorPx) + (v * v) / (semiMinorPx * semiMinorPx))
+        val u = dx * cosAngle + dy * sinAngle
+        val v = -dx * sinAngle + dy * cosAngle
+        return sqrt(u * u * invMajorSq + v * v * invMinorSq)
     }
 
     companion object {
@@ -72,6 +74,43 @@ internal data class EllipticalRimSignature(
     val sectorPolarities: List<Double>? = null,
 ) {
     val meanRadiusPx: Double get() = 0.5 * (semiMajorPx + semiMinorPx)
+
+    /** Precomputed 48-ray perimeter offsets and unit outward normals (constant across frames). */
+    internal val rimOffsetsX: DoubleArray by lazy(LazyThreadSafetyMode.PUBLICATION) { precomputedGeometry().first }
+    internal val rimOffsetsY: DoubleArray by lazy(LazyThreadSafetyMode.PUBLICATION) { precomputedGeometry().second }
+    internal val rimNormalsX: DoubleArray by lazy(LazyThreadSafetyMode.PUBLICATION) { precomputedGeometry().third }
+    internal val rimNormalsY: DoubleArray by lazy(LazyThreadSafetyMode.PUBLICATION) { precomputedGeometry().fourth }
+
+    private class RimGeom(
+        val first: DoubleArray,
+        val second: DoubleArray,
+        val third: DoubleArray,
+        val fourth: DoubleArray,
+    )
+
+    private val cachedRimGeom: RimGeom by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val count = EllipticalPlateReanchor.RAY_COUNT
+        val ox = DoubleArray(count)
+        val oy = DoubleArray(count)
+        val nx = DoubleArray(count)
+        val ny = DoubleArray(count)
+        val cosPhi = cos(angleRadians)
+        val sinPhi = sin(angleRadians)
+        for (i in 0 until count) {
+            val cosT = EllipticalPlateReanchor.cosTable[i]
+            val sinT = EllipticalPlateReanchor.sinTable[i]
+            ox[i] = (semiMajorPx * cosT) * cosPhi - (semiMinorPx * sinT) * sinPhi
+            oy[i] = (semiMajorPx * cosT) * sinPhi + (semiMinorPx * sinT) * cosPhi
+            val nLocalX = semiMinorPx * cosT
+            val nLocalY = semiMajorPx * sinT
+            val nLen = hypot(nLocalX, nLocalY).coerceAtLeast(1e-9)
+            nx[i] = (nLocalX / nLen) * cosPhi - (nLocalY / nLen) * sinPhi
+            ny[i] = (nLocalX / nLen) * sinPhi + (nLocalY / nLen) * cosPhi
+        }
+        RimGeom(ox, oy, nx, ny)
+    }
+
+    private fun precomputedGeometry(): RimGeom = cachedRimGeom
 }
 
 internal data class EllipticalReanchorEstimate(
@@ -137,7 +176,7 @@ internal data class EllipticalReanchorEstimate(
  */
 internal object EllipticalPlateReanchor {
 
-    private const val RAY_COUNT = 48
+    internal const val RAY_COUNT = 48
     private const val SECTOR_COUNT = 12
     private const val MIN_SEMI_MINOR_PX = 10.0
     private const val MIN_GRADIENT_STRENGTH = 12.0
@@ -149,8 +188,8 @@ internal object EllipticalPlateReanchor {
     private const val MIN_TRACK_SUPPORT = 0.28
     private const val MIN_TRACK_SECTORS = 4
 
-    private val cosTable = DoubleArray(RAY_COUNT) { i -> cos(2.0 * PI * i / RAY_COUNT) }
-    private val sinTable = DoubleArray(RAY_COUNT) { i -> sin(2.0 * PI * i / RAY_COUNT) }
+    internal val cosTable = DoubleArray(RAY_COUNT) { i -> cos(2.0 * PI * i / RAY_COUNT) }
+    internal val sinTable = DoubleArray(RAY_COUNT) { i -> sin(2.0 * PI * i / RAY_COUNT) }
 
     fun learnSignature(
         frame: GrayFrame,
@@ -180,13 +219,15 @@ internal object EllipticalPlateReanchor {
             val nLen = hypot(nLocalX, nLocalY).coerceAtLeast(1e-9)
             val nx = (nLocalX / nLen) * cosPhi - (nLocalY / nLen) * sinPhi
             val ny = (nLocalX / nLen) * sinPhi + (nLocalY / nLen) * cosPhi
-            sampleBilinear(frame, px - probeOffset * nx, py - probeOffset * ny)?.let { v ->
-                if (v < minRimLuma) minRimLuma = v
-                if (v > maxRimLuma) maxRimLuma = v
+            val vIn = sampleBilinear(frame, px - probeOffset * nx, py - probeOffset * ny)
+            if (!vIn.isNaN()) {
+                if (vIn < minRimLuma) minRimLuma = vIn
+                if (vIn > maxRimLuma) maxRimLuma = vIn
             }
-            sampleBilinear(frame, px + probeOffset * nx, py + probeOffset * ny)?.let { v ->
-                if (v < minRimLuma) minRimLuma = v
-                if (v > maxRimLuma) maxRimLuma = v
+            val vOut = sampleBilinear(frame, px + probeOffset * nx, py + probeOffset * ny)
+            if (!vOut.isNaN()) {
+                if (vOut < minRimLuma) minRimLuma = vOut
+                if (vOut > maxRimLuma) maxRimLuma = vOut
             }
         }
         val rimSpan = if (minRimLuma.isFinite() && maxRimLuma.isFinite()) maxRimLuma - minRimLuma else 0.0
@@ -204,6 +245,7 @@ internal object EllipticalPlateReanchor {
         val sectorPosSum = DoubleArray(SECTOR_COUNT)
         val sectorNegSum = DoubleArray(SECTOR_COUNT)
 
+        val scratch = reanchorScratch.get()!!
         for (i in 0 until RAY_COUNT) {
             val cosT = cosTable[i]
             val sinT = sinTable[i]
@@ -215,25 +257,30 @@ internal object EllipticalPlateReanchor {
             val nx = (nLocalX / nLen) * cosPhi - (nLocalY / nLen) * sinPhi
             val ny = (nLocalX / nLen) * sinPhi + (nLocalY / nLen) * cosPhi
 
-            val best = bestNormalEdge(
-                frame = frame,
-                px = px,
-                py = py,
-                nx = nx,
-                ny = ny,
-                searchBand = band,
-                requiredPolarity = 0.0,
-                minGradThreshold = effectiveMinGrad,
-            ) ?: continue
+            if (!bestNormalEdgeInto(
+                    frame = frame,
+                    px = px,
+                    py = py,
+                    nx = nx,
+                    ny = ny,
+                    searchBand = band,
+                    requiredPolarity = 0.0,
+                    minGradThreshold = effectiveMinGrad,
+                    scratch = scratch,
+                )
+            ) {
+                continue
+            }
+            val signedGrad = scratch.peakSignedGradient
             val sector = (i * SECTOR_COUNT) / RAY_COUNT
-            if (best.signedGradient > 0.0) {
-                posSum += abs(best.signedGradient)
+            if (signedGrad > 0.0) {
+                posSum += abs(signedGrad)
                 sectorPosCount[sector]++
-                sectorPosSum[sector] += abs(best.signedGradient)
+                sectorPosSum[sector] += abs(signedGrad)
             } else {
-                negSum += abs(best.signedGradient)
+                negSum += abs(signedGrad)
                 sectorNegCount[sector]++
-                sectorNegSum[sector] += abs(best.signedGradient)
+                sectorNegSum[sector] += abs(signedGrad)
             }
         }
 
@@ -308,49 +355,50 @@ internal object EllipticalPlateReanchor {
     ): EllipticalReanchorEstimate? {
         val a = signature.semiMajorPx
         val b = signature.semiMinorPx
-        val phi = signature.angleRadians
-        val cosPhi = cos(phi)
-        val sinPhi = sin(phi)
         val searchBand = searchBandOverride ?: max(4.0, min(15.0, a * 0.24))
         val minGrad = max(signature.minGradientThreshold, signature.baselineGradient * 0.14)
 
-        val rayIndices = IntArray(RAY_COUNT)
-        val normalXs = DoubleArray(RAY_COUNT)
-        val normalYs = DoubleArray(RAY_COUNT)
-        val normalOffsets = DoubleArray(RAY_COUNT)
-        val rayWeights = DoubleArray(RAY_COUNT)
+        val scratch = reanchorScratch.get()!!
+        val rayIndices = scratch.rayIndices
+        val normalXs = scratch.normalXs
+        val normalYs = scratch.normalYs
+        val normalOffsets = scratch.normalOffsets
+        val rayWeights = scratch.rayWeights
+        val rimOffsetsX = signature.rimOffsetsX
+        val rimOffsetsY = signature.rimOffsetsY
+        val rimNormalsX = signature.rimNormalsX
+        val rimNormalsY = signature.rimNormalsY
         var validCount = 0
 
         for (i in 0 until RAY_COUNT) {
-            val cosT = cosTable[i]
-            val sinT = sinTable[i]
-            val px = predictedCenter.x + (a * cosT) * cosPhi - (b * sinT) * sinPhi
-            val py = predictedCenter.y + (a * cosT) * sinPhi + (b * sinT) * cosPhi
-            val nLocalX = b * cosT
-            val nLocalY = a * sinT
-            val nLen = hypot(nLocalX, nLocalY).coerceAtLeast(1e-9)
-            val nx = (nLocalX / nLen) * cosPhi - (nLocalY / nLen) * sinPhi
-            val ny = (nLocalX / nLen) * sinPhi + (nLocalY / nLen) * cosPhi
+            val px = predictedCenter.x + rimOffsetsX[i]
+            val py = predictedCenter.y + rimOffsetsY[i]
+            val nx = rimNormalsX[i]
+            val ny = rimNormalsY[i]
             val sector = (i * SECTOR_COUNT) / RAY_COUNT
             val requiredPolarity = signature.sectorPolarities?.getOrNull(sector) ?: signature.expectedPolarity
 
-            val best = bestNormalEdge(
-                frame = frame,
-                px = px,
-                py = py,
-                nx = nx,
-                ny = ny,
-                searchBand = searchBand,
-                requiredPolarity = requiredPolarity,
-                minGradThreshold = minGrad,
-            ) ?: continue
-            val mag = abs(best.signedGradient)
+            if (!bestNormalEdgeInto(
+                    frame = frame,
+                    px = px,
+                    py = py,
+                    nx = nx,
+                    ny = ny,
+                    searchBand = searchBand,
+                    requiredPolarity = requiredPolarity,
+                    minGradThreshold = minGrad,
+                    scratch = scratch,
+                )
+            ) {
+                continue
+            }
+            val mag = abs(scratch.peakSignedGradient)
             if (mag < minGrad) continue
             rayIndices[validCount] = i
             normalXs[validCount] = nx
             normalYs[validCount] = ny
             // First-order normal residual: s_obs ≈ dx * nx + dy * ny
-            normalOffsets[validCount] = best.offsetPx
+            normalOffsets[validCount] = scratch.peakOffsetPx
             rayWeights[validCount] = (mag / signature.baselineGradient).coerceIn(0.25, 2.0)
             validCount++
         }
@@ -362,7 +410,8 @@ internal object EllipticalPlateReanchor {
         var dx = 0.0
         var dy = 0.0
         val inlierTol = max(1.75, b * 0.055)
-        val workingWeights = DoubleArray(validCount) { rayWeights[it] }
+        val workingWeights = scratch.workingWeights
+        for (k in 0 until validCount) workingWeights[k] = rayWeights[k]
         val ridge = 1e-3
 
         for (pass in 0 until 3) {
@@ -404,8 +453,9 @@ internal object EllipticalPlateReanchor {
         val correction = hypot(dx, dy)
         if (correction > maxCorrectionPx) return null
 
-        val inlierResiduals = mutableListOf<Double>()
-        val sectors = BooleanArray(SECTOR_COUNT)
+        val inlierResiduals = scratch.inlierResiduals
+        var inlierCount = 0
+        var sectorMask = 0
         var infoXX = 0.0
         var infoXY = 0.0
         var infoYY = 0.0
@@ -417,8 +467,8 @@ internal object EllipticalPlateReanchor {
             val o = normalOffsets[k]
             val residual = abs(dx * nx + dy * ny - o)
             if (residual <= inlierTol) {
-                inlierResiduals += residual
-                sectors[(rayIndices[k] * SECTOR_COUNT) / RAY_COUNT] = true
+                inlierResiduals[inlierCount++] = residual
+                sectorMask = sectorMask or (1 shl ((rayIndices[k] * SECTOR_COUNT) / RAY_COUNT))
                 val w = rayWeights[k]
                 infoXX += w * nx * nx
                 infoXY += w * nx * ny
@@ -428,12 +478,12 @@ internal object EllipticalPlateReanchor {
             }
         }
 
-        val supportFraction = inlierResiduals.size.toDouble() / RAY_COUNT
-        val coveredSectors = sectors.count { it }
+        val supportFraction = inlierCount.toDouble() / RAY_COUNT
+        val coveredSectors = Integer.bitCount(sectorMask)
         if (supportFraction < minSupportOverride || coveredSectors < minSectorsOverride) return null
 
-        inlierResiduals.sort()
-        val medianResidual = inlierResiduals[inlierResiduals.size / 2]
+        java.util.Arrays.sort(inlierResiduals, 0, inlierCount)
+        val medianResidual = inlierResiduals[inlierCount / 2]
         if (medianResidual > max(1.6, b * 0.05)) return null
 
         val traceHalf = 0.5 * (infoXX + infoYY)
@@ -460,9 +510,7 @@ internal object EllipticalPlateReanchor {
         )
     }
 
-    private data class NormalPeak(val offsetPx: Double, val signedGradient: Double)
-
-    private fun bestNormalEdge(
+    private fun bestNormalEdgeInto(
         frame: GrayFrame,
         px: Double,
         py: Double,
@@ -471,7 +519,8 @@ internal object EllipticalPlateReanchor {
         searchBand: Double,
         requiredPolarity: Double,
         minGradThreshold: Double = MIN_GRADIENT_STRENGTH,
-    ): NormalPeak? {
+        scratch: ReanchorScratch,
+    ): Boolean {
         val steps = (2.0 * searchBand).roundToInt().coerceAtLeast(2)
         val stepSize = (2.0 * searchBand) / steps
 
@@ -479,31 +528,68 @@ internal object EllipticalPlateReanchor {
         var bestScore = 0.0
         var bestSigned = 0.0
         var bestIdx = -1
-        val grads = DoubleArray(steps + 1)
-        val offsets = DoubleArray(steps + 1)
+        val needed = steps + 1
+        val grads = scratch.ensureGrads(needed)
+        val offsets = scratch.ensureOffsets(needed)
+        val w = frame.width
+        val maxX = w - 2.001
+        val maxY = frame.height - 2.001
+        val data = frame.pixels
+        val minGradSq = minGradThreshold * minGradThreshold
+        val invBand = 1.0 / searchBand
 
         for (s in 0..steps) {
             val off = -searchBand + s * stepSize
             offsets[s] = off
+            grads[s] = 0.0
             val sx = px + off * nx
             val sy = py + off * ny
-            val left = sampleBilinear(frame, sx - 1.0, sy) ?: continue
-            val right = sampleBilinear(frame, sx + 1.0, sy) ?: continue
-            val up = sampleBilinear(frame, sx, sy - 1.0) ?: continue
-            val down = sampleBilinear(frame, sx, sy + 1.0) ?: continue
+            // Bounds check for (sx ± 1, sy) and (sx, sy ± 1) in a single fused bilinear pass.
+            if (sx < 1.0 || sy < 1.0 || sx > maxX || sy > maxY) continue
+            val x0 = sx.toInt()
+            val y0 = sy.toInt()
+            val fx = sx - x0
+            val fy = sy - y0
+            val oneMinusFx = 1.0 - fx
+            val oneMinusFy = 1.0 - fy
+            val base = y0 * w + x0
+            val rowAbove = base - w
+            val rowBelow = base + w
+            val rowBelow2 = rowBelow + w
+
+            // Bilinear at (sx - 1, sy) and (sx + 1, sy) share fx, fy, and rows base / rowBelow.
+            val l00 = data[base - 1].toInt() and 0xFF
+            val c00 = data[base].toInt() and 0xFF
+            val r00 = data[base + 1].toInt() and 0xFF
+            val r20 = data[base + 2].toInt() and 0xFF
+            val l01 = data[rowBelow - 1].toInt() and 0xFF
+            val c01 = data[rowBelow].toInt() and 0xFF
+            val r01 = data[rowBelow + 1].toInt() and 0xFF
+            val r21 = data[rowBelow + 2].toInt() and 0xFF
+            val left = (l00 * oneMinusFx + c00 * fx) * oneMinusFy + (l01 * oneMinusFx + c01 * fx) * fy
+            val right = (r00 * oneMinusFx + r20 * fx) * oneMinusFy + (r01 * oneMinusFx + r21 * fx) * fy
             val gx = right - left
+
+            // Bilinear at (sx, sy - 1) and (sx, sy + 1) share fx, fy, and c00/r00/c01/r01.
+            val u00 = data[rowAbove].toInt() and 0xFF
+            val u10 = data[rowAbove + 1].toInt() and 0xFF
+            val d01 = data[rowBelow2].toInt() and 0xFF
+            val d11 = data[rowBelow2 + 1].toInt() and 0xFF
+            val up = (u00 * oneMinusFx + u10 * fx) * oneMinusFy + (c00 * oneMinusFx + r00 * fx) * fy
+            val down = (c01 * oneMinusFx + r01 * fx) * oneMinusFy + (d01 * oneMinusFx + d11 * fx) * fy
             val gy = down - up
-            val gradMag = hypot(gx, gy)
-            if (gradMag < minGradThreshold) continue
+
+            val gradMagSq = gx * gx + gy * gy
+            if (gradMagSq < minGradSq) continue
+            val gradMag = sqrt(gradMagSq)
             val g = gx * nx + gy * ny
-            val alignment = abs(g) / gradMag
+            val absG = abs(g)
+            val alignment = absG / gradMag
             if (alignment < MIN_NORMAL_ALIGNMENT) continue
             grads[s] = g
-            val polarityOk = requiredPolarity == 0.0 || g * requiredPolarity > 0.0
-            if (!polarityOk) continue
-            val mag = abs(g)
-            val normDist = off / searchBand
-            val weighted = mag * alignment * (1.0 - 0.15 * normDist * normDist)
+            if (requiredPolarity != 0.0 && g * requiredPolarity <= 0.0) continue
+            val normDist = off * invBand
+            val weighted = absG * alignment * (1.0 - 0.15 * normDist * normDist)
             if (weighted > bestScore) {
                 bestScore = weighted
                 bestSigned = g
@@ -511,7 +597,7 @@ internal object EllipticalPlateReanchor {
                 bestIdx = s
             }
         }
-        if (bestIdx < 0 || abs(bestSigned) < minGradThreshold) return null
+        if (bestIdx < 0 || abs(bestSigned) < minGradThreshold) return false
 
         var refinedOff = bestOff
         if (bestIdx in 1 until steps) {
@@ -524,11 +610,14 @@ internal object EllipticalPlateReanchor {
                 refinedOff = offsets[bestIdx] + shift
             }
         }
-        return NormalPeak(refinedOff, bestSigned)
+        scratch.peakOffsetPx = refinedOff
+        scratch.peakSignedGradient = bestSigned
+        return true
     }
 
-    private fun sampleBilinear(frame: GrayFrame, x: Double, y: Double): Double? {
-        if (x < 0.0 || y < 0.0 || x > frame.width - 1.001 || y > frame.height - 1.001) return null
+    /** Primitive bilinear sample returning [Double.NaN] when out of bounds (zero Double boxing). */
+    private fun sampleBilinear(frame: GrayFrame, x: Double, y: Double): Double {
+        if (x < 0.0 || y < 0.0 || x > frame.width - 1.001 || y > frame.height - 1.001) return Double.NaN
         val x0 = x.toInt()
         val y0 = y.toInt()
         val fx = x - x0
@@ -545,4 +634,30 @@ internal object EllipticalPlateReanchor {
         val bottom = v01 + (v11 - v01) * fx
         return top + (bottom - top) * fy
     }
+
+    private class ReanchorScratch {
+        val rayIndices = IntArray(RAY_COUNT)
+        val normalXs = DoubleArray(RAY_COUNT)
+        val normalYs = DoubleArray(RAY_COUNT)
+        val normalOffsets = DoubleArray(RAY_COUNT)
+        val rayWeights = DoubleArray(RAY_COUNT)
+        val workingWeights = DoubleArray(RAY_COUNT)
+        val inlierResiduals = DoubleArray(RAY_COUNT)
+        var peakOffsetPx: Double = 0.0
+        var peakSignedGradient: Double = 0.0
+        private var grads = DoubleArray(64)
+        private var offsets = DoubleArray(64)
+
+        fun ensureGrads(size: Int): DoubleArray {
+            if (grads.size < size) grads = DoubleArray(size)
+            return grads
+        }
+
+        fun ensureOffsets(size: Int): DoubleArray {
+            if (offsets.size < size) offsets = DoubleArray(size)
+            return offsets
+        }
+    }
+
+    private val reanchorScratch = ThreadLocal.withInitial { ReanchorScratch() }
 }

@@ -3,11 +3,15 @@ package com.openjump.app.ui.encoder
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Bitmap
+import android.view.WindowInsets
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivityResultRegistryOwner
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.rememberNavController
+import com.openjump.app.ui.OpenJumpNavHost
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -73,6 +77,7 @@ class EncoderSetupUiInstrumentedTest {
                         onAthleteSelected = { selectedId = it },
                         onImport = { _, _, _ -> importCalls++ },
                         onRecord = { setup, athlete -> recorded = setup to athlete; recordCalls++ },
+                        initialExercise = EncoderExercise.BENCH_PRESS,
                         initialDefaultLoadsKg = defaults,
                     )
                 }
@@ -187,7 +192,7 @@ class EncoderSetupUiInstrumentedTest {
         compose.onNodeWithTag("encoder-exercise-bench_press").assertIsSelected()
         capture("02-exercise-list")
         compose.onNodeWithTag("encoder-exercise-squat").performScrollTo().performClick()
-        compose.onNodeWithTag("encoder-setup-athlete").performScrollTo().performClick()
+        compose.onNodeWithTag("encoder-setup-athlete").assertIsDisplayed().performClick()
         compose.onNodeWithText("Athlete B").performScrollTo().performClick()
         enterLoad("40")
         compose.onNodeWithTag("encoder-setup-record").assertIsEnabled().performClick()
@@ -213,13 +218,13 @@ class EncoderSetupUiInstrumentedTest {
         enterLoad("40")
         compose.onNodeWithTag("encoder-setup-import").assertIsNotEnabled()
         compose.onNodeWithTag("encoder-setup-record").assertIsNotEnabled()
-        compose.onNodeWithTag("encoder-setup-athlete").performScrollTo().performClick()
+        compose.onNodeWithTag("encoder-setup-athlete").assertIsDisplayed().performClick()
         compose.onNodeWithText(label(R.string.athlete_selector_empty)).assertIsDisplayed()
     }
 
     @Test fun athleteLoadingKeepsTheCompactSelectorDisabled() {
         render(loading = true, athletes = emptyList())
-        compose.onNodeWithTag("encoder-setup-athlete").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithTag("encoder-setup-athlete").assertIsDisplayed().assertIsNotEnabled()
         compose.onNodeWithTag("encoder-setup-import").assertIsNotEnabled()
     }
 
@@ -271,5 +276,45 @@ class EncoderSetupUiInstrumentedTest {
         compose.onNodeWithText("lb").assertExists()
         compose.onNodeWithTag("encoder-setup-record").performClick()
         assertEquals(45.359237, recorded!!.first.loadKg, 0.000001)
+    }
+
+    @Test fun loadFocusExcludesKeyboardOnceWithoutPanningHeaderOrHidingEditor() {
+        lateinit var nav: NavHostController
+        var hideIme: () -> Unit = {}
+        compose.setContent {
+            val controller = rememberNavController()
+            val keyboard = LocalSoftwareKeyboardController.current
+            SideEffect { nav = controller; hideIme = { keyboard?.hide() } }
+            OpenJumpTheme { OpenJumpNavHost(controller) }
+        }
+        compose.waitForIdle()
+        compose.runOnIdle { nav.navigate("encoder/setup") }
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithTag("encoder-setup-load").fetchSemanticsNodes().isNotEmpty()
+        }
+        val title = compose.onNodeWithText(compose.activity.getString(R.string.encoder_setup_title))
+        val titleTopBefore = title.fetchSemanticsNode().boundsInWindow.top
+        compose.onNodeWithTag("encoder-setup-load").performScrollTo().performClick()
+        compose.onNodeWithTag("weight-ruler-sheet").assertIsDisplayed()
+        compose.onNodeWithTag("weight-ruler-toggle-mode").performClick()
+        val editor = compose.onNodeWithTag("weight-ruler-manual-input")
+        try {
+            compose.waitUntil(5_000) {
+                compose.activity.window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true
+            }
+            compose.waitForIdle()
+            InstrumentationRegistry.getInstrumentation().uiAutomation.waitForIdle(300, 5_000)
+            val ime = compose.activity.window.decorView.rootWindowInsets.getInsets(WindowInsets.Type.ime()).bottom
+            assertTrue("Native keyboard exclusion must be nonzero", ime > 0)
+            editor.assertIsDisplayed().assertIsFocused()
+            assertEquals("Keyboard must not pan the header", titleTopBefore, title.fetchSemanticsNode().boundsInWindow.top, 1f)
+            editor.performTextReplacement("40")
+            editor.assertTextContains("40")
+            compose.onNodeWithTag("weight-ruler-confirm").assertIsDisplayed().assertIsEnabled().performClick()
+            compose.onNodeWithTag("encoder-setup-load").assertTextContains("40")
+        } finally {
+            compose.runOnUiThread { hideIme(); nav.popBackStack() }
+            compose.waitForIdle()
+        }
     }
 }

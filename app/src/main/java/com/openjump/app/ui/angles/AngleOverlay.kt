@@ -15,12 +15,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.pointerInput
@@ -35,9 +40,13 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.openjump.app.angles.Angle
+import com.openjump.app.angles.AngleAutoAxis
+import com.openjump.app.angles.AngleClinicalMath
 import com.openjump.app.angles.AngleEditorOutcome
 import com.openjump.app.angles.AngleEditorState
 import com.openjump.app.angles.AngleFrameConfirmation
@@ -45,14 +54,18 @@ import com.openjump.app.angles.AngleId
 import com.openjump.app.angles.AngleMarker
 import com.openjump.app.angles.AngleMeasurement
 import com.openjump.app.angles.AnglePoint
+import com.openjump.app.angles.AngleReadingFormula
 import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.ui.selector.ContentRect
 import com.openjump.app.ui.selector.VideoCoordinateMapper
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -191,6 +204,9 @@ fun AngleOverlay(
     previewConfirmation: AngleFrameConfirmation? = null,
     onPreviewActiveChanged: ((Boolean) -> Unit)? = null,
     abortPlacementOnMultitouch: Boolean = false,
+    readingFormula: AngleReadingFormula = AngleReadingFormula.DIRECT,
+    autoAxis: AngleAutoAxis = AngleAutoAxis.NONE,
+    loupeBitmap: ImageBitmap? = null,
 ) {
     val latestMapper by rememberUpdatedState(mapper)
     val latestState by rememberUpdatedState(state)
@@ -226,6 +242,7 @@ fun AngleOverlay(
     val latestOnMoveDraftMarker by rememberUpdatedState(onMoveDraftMarker)
     val latestFormatLabel by rememberUpdatedState(formatLabel)
     val latestMarkerLabel by rememberUpdatedState(markerLabel)
+    val latestAutoAxis by rememberUpdatedState(autoAxis)
 
     val density = LocalDensity.current
     val metrics = remember(density) {
@@ -407,6 +424,9 @@ fun AngleOverlay(
                                     handle = handle,
                                     point = targetPoint,
                                     confirmation = confirmation,
+                                    autoAxis = latestAutoAxis,
+                                    imageWidth = latestMapper.video.width.toDouble(),
+                                    imageHeight = latestMapper.video.height.toDouble(),
                                 ) ?: continue
                                 preview = AngleOverlayPreview(
                                     base = base,
@@ -466,7 +486,7 @@ fun AngleOverlay(
                             val angleId = handle?.angleId
                             if (angleId == null && handle != null) {
                                 latestOnMoveDraftMarker(handle.marker, targetPoint)
-                            } else if (angleId != null && handle != null) {
+                            } else if (angleId != null) {
                                 latestOnMoveMarker(angleId, handle.marker, targetPoint)
                             }
                         }
@@ -496,12 +516,19 @@ fun AngleOverlay(
         }
     }
 
-    val textMeasurer = rememberTextMeasurer()
+    // Default TextMeasurer cacheSize (8) thrashes during 60/120fps angle dragging with multiple
+    // angles + A/B/C glyphs + loupe; bumping to 32 keeps all labels hot in cache.
+    val textMeasurer = rememberTextMeasurer(cacheSize = 32)
     val labelStyle = AngleOverlayLabelTextStyle
     val markerStyle = AngleOverlayMarkerTextStyle
     val editingAffordances = enabled && mode != AngleOverlayMode.FRAMING
     val renderAlpha = if (enabled) 1f else DISABLED_ALPHA
 
+    val drawOrder = remember(layout.entries) { angleOverlayDrawOrder(layout.entries) }
+    val loupeClipPath = remember { Path() }
+    val draftDashEffect = remember(density) {
+        with(density) { PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 4.dp.toPx())) }
+    }
     Canvas(
         modifier = modifier
             .fillMaxSize()
@@ -511,7 +538,7 @@ fun AngleOverlay(
         if (!showsGeometry) return@Canvas
         val contentRect = mapper.contentRect
         val haloWidth = ANGLE_OVERLAY_HALO_WIDTH_DP.dp.toPx()
-        for (entry in angleOverlayDrawOrder(layout.entries)) {
+        for (entry in drawOrder) {
             drawAngleEntry(
                 entry = entry,
                 textMeasurer = textMeasurer,
@@ -523,6 +550,9 @@ fun AngleOverlay(
                 editingAffordances = editingAffordances,
                 alpha = renderAlpha,
                 haloWidth = haloWidth,
+                readingFormula = readingFormula,
+                autoAxis = autoAxis,
+                guideDashEffect = draftDashEffect,
             )
         }
         drawDraft(
@@ -533,7 +563,21 @@ fun AngleOverlay(
             editingAffordances = editingAffordances,
             alpha = renderAlpha,
             haloWidth = haloWidth,
+            dash = draftDashEffect,
         )
+        preview?.let { activePreview ->
+            drawDragLoupe(
+                activePreview = activePreview,
+                mapper = mapper,
+                layout = layout,
+                textMeasurer = textMeasurer,
+                labelStyle = labelStyle,
+                formatLabel = latestFormatLabel,
+                markerLabel = latestMarkerLabel,
+                clipPathScratch = loupeClipPath,
+                loupeBitmap = loupeBitmap,
+            )
+        }
     }
 }
 
@@ -749,13 +793,49 @@ internal fun angleOverlayPreviewState(
     handle: AngleOverlayTarget.Handle,
     point: AnglePoint,
     confirmation: AngleFrameConfirmation,
+    autoAxis: AngleAutoAxis = AngleAutoAxis.NONE,
+    imageWidth: Double = 0.0,
+    imageHeight: Double = 0.0,
 ): AngleEditorState? {
     val outcome = if (handle.angleId == null) {
         base.moveDraftMarker(handle.marker, point, confirmation)
     } else {
         base.moveMarker(handle.angleId, handle.marker, point, confirmation)
     }
-    return (outcome as? AngleEditorOutcome.Applied)?.state
+    var derived = (outcome as? AngleEditorOutcome.Applied)?.state ?: return null
+    if (autoAxis == AngleAutoAxis.NONE || imageWidth <= 0.0 || imageHeight <= 0.0) {
+        return derived
+    }
+    if (handle.angleId == null && handle.marker == AngleMarker.B && base.draft.points.size >= 2) {
+        if (AngleClinicalMath.isAlignedWithAutoAxis(base.draft.points[0], base.draft.points[1], autoAxis)) {
+            val newA = AngleClinicalMath.computeAutoAxisPoint(autoAxis, point, null, imageWidth, imageHeight)
+            if (newA != null) {
+                (derived.moveDraftMarker(AngleMarker.A, newA, confirmation) as? AngleEditorOutcome.Applied)?.let {
+                    derived = it.state
+                }
+            }
+        }
+    } else if (handle.angleId != null && (handle.marker == AngleMarker.B || handle.marker == AngleMarker.C)) {
+        val oldAngle = base.angles.firstOrNull { it.id == handle.angleId }
+        val updatedAngle = derived.angles.firstOrNull { it.id == handle.angleId }
+        if (oldAngle != null && updatedAngle != null &&
+            AngleClinicalMath.isAlignedWithAutoAxis(oldAngle.markers.a, oldAngle.markers.b, autoAxis)
+        ) {
+            val newA = AngleClinicalMath.computeAutoAxisPoint(
+                axis = autoAxis,
+                vertexB = updatedAngle.markers.b,
+                referenceC = updatedAngle.markers.c,
+                imageWidth = imageWidth,
+                imageHeight = imageHeight,
+            )
+            if (newA != null) {
+                (derived.moveMarker(handle.angleId, AngleMarker.A, newA, confirmation) as? AngleEditorOutcome.Applied)?.let {
+                    derived = it.state
+                }
+            }
+        }
+    }
+    return derived
 }
 
 /**
@@ -1046,6 +1126,9 @@ internal fun DrawScope.drawAngleEntry(
     editingAffordances: Boolean,
     alpha: Float,
     haloWidth: Float,
+    readingFormula: AngleReadingFormula = AngleReadingFormula.DIRECT,
+    autoAxis: AngleAutoAxis = AngleAutoAxis.NONE,
+    guideDashEffect: PathEffect? = null,
 ) {
     val a = entry.a.toOffset()
     val b = entry.b.toOffset()
@@ -1056,18 +1139,107 @@ internal fun DrawScope.drawAngleEntry(
     } else {
         BODY_BASE_STROKE_DP.dp.toPx()
     }
-    listOf(a to b, b to c).forEach { (start, end) ->
-        drawLine(HaloColor, start, end, strokeWidth = baseWidth + haloWidth * 2f, cap = StrokeCap.Round, alpha = alpha)
-        drawLine(color, start, end, strokeWidth = baseWidth, cap = StrokeCap.Round, alpha = alpha)
+    val haloStrokeWidth = baseWidth + haloWidth * 2f
+    val dashEffect = guideDashEffect ?: PathEffect.dashPathEffect(
+        floatArrayOf(6.dp.toPx(), 4.dp.toPx()),
+    )
+    val autoAxisAligned = autoAxis != AngleAutoAxis.NONE &&
+        AngleClinicalMath.isAlignedWithAutoAxis(entry.angle.markers.a, entry.angle.markers.b, autoAxis)
+    if (autoAxisAligned) {
+        drawLine(HaloColor, a, b, strokeWidth = haloStrokeWidth, cap = StrokeCap.Round, alpha = alpha, pathEffect = dashEffect)
+        drawLine(color, a, b, strokeWidth = baseWidth, cap = StrokeCap.Round, alpha = alpha, pathEffect = dashEffect)
+    } else {
+        drawLine(HaloColor, a, b, strokeWidth = haloStrokeWidth, cap = StrokeCap.Round, alpha = alpha)
+        drawLine(color, a, b, strokeWidth = baseWidth, cap = StrokeCap.Round, alpha = alpha)
+    }
+    drawLine(HaloColor, b, c, strokeWidth = haloStrokeWidth, cap = StrokeCap.Round, alpha = alpha)
+    drawLine(color, b, c, strokeWidth = baseWidth, cap = StrokeCap.Round, alpha = alpha)
+
+    val minArcPx = ARC_MIN_RADIUS_DP.dp.toPx().toDouble()
+    val maxArcPx = ARC_MAX_RADIUS_DP.dp.toPx().toDouble()
+    val baDx = (a.x - b.x).toDouble()
+    val baDy = (a.y - b.y).toDouble()
+    val bcDx = (c.x - b.x).toDouble()
+    val bcDy = (c.y - b.y).toDouble()
+    val lenBa = kotlin.math.hypot(baDx, baDy)
+    val lenBc = kotlin.math.hypot(bcDx, bcDy)
+
+    var guideEnd: Offset? = null
+    val (arcSideA, arcSideC) = when (readingFormula) {
+        AngleReadingFormula.DIRECT -> entry.a to entry.c
+
+        AngleReadingFormula.SUPPLEMENTARY_180,
+        AngleReadingFormula.KNEE_EXTENSION_SIGNED,
+        -> if (lenBa > 1e-6) {
+            val ux = -baDx / lenBa
+            val uy = -baDy / lenBa
+            val extLen = minOf(maxOf(lenBa * 0.65, maxArcPx * 1.35), maxOf(lenBc, minArcPx * 1.5))
+            val end = Offset((b.x + ux * extLen).toFloat(), (b.y + uy * extLen).toFloat())
+            guideEnd = end
+            ImagePoint(end.x.toDouble(), end.y.toDouble()) to entry.c
+        } else {
+            entry.a to entry.c
+        }
+
+        AngleReadingFormula.EXCESS_OVER_90,
+        AngleReadingFormula.DEFICIT_BELOW_90,
+        -> if (lenBa > 1e-6) {
+            val baUx = baDx / lenBa
+            val baUy = baDy / lenBa
+            val dot = (-baUy) * bcDx + baUx * bcDy
+            val px = if (dot >= 0.0) -baUy else baUy
+            val py = if (dot >= 0.0) baUx else -baUx
+            val extLen = maxOf(minOf(lenBa, lenBc) * 0.72, maxArcPx * 1.35)
+            val end = Offset((b.x + px * extLen).toFloat(), (b.y + py * extLen).toFloat())
+            guideEnd = end
+            val clinical = AngleClinicalMath.evaluate(entry.angle.markers, entry.degrees, readingFormula).displayDegrees
+            (if (clinical > 0.1) ImagePoint(end.x.toDouble(), end.y.toDouble()) else null) to entry.c
+        } else {
+            entry.a to entry.c
+        }
+
+        AngleReadingFormula.EXCESS_OVER_90_FROM_C -> if (lenBc > 1e-6) {
+            val bcUx = bcDx / lenBc
+            val bcUy = bcDy / lenBc
+            val dot = (-bcUy) * baDx + bcUx * baDy
+            val px = if (dot >= 0.0) -bcUy else bcUy
+            val py = if (dot >= 0.0) bcUx else -bcUx
+            val extLen = maxOf(minOf(lenBa, lenBc) * 0.72, maxArcPx * 1.35)
+            val end = Offset((b.x + px * extLen).toFloat(), (b.y + py * extLen).toFloat())
+            guideEnd = end
+            val clinical = AngleClinicalMath.evaluate(entry.angle.markers, entry.degrees, readingFormula).displayDegrees
+            (if (clinical > 0.1) ImagePoint(end.x.toDouble(), end.y.toDouble()) else null) to entry.a
+        } else {
+            entry.a to entry.c
+        }
+
+        AngleReadingFormula.MODIFIED_THOMAS_SIGNED -> {
+            val markers = entry.angle.markers
+            if ((markers.a.x - markers.b.x) * (markers.c.x - markers.b.x) < 0.0 && lenBa > 1e-6) {
+                val end = Offset(b.x - (a.x - b.x), b.y - (a.y - b.y))
+                guideEnd = end
+                ImagePoint(end.x.toDouble(), end.y.toDouble()) to entry.c
+            } else {
+                entry.a to entry.c
+            }
+        }
     }
 
-    val arc = interiorArcSpec(
-        sideAView = entry.a,
-        vertexView = entry.b,
-        sideCView = entry.c,
-        minRadiusPx = ARC_MIN_RADIUS_DP.dp.toPx().toDouble(),
-        maxRadiusPx = ARC_MAX_RADIUS_DP.dp.toPx().toDouble(),
-    )
+    guideEnd?.let { end ->
+        val guideWidth = maxOf(BODY_BASE_STROKE_DP.dp.toPx(), baseWidth * 0.75f)
+        drawLine(HaloColor, b, end, strokeWidth = guideWidth + haloWidth * 2f, cap = StrokeCap.Round, alpha = alpha * 0.85f, pathEffect = dashEffect)
+        drawLine(color, b, end, strokeWidth = guideWidth, cap = StrokeCap.Round, alpha = alpha * 0.85f, pathEffect = dashEffect)
+    }
+
+    val arc = arcSideA?.let { sideAView ->
+        interiorArcSpec(
+            sideAView = sideAView,
+            vertexView = entry.b,
+            sideCView = arcSideC,
+            minRadiusPx = minArcPx,
+            maxRadiusPx = maxArcPx,
+        )
+    }
     if (arc != null) {
         val topLeft = Offset(
             (b.x - arc.radiusPx).toFloat(),
@@ -1101,29 +1273,16 @@ internal fun DrawScope.drawAngleEntry(
         )
     }
 
-    entry.markerViews().forEach { markerView ->
-        drawMarker(
-            center = markerView.point.toOffset(),
-            marker = markerView.marker,
-            color = color,
-            selected = entry.selected,
-            editingAffordances = editingAffordances,
-            alpha = alpha,
-        )
-    }
+    drawMarker(a, AngleMarker.A, color, entry.selected, editingAffordances, alpha)
+    drawMarker(b, AngleMarker.B, color, entry.selected, editingAffordances, alpha)
+    drawMarker(c, AngleMarker.C, color, entry.selected, editingAffordances, alpha)
     if (entry.selected) {
-        entry.markerViews().forEach { markerView ->
-            val text = markerLabel(markerView.marker)
-            if (text.isNotBlank()) {
-                drawMarkerGlyph(
-                    center = markerView.point.toOffset(),
-                    text = text,
-                    textMeasurer = textMeasurer,
-                    style = markerStyle,
-                    alpha = alpha,
-                )
-            }
-        }
+        val textA = markerLabel(AngleMarker.A)
+        if (textA.isNotBlank()) drawMarkerGlyph(a, textA, textMeasurer, markerStyle, alpha)
+        val textB = markerLabel(AngleMarker.B)
+        if (textB.isNotBlank()) drawMarkerGlyph(b, textB, textMeasurer, markerStyle, alpha)
+        val textC = markerLabel(AngleMarker.C)
+        if (textC.isNotBlank()) drawMarkerGlyph(c, textC, textMeasurer, markerStyle, alpha)
     }
 
     val label = formatLabel(entry.angle, entry.degrees)
@@ -1225,10 +1384,12 @@ private fun DrawScope.drawMarkerGlyph(
     val padding = 3.dp.toPx()
     val width = layout.size.width + padding * 2f
     val height = layout.size.height + padding
-    val topLeft = Offset(
-        center.x + SELECTION_RING_RADIUS_DP.dp.toPx() + 2.dp.toPx(),
-        center.y - height - 2.dp.toPx(),
-    )
+    val margin = 4.dp.toPx()
+    val rawX = center.x + SELECTION_RING_RADIUS_DP.dp.toPx() + 2.dp.toPx()
+    val rawY = center.y - height - 2.dp.toPx()
+    val clampedX = rawX.coerceIn(margin, (size.width - width - margin).coerceAtLeast(margin))
+    val clampedY = rawY.coerceIn(margin, (size.height - height - margin).coerceAtLeast(margin))
+    val topLeft = Offset(clampedX, clampedY)
     drawRoundRect(
         color = LabelPlateColor,
         topLeft = topLeft,
@@ -1240,6 +1401,184 @@ private fun DrawScope.drawMarkerGlyph(
         textLayoutResult = layout,
         topLeft = Offset(topLeft.x + padding, topLeft.y + padding / 2f),
         alpha = alpha,
+    )
+}
+
+/**
+ * Floating finger-offset precision loupe rendered while dragging a marker (A/B/C), so the
+ * fingertip never obscures the landmark or live degree readout.
+ */
+private fun DrawScope.drawDragLoupe(
+    activePreview: AngleOverlayPreview,
+    mapper: VideoCoordinateMapper,
+    layout: AngleOverlayLayout,
+    textMeasurer: TextMeasurer,
+    labelStyle: TextStyle,
+    formatLabel: (Angle, Double) -> String,
+    markerLabel: (AngleMarker) -> String,
+    clipPathScratch: Path,
+    loupeBitmap: ImageBitmap? = null,
+) {
+    val anchorView = mapper.videoToView(ImagePoint(activePreview.point.x, activePreview.point.y))
+    val anchor = Offset(anchorView.x.toFloat(), anchorView.y.toFloat())
+    val radius = 46.dp.toPx()
+    val offsetDist = 84.dp.toPx()
+    val margin = 10.dp.toPx()
+    val loupeY = if (anchor.y - offsetDist - radius >= margin) {
+        anchor.y - offsetDist
+    } else {
+        (anchor.y + offsetDist).coerceAtMost((size.height - radius - margin).coerceAtLeast(radius + margin))
+    }
+    val loupeX = anchor.x.coerceIn(radius + margin, (size.width - radius - margin).coerceAtLeast(radius + margin))
+    val loupeCenter = Offset(loupeX, loupeY)
+
+    val matchingEntry = activePreview.handle.angleId?.let { id ->
+        layout.entries.firstOrNull { it.angle.id == id }
+    }
+    val accentColor = matchingEntry?.let { Color(it.angle.colorArgb) } ?: DraftColor
+    val degrees = (matchingEntry?.angle?.measurement as? AngleMeasurement.Measured)?.degrees
+
+    // Outer shadow + circular plate
+    drawCircle(
+        color = Color.Black.copy(alpha = 0.35f),
+        radius = radius + 3.dp.toPx(),
+        center = loupeCenter,
+    )
+    drawCircle(
+        color = Color(0xEB141916),
+        radius = radius,
+        center = loupeCenter,
+    )
+
+    clipPathScratch.reset()
+    clipPathScratch.addOval(Rect(loupeCenter.x - radius, loupeCenter.y - radius, loupeCenter.x + radius, loupeCenter.y + radius))
+    val magnification = 2.5f
+    clipPath(clipPathScratch) {
+        if (loupeBitmap != null &&
+            loupeBitmap.width > 0 &&
+            loupeBitmap.height > 0 &&
+            mapper.contentRect.width > 0.0 &&
+            mapper.contentRect.height > 0.0
+        ) {
+            val bmpW = loupeBitmap.width
+            val bmpH = loupeBitmap.height
+            val loupeScaleX = (mapper.contentRect.width / bmpW).toFloat() * magnification
+            val loupeScaleY = (mapper.contentRect.height / bmpH).toFloat() * magnification
+            val fullDstLeft = loupeCenter.x - activePreview.point.x.toFloat() * loupeScaleX
+            val fullDstTop = loupeCenter.y - activePreview.point.y.toFloat() * loupeScaleY
+            val srcLeft = floor((loupeCenter.x - radius - fullDstLeft) / loupeScaleX).toInt().coerceIn(0, bmpW)
+            val srcTop = floor((loupeCenter.y - radius - fullDstTop) / loupeScaleY).toInt().coerceIn(0, bmpH)
+            val srcRight = ceil((loupeCenter.x + radius - fullDstLeft) / loupeScaleX).toInt().coerceIn(srcLeft, bmpW)
+            val srcBottom = ceil((loupeCenter.y + radius - fullDstTop) / loupeScaleY).toInt().coerceIn(srcTop, bmpH)
+            if (srcRight > srcLeft && srcBottom > srcTop) {
+                val dstLeft = (fullDstLeft + srcLeft * loupeScaleX).roundToInt()
+                val dstTop = (fullDstTop + srcTop * loupeScaleY).roundToInt()
+                val dstRight = (fullDstLeft + srcRight * loupeScaleX).roundToInt()
+                val dstBottom = (fullDstTop + srcBottom * loupeScaleY).roundToInt()
+                drawImage(
+                    image = loupeBitmap,
+                    srcOffset = IntOffset(srcLeft, srcTop),
+                    srcSize = IntSize(srcRight - srcLeft, srcBottom - srcTop),
+                    dstOffset = IntOffset(dstLeft, dstTop),
+                    dstSize = IntSize((dstRight - dstLeft).coerceAtLeast(1), (dstBottom - dstTop).coerceAtLeast(1)),
+                    filterQuality = FilterQuality.Medium,
+                )
+            }
+        }
+
+        // Crisp crosshair with dark halo for legibility over real video frames
+        val crossHalo = Color.Black.copy(alpha = 0.55f)
+        val crossHaloStroke = 2.2.dp.toPx()
+        val crosshairColor = Color.White.copy(alpha = 0.80f)
+        val crossStroke = 1.dp.toPx()
+        drawLine(crossHalo, Offset(loupeCenter.x - radius, loupeCenter.y), Offset(loupeCenter.x + radius, loupeCenter.y), strokeWidth = crossHaloStroke)
+        drawLine(crossHalo, Offset(loupeCenter.x, loupeCenter.y - radius), Offset(loupeCenter.x, loupeCenter.y + radius), strokeWidth = crossHaloStroke)
+        drawLine(
+            color = crosshairColor,
+            start = Offset(loupeCenter.x - radius, loupeCenter.y),
+            end = Offset(loupeCenter.x + radius, loupeCenter.y),
+            strokeWidth = crossStroke,
+        )
+        drawLine(
+            color = crosshairColor,
+            start = Offset(loupeCenter.x, loupeCenter.y - radius),
+            end = Offset(loupeCenter.x, loupeCenter.y + radius),
+            strokeWidth = crossStroke,
+        )
+
+        // Magnified vector rays around the active handle
+        fun projectMagnified(pt: ImagePoint): Offset = Offset(
+            loupeCenter.x + (pt.x.toFloat() - anchor.x) * magnification,
+            loupeCenter.y + (pt.y.toFloat() - anchor.y) * magnification,
+        )
+        val rayHaloWidth = 4.dp.toPx()
+        val rayHaloColor = Color.Black.copy(alpha = 0.55f)
+        if (matchingEntry != null) {
+            val a = projectMagnified(matchingEntry.a)
+            val b = projectMagnified(matchingEntry.b)
+            val c = projectMagnified(matchingEntry.c)
+            val rayWidth = 2.5.dp.toPx()
+            drawLine(rayHaloColor, b, a, strokeWidth = rayHaloWidth, cap = StrokeCap.Round)
+            drawLine(rayHaloColor, b, c, strokeWidth = rayHaloWidth, cap = StrokeCap.Round)
+            drawLine(accentColor, b, a, strokeWidth = rayWidth, cap = StrokeCap.Round)
+            drawLine(accentColor, b, c, strokeWidth = rayWidth, cap = StrokeCap.Round)
+        } else if (layout.draftPoints.size >= 2) {
+            val pts = layout.draftPoints.map { projectMagnified(it.viewPoint) }
+            val rayWidth = 2.5.dp.toPx()
+            for (i in 0 until pts.lastIndex) {
+                drawLine(rayHaloColor, pts[i], pts[i + 1], strokeWidth = rayHaloWidth, cap = StrokeCap.Round)
+                drawLine(accentColor, pts[i], pts[i + 1], strokeWidth = rayWidth, cap = StrokeCap.Round)
+            }
+        }
+        // Center target ring
+        drawCircle(color = accentColor, radius = 4.dp.toPx(), center = loupeCenter)
+        drawCircle(
+            color = Color.White,
+            radius = 5.5.dp.toPx(),
+            center = loupeCenter,
+            style = Stroke(width = 1.5.dp.toPx()),
+        )
+    }
+
+    // Accent border ring
+    drawCircle(
+        color = accentColor,
+        radius = radius,
+        center = loupeCenter,
+        style = Stroke(width = 2.dp.toPx()),
+    )
+
+    // Live degree / marker readout pill at bottom rim of loupe
+    val badgeText = buildString {
+        append(markerLabel(activePreview.handle.marker))
+        if (matchingEntry != null && degrees != null) {
+            append(" · ")
+            append(formatLabel(matchingEntry.angle, degrees))
+        }
+    }
+    val measured = textMeasurer.measure(AnnotatedString(badgeText), labelStyle)
+    val padH = 6.dp.toPx()
+    val padV = 2.dp.toPx()
+    val pillW = measured.size.width + padH * 2f
+    val pillH = measured.size.height + padV * 2f
+    val pillTop = (loupeCenter.y + radius - pillH * 0.45f).coerceAtMost(size.height - pillH - 2.dp.toPx())
+    val pillLeft = (loupeCenter.x - pillW / 2f).coerceIn(2.dp.toPx(), (size.width - pillW - 2.dp.toPx()).coerceAtLeast(2.dp.toPx()))
+    drawRoundRect(
+        color = Color(0xF0141916),
+        topLeft = Offset(pillLeft, pillTop),
+        size = Size(pillW, pillH),
+        cornerRadius = CornerRadius(pillH / 2f, pillH / 2f),
+    )
+    drawRoundRect(
+        color = accentColor,
+        topLeft = Offset(pillLeft, pillTop),
+        size = Size(pillW, pillH),
+        cornerRadius = CornerRadius(pillH / 2f, pillH / 2f),
+        style = Stroke(width = 1.dp.toPx()),
+    )
+    drawText(
+        textLayoutResult = measured,
+        topLeft = Offset(pillLeft + padH, pillTop + padV),
     )
 }
 
@@ -1297,12 +1636,12 @@ private fun DrawScope.drawDraft(
     editingAffordances: Boolean,
     alpha: Float,
     haloWidth: Float,
+    dash: PathEffect,
 ) {
     if (draftPoints.isEmpty()) return
-    val dash = PathEffect.dashPathEffect(
-        floatArrayOf(6.dp.toPx(), 4.dp.toPx()),
-    )
-    draftPoints.zipWithNext { start, end ->
+    for (i in 0 until draftPoints.size - 1) {
+        val start = draftPoints[i]
+        val end = draftPoints[i + 1]
         drawLine(
             color = HaloColor,
             start = start.viewPoint.toOffset(),

@@ -41,12 +41,10 @@ const val MEDIA_BACKUP_CONTRACT = "openjump-media-backup"
 const val MEDIA_BACKUP_FORMAT_VERSION = 1
 
 /**
- * Esquema Room que el manifiesto declara. Las tablas V2 nacen en Room 14
- * ([MANUAL_BACKUP_V2_INTRODUCED_ROOM_VERSION]) y el manifiesto solo existe para transportarlas, asi
- * que no se acepta un manifiesto que declare otro linaje: fingir un esquema anterior con filas V2
- * dentro seria exactamente el hibrido que el gate transitorio de [ManualBackupDao] impide.
+ * Los manifiestos nuevos declaran el esquema actual. Los anteriores se admiten desde Room 14,
+ * cuando se introdujeron las tablas V2. El documento integrado no puede ser más reciente.
  */
-const val MEDIA_BACKUP_ROOM_VERSION = MANUAL_BACKUP_V2_INTRODUCED_ROOM_VERSION
+const val MEDIA_BACKUP_ROOM_VERSION = MANUAL_BACKUP_ROOM_VERSION
 
 /** Entrada del contenedor donde vivira el manifiesto (siguiente componente ZIP). */
 const val MEDIA_BACKUP_MANIFEST_ENTRY = "manifest.json"

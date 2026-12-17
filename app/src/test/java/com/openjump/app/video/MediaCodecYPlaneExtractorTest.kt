@@ -215,4 +215,81 @@ class MediaCodecYPlaneExtractorTest {
         assertArrayEquals(expected, fromBuf.pixels)
         assertArrayEquals(expected, fromArr.pixels)
     }
+
+    @Test
+    fun `reused scratch preserves ByteBuffer position and handles varying geometry`() {
+        val rawSmall = ByteArray(6 * 4) { i -> (i + 1).toByte() }
+        val bufSmall = ByteBuffer.wrap(rawSmall).apply { position(2) }
+        val small0 = MediaCodecYPlaneExtractor.extractFromByteBuffer(
+            buffer = bufSmall,
+            rowStride = 6,
+            pixelStride = 1,
+            cropLeft = 1,
+            cropTop = 0,
+            cropWidth = 4,
+            cropHeight = 3,
+            rotationDegrees = 90,
+            maximumDimension = 100,
+        )
+        assertEquals(2, bufSmall.position())
+        assertArrayEquals(
+            MediaCodecYPlaneExtractor.extractFromByteArray(
+                yBytes = rawSmall,
+                bufferOffset = 2,
+                rowStride = 6,
+                pixelStride = 1,
+                cropLeft = 1,
+                cropTop = 0,
+                cropWidth = 4,
+                cropHeight = 3,
+                rotationDegrees = 90,
+                maximumDimension = 100,
+            ).pixels,
+            small0.pixels,
+        )
+
+        // Interleave a larger rotated frame and then drop back to the smaller frame.
+        val rawLarge = ByteArray(12 * 10) { i -> ((i * 7) and 0xFF).toByte() }
+        val bufLarge = ByteBuffer.wrap(rawLarge)
+        val large180 = MediaCodecYPlaneExtractor.extractFromByteBuffer(
+            buffer = bufLarge,
+            rowStride = 12,
+            pixelStride = 1,
+            cropLeft = 0,
+            cropTop = 0,
+            cropWidth = 12,
+            cropHeight = 10,
+            rotationDegrees = 180,
+            maximumDimension = 6,
+        )
+        assertEquals(0, bufLarge.position())
+        assertArrayEquals(
+            MediaCodecYPlaneExtractor.extractFromByteArray(
+                yBytes = rawLarge,
+                rowStride = 12,
+                pixelStride = 1,
+                cropLeft = 0,
+                cropTop = 0,
+                cropWidth = 12,
+                cropHeight = 10,
+                rotationDegrees = 180,
+                maximumDimension = 6,
+            ).pixels,
+            large180.pixels,
+        )
+
+        val smallRepeat = MediaCodecYPlaneExtractor.extractFromByteBuffer(
+            buffer = bufSmall,
+            rowStride = 6,
+            pixelStride = 1,
+            cropLeft = 1,
+            cropTop = 0,
+            cropWidth = 4,
+            cropHeight = 3,
+            rotationDegrees = 90,
+            maximumDimension = 100,
+        )
+        assertEquals(2, bufSmall.position())
+        assertArrayEquals(small0.pixels, smallRepeat.pixels)
+    }
 }

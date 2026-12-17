@@ -168,8 +168,8 @@ class AngleAppNavFlowInstrumentedTest {
 
     @Test
     fun grafoRealGuardaDosFramesNavegaAlDetalleV2YReabreHistorialCompartiendoElPng() {
-        assertFalse(
-            "El test no puede activar el gate de producción.",
+        assertTrue(
+            "El flujo multi-fotograma de ángulos está habilitado en producto.",
             ANGLE_MULTI_FRAME_SAVE_UI_ENABLED,
         )
         mountGraph()

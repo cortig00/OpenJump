@@ -16,6 +16,7 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 enum class VideoOverlayCorner {
     TOP_LEFT,
@@ -27,6 +28,20 @@ enum class VideoOverlayCorner {
 enum class VideoTrajectoryMode {
     PER_REP,
     FULL_SET,
+}
+
+enum class VideoExportPlaybackSpeed(val multiplier: Float) {
+    NORMAL_1X(1f),
+    SLOW_0_5X(0.5f),
+    SLOW_0_25X(0.25f);
+
+    val isSlowMotion: Boolean get() = this != NORMAL_1X
+
+    /** Scales a source duration (µs) to the output timeline after `SpeedChangeEffect`. */
+    fun scaleDurationUs(sourceDurationUs: Long): Long {
+        if (sourceDurationUs <= 0L || !isSlowMotion) return sourceDurationUs
+        return (sourceDurationUs.toDouble() / multiplier.toDouble()).roundToLong().coerceAtLeast(1L)
+    }
 }
 
 data class VideoExportOptions(
@@ -47,6 +62,8 @@ data class VideoExportOptions(
     val repClipSelection: VideoExportRepClipSelection? = null,
     /** When true on a jump export, clips the MP4 around the marked jump events (±1 s margin). */
     val clipJumpToEvents: Boolean = false,
+    /** Export playback speed (`1×`, `0.5×`, `0.25×`). Slow-motion exports omit audio cleanly. */
+    val playbackSpeed: VideoExportPlaybackSpeed = VideoExportPlaybackSpeed.NORMAL_1X,
 ) {
     val hasAnyCanvasHud: Boolean get() = showLogo || showHud
 }
@@ -537,6 +554,97 @@ object VideoHudCanvasRenderer {
     private val sansNormal: Typeface by lazy { Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL) }
     private val sansBold: Typeface by lazy { Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD) }
 
+    private class ChartRenderScratch {
+        val box = RectF()
+        val velPath = Path()
+        val fillPath = Path()
+        val posPath = Path()
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        val curvePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        var lastDashScale: Float = Float.NaN
+        var zeroDash: DashPathEffect? = null
+        var refDash: DashPathEffect? = null
+
+        fun ensureDashes(scale: Float) {
+            if (lastDashScale != scale) {
+                lastDashScale = scale
+                zeroDash = DashPathEffect(floatArrayOf(6f * scale, 5f * scale), 0f)
+                refDash = DashPathEffect(floatArrayOf(8f * scale, 5f * scale), 0f)
+            }
+        }
+    }
+
+    private class HudRenderScratch {
+        val rect = RectF()
+        val rect2 = RectF()
+        val srcRect = Rect()
+        val clipPath = Path()
+        val cardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val altTextPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+        private var lastGradLeft = Float.NaN
+        private var lastGradTop = Float.NaN
+        private var lastGradBottom = Float.NaN
+        private var lastGradTopColor = 0
+        private var lastGradBottomColor = 0
+        private var cardGradient: LinearGradient? = null
+
+        private var lastAccent = 0
+        private var hasAccent = false
+        private var accentFilter: PorterDuffColorFilter? = null
+
+        fun cardBackgroundPaint(rf: RectF, topColor: Int, bottomColor: Int): Paint {
+            val existing = cardGradient
+            if (existing == null ||
+                lastGradLeft != rf.left ||
+                lastGradTop != rf.top ||
+                lastGradBottom != rf.bottom ||
+                lastGradTopColor != topColor ||
+                lastGradBottomColor != bottomColor
+            ) {
+                lastGradLeft = rf.left
+                lastGradTop = rf.top
+                lastGradBottom = rf.bottom
+                lastGradTopColor = topColor
+                lastGradBottomColor = bottomColor
+                cardGradient = LinearGradient(
+                    rf.left,
+                    rf.top,
+                    rf.left,
+                    rf.bottom,
+                    topColor,
+                    bottomColor,
+                    Shader.TileMode.CLAMP,
+                )
+            }
+            cardBgPaint.shader = cardGradient
+            return cardBgPaint
+        }
+
+        fun bitmapTintPaint(accent: Int): Paint {
+            if (!hasAccent || accentFilter == null || lastAccent != accent) {
+                lastAccent = accent
+                hasAccent = true
+                accentFilter = PorterDuffColorFilter(accent, PorterDuff.Mode.SRC_IN)
+            }
+            bmpPaint.colorFilter = accentFilter
+            return bmpPaint
+        }
+    }
+
+    private val chartScratch = ThreadLocal.withInitial { ChartRenderScratch() }
+    private val hudScratch = ThreadLocal.withInitial { HudRenderScratch() }
+
     fun draw(
         canvas: Canvas,
         videoWidth: Int,
@@ -596,16 +704,13 @@ object VideoHudCanvasRenderer {
         scale: Float,
         logoBitmap: Bitmap?,
     ) {
-        val rf = RectF(rect.left, rect.top, rect.right, rect.bottom)
+        val scratch = hudScratch.get()!!
+        val rf = scratch.rect.apply { set(rect.left, rect.top, rect.right, rect.bottom) }
         val radius = rf.height() / 2f
 
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.pillBg
-            style = Paint.Style.FILL
-        }
-        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val bgPaint = scratch.fillPaint.apply { color = palette.pillBg }
+        val borderPaint = scratch.strokePaint.apply {
             color = palette.pillBorder
-            style = Paint.Style.STROKE
             strokeWidth = (1.6f * scale).coerceAtLeast(1f)
         }
         canvas.drawRoundRect(rf, radius, radius, bgPaint)
@@ -615,36 +720,37 @@ object VideoHudCanvasRenderer {
         val iconSize = rf.height() * 0.68f
         val iconLeft = rf.left + padX
         val iconTop = rf.centerY() - iconSize / 2f
-        val iconRect = RectF(iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize)
+        val iconRect = scratch.rect2.apply { set(iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize) }
 
         if (logoBitmap != null && !logoBitmap.isRecycled) {
-            val clipPath = Path().apply {
+            val clipPath = scratch.clipPath.apply {
+                rewind()
                 addRoundRect(iconRect, iconSize * 0.25f, iconSize * 0.25f, Path.Direction.CW)
             }
             canvas.save()
             canvas.clipPath(clipPath)
             // ic_openjump_logo is a monochrome dark-emerald silhouette; tint with the active HUD
             // accent so the frog keeps crisp contrast on both dark (#0A1412) and light pills.
-            val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                colorFilter = PorterDuffColorFilter(palette.accent, PorterDuff.Mode.SRC_IN)
-            }
+            val bmpPaint = scratch.bitmapTintPaint(palette.accent)
+            scratch.srcRect.set(0, 0, logoBitmap.width, logoBitmap.height)
             canvas.drawBitmap(
                 logoBitmap,
-                Rect(0, 0, logoBitmap.width, logoBitmap.height),
+                scratch.srcRect,
                 iconRect,
                 bmpPaint,
             )
             canvas.restore()
         } else {
-            val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = palette.accent }
+            val dotPaint = scratch.fillPaint.apply { color = palette.accent }
             canvas.drawCircle(iconRect.centerX(), iconRect.centerY(), iconSize * 0.38f, dotPaint)
         }
 
-        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val textPaint = scratch.textPaint.apply {
             color = palette.textPrimary
             textSize = 21f * scale
             typeface = sansBold
             letterSpacing = 0.02f
+            textAlign = Paint.Align.LEFT
         }
         val textX = iconRect.right + 10f * scale
         val maxTextW = (rf.right - padX - textX).coerceAtLeast(24f)
@@ -668,37 +774,30 @@ object VideoHudCanvasRenderer {
         palette: VideoHudPalette,
         scale: Float,
     ) {
-        val rf = RectF(rect.left, rect.top, rect.right, rect.bottom)
+        val scratch = hudScratch.get()!!
+        val rf = scratch.rect.apply { set(rect.left, rect.top, rect.right, rect.bottom) }
         val radius = 20f * scale
         val padX = 18f * scale
         val padY = 14f * scale
 
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = LinearGradient(
-                rf.left,
-                rf.top,
-                rf.left,
-                rf.bottom,
-                palette.cardBgTop,
-                palette.cardBgBottom,
-                Shader.TileMode.CLAMP,
-            )
-        }
-        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val bgPaint = scratch.cardBackgroundPaint(rf, palette.cardBgTop, palette.cardBgBottom)
+        val borderPaint = scratch.strokePaint.apply {
             color = palette.cardBorder
-            style = Paint.Style.STROKE
             strokeWidth = (1.6f * scale).coerceAtLeast(1f)
         }
         canvas.drawRoundRect(rf, radius, radius, bgPaint)
         canvas.drawRoundRect(rf, radius, radius, borderPaint)
 
         // Left accent stripe inside card
-        val stripePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val stripePaint = scratch.fillPaint.apply {
             color = if (frameState.statusTone == VideoHudPhaseTone.ACTIVE) palette.activeDot else palette.accent
         }
         val stripeW = 4f * scale
+        val stripeRect = scratch.rect2.apply {
+            set(rf.left + 8f * scale, rf.top + 14f * scale, rf.left + 8f * scale + stripeW, rf.bottom - 14f * scale)
+        }
         canvas.drawRoundRect(
-            RectF(rf.left + 8f * scale, rf.top + 14f * scale, rf.left + 8f * scale + stripeW, rf.bottom - 14f * scale),
+            stripeRect,
             stripeW / 2f,
             stripeW / 2f,
             stripePaint,
@@ -710,37 +809,34 @@ object VideoHudCanvasRenderer {
         var cursorY = rf.top + padY
 
         // Row 1: Protocol / Exercise title + optional live status pill
-        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.textSecondary
-            textSize = 15.5f * scale
-            typeface = sansBold
-            letterSpacing = 0.04f
-        }
         val badgeText = frameState.statusBadge?.uppercase()
         var badgeW = 0f
         if (badgeText != null) {
-            val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            val badgePaint = scratch.textPaint.apply {
                 color = if (frameState.statusTone == VideoHudPhaseTone.ACTIVE) palette.activeDot else palette.accent
                 textSize = 13.5f * scale
                 typeface = sansBold
                 letterSpacing = 0.04f
+                textAlign = Paint.Align.LEFT
             }
             val textW = badgePaint.measureText(badgeText)
             val dotGap = if (frameState.statusTone == VideoHudPhaseTone.ACTIVE) 12f * scale else 0f
             badgeW = textW + 18f * scale + dotGap
             val badgeH = 24f * scale
-            val badgeRect = RectF(
-                (contentRight - badgeW).coerceAtLeast(contentLeft + contentW * 0.45f),
-                cursorY,
-                contentRight,
-                cursorY + badgeH,
-            )
-            val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = palette.accentBg }
+            val badgeRect = scratch.rect2.apply {
+                set(
+                    (contentRight - badgeW).coerceAtLeast(contentLeft + contentW * 0.45f),
+                    cursorY,
+                    contentRight,
+                    cursorY + badgeH,
+                )
+            }
+            val pillPaint = scratch.fillPaint.apply { color = palette.accentBg }
             canvas.drawRoundRect(badgeRect, badgeH / 2f, badgeH / 2f, pillPaint)
 
             var badgeTextX = badgeRect.left + 9f * scale
             if (frameState.statusTone == VideoHudPhaseTone.ACTIVE) {
-                val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = palette.activeDot }
+                val dotPaint = scratch.fillPaint.apply { color = palette.activeDot }
                 canvas.drawCircle(badgeRect.left + 11f * scale, badgeRect.centerY(), 3.6f * scale, dotPaint)
                 badgeTextX += dotGap
             }
@@ -754,6 +850,13 @@ object VideoHudCanvasRenderer {
             )
         }
 
+        val titlePaint = scratch.textPaint.apply {
+            color = palette.textSecondary
+            textSize = 15.5f * scale
+            typeface = sansBold
+            letterSpacing = 0.04f
+            textAlign = Paint.Align.LEFT
+        }
         val headerText = if (spec.subtitle.isNotBlank()) "${spec.title} · ${spec.subtitle}" else spec.title
         val titleMaxW = (contentW - badgeW - if (badgeW > 0f) 10f * scale else 0f).coerceAtLeast(36f)
         val tfm = titlePaint.fontMetrics
@@ -762,32 +865,37 @@ object VideoHudCanvasRenderer {
         cursorY += 28f * scale
 
         // Row 2: Hero primary metric + optional live readout (flight timer / live speed)
-        val primaryLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val primaryLabelPaint = scratch.textPaint.apply {
             color = palette.textMuted
             textSize = 13.5f * scale
             typeface = sansNormal
+            letterSpacing = 0f
+            textAlign = Paint.Align.LEFT
         }
         canvas.drawText(ellipsize(frameState.primaryLabel, primaryLabelPaint, contentW), contentLeft, cursorY + 12f * scale, primaryLabelPaint)
         cursorY += 18f * scale
 
-        val heroPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.textPrimary
-            textSize = 38f * scale
-            typeface = sansBold
-        }
         val liveDetail = frameState.liveDetail
         var liveDetailW = 0f
         if (liveDetail != null) {
-            val livePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            val livePaint = scratch.textPaint.apply {
                 color = palette.accent
                 textSize = 20f * scale
                 typeface = sansBold
+                letterSpacing = 0f
                 textAlign = Paint.Align.RIGHT
             }
             liveDetailW = livePaint.measureText(liveDetail) + 12f * scale
             canvas.drawText(liveDetail, contentRight, cursorY + 34f * scale, livePaint)
         }
 
+        val heroPaint = scratch.textPaint.apply {
+            color = palette.textPrimary
+            textSize = 38f * scale
+            typeface = sansBold
+            letterSpacing = 0f
+            textAlign = Paint.Align.LEFT
+        }
         val heroMaxW = (contentW - liveDetailW).coerceAtLeast(60f)
         fitTextSize(frameState.primaryValue, heroPaint, heroMaxW, 20f * scale)
         canvas.drawText(frameState.primaryValue, contentLeft, cursorY + 36f * scale, heroPaint)
@@ -800,7 +908,8 @@ object VideoHudCanvasRenderer {
             val dotGap = 6f * scale
             val dotW = ((contentW - dotGap * (count - 1)) / count).coerceAtMost(28f * scale)
             val dotH = 5.5f * scale
-            val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+            val dotPaint = scratch.fillPaint
+            val dotRect = scratch.rect2
             for (i in 1..count) {
                 dotPaint.color = when {
                     i == activeRep -> palette.repDotActive
@@ -808,8 +917,9 @@ object VideoHudCanvasRenderer {
                     else -> palette.repDotIdle
                 }
                 val dx = contentLeft + (i - 1) * (dotW + dotGap)
+                dotRect.set(dx, cursorY, dx + dotW, cursorY + dotH)
                 canvas.drawRoundRect(
-                    RectF(dx, cursorY, dx + dotW, cursorY + dotH),
+                    dotRect,
                     dotH / 2f,
                     dotH / 2f,
                     dotPaint,
@@ -819,10 +929,11 @@ object VideoHudCanvasRenderer {
         }
 
         // Optional high-contrast per-repetition live velocity + position chart
+        val cardBottom = rf.bottom
         if (showLiveChart) {
             val reserveBelow = (if (secondary.isNotEmpty()) 54f * scale else 0f) +
                 (if (athleteText != null) 22f * scale else 0f) + 12f * scale
-            val chartH = min(90f * scale, (rf.bottom - reserveBelow - cursorY).coerceAtLeast(56f * scale))
+            val chartH = min(90f * scale, (cardBottom - reserveBelow - cursorY).coerceAtLeast(56f * scale))
             drawPerRepTelemetryChart(
                 canvas = canvas,
                 left = contentLeft,
@@ -839,71 +950,44 @@ object VideoHudCanvasRenderer {
 
         // Row 3: Secondary metrics strip (up to 3)
         if (secondary.isNotEmpty()) {
-            val divPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = palette.divider
-                strokeWidth = (1.2f * scale).coerceAtLeast(1f)
-            }
-            canvas.drawLine(contentLeft, cursorY, contentRight, cursorY, divPaint)
-            cursorY += 10f * scale
-
-            val colW = contentW / secondary.size
-            val sLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = palette.textMuted
-                textSize = 12.5f * scale
-                typeface = sansNormal
-            }
-            val sValPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = palette.textPrimary
-                textSize = 17.5f * scale
-                typeface = sansBold
-            }
-            secondary.forEachIndexed { idx, metric ->
-                val x = contentLeft + idx * colW
-                val maxColW = (colW - 8f * scale).coerceAtLeast(30f)
-                canvas.drawText(ellipsize(metric.label, sLabelPaint, maxColW), x, cursorY + 12f * scale, sLabelPaint)
-                canvas.drawText(ellipsize(metric.value, sValPaint, maxColW), x, cursorY + 33f * scale, sValPaint)
-            }
-            cursorY += 42f * scale
+            cursorY = drawMetricsStrip(
+                canvas = canvas,
+                scratch = scratch,
+                metrics = secondary,
+                contentLeft = contentLeft,
+                contentRight = contentRight,
+                contentW = contentW,
+                startY = cursorY,
+                palette = palette,
+                scale = scale,
+            )
         }
 
         // Row 4: Optional estimated power strip (Sayers peak + relative power when athlete mass is set)
         if (estimatedPower.isNotEmpty()) {
-            val divPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = palette.divider
-                strokeWidth = (1.2f * scale).coerceAtLeast(1f)
-            }
-            canvas.drawLine(contentLeft, cursorY, contentRight, cursorY, divPaint)
-            cursorY += 10f * scale
-
-            val colW = contentW / estimatedPower.size
-            val eLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = palette.textMuted
-                textSize = 12.5f * scale
-                typeface = sansNormal
-            }
-            val eValPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = palette.textPrimary
-                textSize = 17.5f * scale
-                typeface = sansBold
-            }
-            estimatedPower.forEachIndexed { idx, metric ->
-                val x = contentLeft + idx * colW
-                val maxColW = (colW - 8f * scale).coerceAtLeast(30f)
-                canvas.drawText(ellipsize(metric.label, eLabelPaint, maxColW), x, cursorY + 12f * scale, eLabelPaint)
-                canvas.drawText(ellipsize(metric.value, eValPaint, maxColW), x, cursorY + 33f * scale, eValPaint)
-            }
-            cursorY += 42f * scale
+            cursorY = drawMetricsStrip(
+                canvas = canvas,
+                scratch = scratch,
+                metrics = estimatedPower,
+                contentLeft = contentLeft,
+                contentRight = contentRight,
+                contentW = contentW,
+                startY = cursorY,
+                palette = palette,
+                scale = scale,
+            )
         }
 
         // Optional bottom row: Athlete name (left) and/or discrete Sayers estimate note (right)
         if (athleteText != null || estimatedNote != null) {
-            val rowBaseline = min(cursorY + 12f * scale, rf.bottom - 10f * scale)
+            val rowBaseline = min(cursorY + 12f * scale, cardBottom - 10f * scale)
             var noteReservedW = 0f
             if (estimatedNote != null) {
-                val notePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                val notePaint = scratch.textPaint.apply {
                     color = palette.textMuted
                     textSize = 11.5f * scale
                     typeface = sansNormal
+                    letterSpacing = 0f
                     textAlign = Paint.Align.RIGHT
                 }
                 val fittedNote = ellipsize(estimatedNote, notePaint, contentW * 0.6f)
@@ -911,10 +995,12 @@ object VideoHudCanvasRenderer {
                 noteReservedW = notePaint.measureText(fittedNote) + 10f * scale
             }
             if (athleteText != null) {
-                val athletePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                val athletePaint = scratch.textPaint.apply {
                     color = palette.textSecondary
                     textSize = 13.5f * scale
                     typeface = sansNormal
+                    letterSpacing = 0f
+                    textAlign = Paint.Align.LEFT
                 }
                 val maxAthleteW = (contentW - noteReservedW).coerceAtLeast(36f)
                 canvas.drawText(
@@ -925,6 +1011,49 @@ object VideoHudCanvasRenderer {
                 )
             }
         }
+    }
+
+    private fun drawMetricsStrip(
+        canvas: Canvas,
+        scratch: HudRenderScratch,
+        metrics: List<VideoHudMetric>,
+        contentLeft: Float,
+        contentRight: Float,
+        contentW: Float,
+        startY: Float,
+        palette: VideoHudPalette,
+        scale: Float,
+    ): Float {
+        var cursorY = startY
+        val divPaint = scratch.strokePaint.apply {
+            color = palette.divider
+            strokeWidth = (1.2f * scale).coerceAtLeast(1f)
+        }
+        canvas.drawLine(contentLeft, cursorY, contentRight, cursorY, divPaint)
+        cursorY += 10f * scale
+
+        val colW = contentW / metrics.size
+        val labelPaint = scratch.textPaint.apply {
+            color = palette.textMuted
+            textSize = 12.5f * scale
+            typeface = sansNormal
+            letterSpacing = 0f
+            textAlign = Paint.Align.LEFT
+        }
+        val valPaint = scratch.altTextPaint.apply {
+            color = palette.textPrimary
+            textSize = 17.5f * scale
+            typeface = sansBold
+            letterSpacing = 0f
+            textAlign = Paint.Align.LEFT
+        }
+        val maxColW = (colW - 8f * scale).coerceAtLeast(30f)
+        metrics.forEachIndexed { idx, metric ->
+            val x = contentLeft + idx * colW
+            canvas.drawText(ellipsize(metric.label, labelPaint, maxColW), x, cursorY + 12f * scale, labelPaint)
+            canvas.drawText(ellipsize(metric.value, valPaint, maxColW), x, cursorY + 33f * scale, valPaint)
+        }
+        return cursorY + 42f * scale
     }
 
     private fun drawPerRepTelemetryChart(
@@ -938,19 +1067,20 @@ object VideoHudCanvasRenderer {
         palette: VideoHudPalette,
         scale: Float,
     ) {
-        val box = RectF(left, top, right, bottom)
+        val scratch = chartScratch.get()!!
+        scratch.ensureDashes(scale)
+        val box = scratch.box.apply { set(left, top, right, bottom) }
         val radius = 12f * scale
-        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.chartBg
-            style = Paint.Style.FILL
-        }
-        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.chartBorder
-            style = Paint.Style.STROKE
-            strokeWidth = (1.4f * scale).coerceAtLeast(1f)
-        }
-        canvas.drawRoundRect(box, radius, radius, bgPaint)
-        canvas.drawRoundRect(box, radius, radius, borderPaint)
+        val fillPaint = scratch.fillPaint
+        val strokePaint = scratch.strokePaint
+        val textPaint = scratch.textPaint
+
+        fillPaint.color = palette.chartBg
+        canvas.drawRoundRect(box, radius, radius, fillPaint)
+        strokePaint.color = palette.chartBorder
+        strokePaint.strokeWidth = (1.4f * scale).coerceAtLeast(1f)
+        strokePaint.pathEffect = null
+        canvas.drawRoundRect(box, radius, radius, strokePaint)
 
         val padX = 10f * scale
         val plotLeft = left + padX
@@ -963,36 +1093,30 @@ object VideoHudCanvasRenderer {
         // Header legend: ● VEL (m/s)  ● POS (cm) (left) and active REP X (right)
         val dotR = 3.5f * scale
         val legendY = top + 12f * scale
-        val legendPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.textSecondary
-            textSize = 10.0f * scale
-            typeface = sansBold
-        }
-        val lfm = legendPaint.fontMetrics
+        textPaint.color = palette.textSecondary
+        textPaint.textSize = 10.0f * scale
+        textPaint.typeface = sansBold
+        textPaint.textAlign = Paint.Align.LEFT
+        val lfm = textPaint.fontMetrics
         val legendBase = legendY - (lfm.ascent + lfm.descent) / 2f
-        val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
         val velLegend = if (spec.chartVelUnit.isNotBlank()) "VEL (${spec.chartVelUnit})" else "VEL"
         val posLegend = if (spec.chartPosUnit.isNotBlank()) "POS (${spec.chartPosUnit})" else "POS"
 
-        dotPaint.color = palette.chartVelLine
-        canvas.drawCircle(plotLeft + dotR, legendY, dotR, dotPaint)
+        fillPaint.color = palette.chartVelLine
+        canvas.drawCircle(plotLeft + dotR, legendY, dotR, fillPaint)
         val velTextX = plotLeft + dotR * 2f + 4f * scale
-        canvas.drawText(velLegend, velTextX, legendBase, legendPaint)
+        canvas.drawText(velLegend, velTextX, legendBase, textPaint)
 
-        val posDotX = velTextX + legendPaint.measureText(velLegend) + 10f * scale + dotR
-        dotPaint.color = palette.chartPosLine
-        canvas.drawCircle(posDotX, legendY, dotR, dotPaint)
-        canvas.drawText(posLegend, posDotX + dotR + 4f * scale, legendBase, legendPaint)
+        val posDotX = velTextX + textPaint.measureText(velLegend) + 10f * scale + dotR
+        fillPaint.color = palette.chartPosLine
+        canvas.drawCircle(posDotX, legendY, dotR, fillPaint)
+        canvas.drawText(posLegend, posDotX + dotR + 4f * scale, legendBase, textPaint)
 
         frameState.chartRepNumber?.let { repNum ->
-            val repPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = palette.textMuted
-                textSize = 10.0f * scale
-                typeface = sansBold
-                textAlign = Paint.Align.RIGHT
-            }
-            canvas.drawText("${spec.repPrefix} $repNum", plotRight, legendBase, repPaint)
+            textPaint.color = palette.textMuted
+            textPaint.textAlign = Paint.Align.RIGHT
+            canvas.drawText("${spec.repPrefix} $repNum", plotRight, legendBase, textPaint)
         }
 
         // Fixed set velocity bounds so fatigue across reps is clearly visible
@@ -1001,162 +1125,128 @@ object VideoHudCanvasRenderer {
         val velSpan = (maxVel - minVel).coerceAtLeast(0.3)
         val zeroY = plotTop + ((maxVel / velSpan).toFloat().coerceIn(0f, 1f)) * plotH
 
-        val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.chartGrid
-            strokeWidth = (1f * scale).coerceAtLeast(1f)
-        }
-        canvas.drawLine(plotLeft, plotTop, plotRight, plotTop, gridPaint)
-        canvas.drawLine(plotLeft, plotBottom, plotRight, plotBottom, gridPaint)
+        strokePaint.color = palette.chartGrid
+        strokePaint.strokeWidth = (1f * scale).coerceAtLeast(1f)
+        strokePaint.pathEffect = null
+        canvas.drawLine(plotLeft, plotTop, plotRight, plotTop, strokePaint)
+        canvas.drawLine(plotLeft, plotBottom, plotRight, plotBottom, strokePaint)
 
-        val zeroPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.chartZeroLine
-            style = Paint.Style.STROKE
-            strokeWidth = (1.1f * scale).coerceAtLeast(1f)
-            pathEffect = DashPathEffect(floatArrayOf(6f * scale, 5f * scale), 0f)
-        }
-        canvas.drawLine(plotLeft, zeroY, plotRight, zeroY, zeroPaint)
+        strokePaint.color = palette.chartZeroLine
+        strokePaint.strokeWidth = (1.1f * scale).coerceAtLeast(1f)
+        strokePaint.pathEffect = scratch.zeroDash
+        canvas.drawLine(plotLeft, zeroY, plotRight, zeroY, strokePaint)
 
         val axisLabelSize = 9.0f * scale
-        val velAxisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.chartVelLine
-            alpha = 205
-            textSize = axisLabelSize
-            typeface = sansNormal
-        }
-        val posAxisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.chartPosLine
-            alpha = 215
-            textSize = axisLabelSize
-            typeface = sansNormal
-            textAlign = Paint.Align.RIGHT
-        }
-        val zeroLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.textMuted
-            textSize = axisLabelSize
-            typeface = sansNormal
-        }
+        textPaint.textSize = axisLabelSize
+        textPaint.typeface = sansNormal
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.color = palette.chartVelLine
+        textPaint.alpha = 205
 
         // Velocity Y-axis bounds (left) and zero line
         val topVelText = spec.chartMaxVelLabel ?: String.format(java.util.Locale.US, "%.2f", maxVel)
-        canvas.drawText(topVelText, plotLeft + 2f * scale, plotTop + 9.5f * scale, velAxisPaint)
+        canvas.drawText(topVelText, plotLeft + 2f * scale, plotTop + 9.5f * scale, textPaint)
         if (zeroY - plotTop > 16f * scale && plotBottom - zeroY > 4f * scale) {
-            canvas.drawText("0", plotLeft + 2f * scale, zeroY - 3f * scale, zeroLabelPaint)
+            textPaint.color = palette.textMuted
+            canvas.drawText("0", plotLeft + 2f * scale, zeroY - 3f * scale, textPaint)
         }
 
         // Position Y-axis span (right, blue-tinted so the dual axis is self-explanatory)
         spec.chartPosRangeLabel?.takeIf { it.isNotBlank() }?.let { posRange ->
-            canvas.drawText(posRange, plotRight - 2f * scale, plotTop + 9.5f * scale, posAxisPaint)
-            canvas.drawText("0", plotRight - 2f * scale, plotBottom - 2.5f * scale, posAxisPaint)
+            textPaint.color = palette.chartPosLine
+            textPaint.alpha = 215
+            textPaint.textAlign = Paint.Align.RIGHT
+            canvas.drawText(posRange, plotRight - 2f * scale, plotTop + 9.5f * scale, textPaint)
+            canvas.drawText("0", plotRight - 2f * scale, plotBottom - 2.5f * scale, textPaint)
         }
 
         if (spec.chartBestPeakVelMps > 0.05) {
             val refY = plotTop + (((maxVel - spec.chartBestPeakVelMps) / velSpan).toFloat().coerceIn(0f, 1f)) * plotH
-            val refPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = palette.chartRefLine
-                style = Paint.Style.STROKE
-                strokeWidth = (1.2f * scale).coerceAtLeast(1f)
-                pathEffect = DashPathEffect(floatArrayOf(8f * scale, 5f * scale), 0f)
-            }
-            canvas.drawLine(plotLeft, refY, plotRight, refY, refPaint)
+            strokePaint.color = palette.chartRefLine
+            strokePaint.strokeWidth = (1.2f * scale).coerceAtLeast(1f)
+            strokePaint.pathEffect = scratch.refDash
+            canvas.drawLine(plotLeft, refY, plotRight, refY, strokePaint)
 
             val peakText = spec.chartBestPeakVelLabel
                 ?.takeIf { it.isNotBlank() }
                 ?: String.format(java.util.Locale.US, "%.2f", spec.chartBestPeakVelMps)
-            val refLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = palette.chartRefLine
-                alpha = 235
-                textSize = axisLabelSize
-                typeface = sansBold
-                textAlign = Paint.Align.CENTER
-            }
+            textPaint.color = palette.chartRefLine
+            textPaint.alpha = 235
+            textPaint.typeface = sansBold
+            textPaint.textAlign = Paint.Align.CENTER
             val refBaseline = if (refY - plotTop >= 11f * scale) refY - 2.5f * scale else refY + 9.5f * scale
-            canvas.drawText("★ $peakText", plotLeft + plotW * 0.5f, refBaseline, refLabelPaint)
+            canvas.drawText("★ $peakText", plotLeft + plotW * 0.5f, refBaseline, textPaint)
         }
 
         val points = frameState.chartPoints
         if (points.size < 2 || frameState.chartProgressBucket < 0) return
         val maxProgress = frameState.chartProgressBucket.toFloat() / CHART_PROGRESS_BUCKETS.toFloat()
-        val visible = points.filter { it.progress <= maxProgress + 0.005f }
-            .ifEmpty { listOf(points.first()) }
-        if (visible.isEmpty()) return
-
-        fun xFor(p: VideoHudRepTelemetryPoint): Float = plotLeft + p.progress.coerceIn(0f, 1f) * plotW
-        fun velYFor(p: VideoHudRepTelemetryPoint): Float =
-            plotTop + (((maxVel - p.velocityMps) / velSpan).toFloat().coerceIn(0f, 1f)) * plotH
-        fun posYFor(p: VideoHudRepTelemetryPoint): Float =
-            plotBottom - p.normalizedPosition.coerceIn(0f, 1f) * plotH
-
-        val velPath = Path()
-        val fillPath = Path()
-        val posPath = Path()
-
-        val first = visible.first()
-        val firstX = xFor(first)
-        val firstVy = velYFor(first)
-        val firstPy = posYFor(first)
-        velPath.moveTo(firstX, firstVy)
-        posPath.moveTo(firstX, firstPy)
-        fillPath.moveTo(firstX, zeroY)
-        fillPath.lineTo(firstX, firstVy)
-
-        for (i in 1 until visible.size) {
-            val pt = visible[i]
-            val x = xFor(pt)
-            val vy = velYFor(pt)
-            val py = posYFor(pt)
-            velPath.lineTo(x, vy)
-            posPath.lineTo(x, py)
-            fillPath.lineTo(x, vy)
+        val cutoff = maxProgress + 0.005f
+        var visibleCount = 0
+        for (i in points.indices) {
+            if (points[i].progress <= cutoff) visibleCount++
         }
-        val last = visible.last()
-        val lastX = xFor(last)
-        val lastVy = velYFor(last)
-        val lastPy = posYFor(last)
+        val effectiveCount = visibleCount.coerceAtLeast(1)
+
+        val velPath = scratch.velPath.apply { rewind() }
+        val fillPath = scratch.fillPath.apply { rewind() }
+        val posPath = scratch.posPath.apply { rewind() }
+
+        var lastX = 0f
+        var lastVy = 0f
+        var lastPy = 0f
+        var emitted = 0
+        for (i in points.indices) {
+            val pt = points[i]
+            if (visibleCount > 0 && pt.progress > cutoff) continue
+            val x = plotLeft + pt.progress.coerceIn(0f, 1f) * plotW
+            val vy = plotTop + (((maxVel - pt.velocityMps) / velSpan).toFloat().coerceIn(0f, 1f)) * plotH
+            val py = plotBottom - pt.normalizedPosition.coerceIn(0f, 1f) * plotH
+            if (emitted == 0) {
+                velPath.moveTo(x, vy)
+                posPath.moveTo(x, py)
+                fillPath.moveTo(x, zeroY)
+                fillPath.lineTo(x, vy)
+            } else {
+                velPath.lineTo(x, vy)
+                posPath.lineTo(x, py)
+                fillPath.lineTo(x, vy)
+            }
+            lastX = x
+            lastVy = vy
+            lastPy = py
+            emitted++
+            if (visibleCount == 0 && emitted >= effectiveCount) break
+        }
         fillPath.lineTo(lastX, zeroY)
         fillPath.close()
 
-        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.chartVelFill
-            style = Paint.Style.FILL
-        }
+        fillPaint.color = palette.chartVelFill
         canvas.drawPath(fillPath, fillPaint)
 
-        val posPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.chartPosLine
-            style = Paint.Style.STROKE
-            strokeWidth = (2.0f * scale).coerceAtLeast(1.4f)
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        canvas.drawPath(posPath, posPaint)
+        val curvePaint = scratch.curvePaint
+        curvePaint.color = palette.chartPosLine
+        curvePaint.strokeWidth = (2.0f * scale).coerceAtLeast(1.4f)
+        canvas.drawPath(posPath, curvePaint)
 
-        val velPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.chartVelLine
-            style = Paint.Style.STROKE
-            strokeWidth = (2.8f * scale).coerceAtLeast(2f)
-            strokeCap = Paint.Cap.ROUND
-            strokeJoin = Paint.Join.ROUND
-        }
-        canvas.drawPath(velPath, velPaint)
+        curvePaint.color = palette.chartVelLine
+        curvePaint.strokeWidth = (2.8f * scale).coerceAtLeast(2f)
+        canvas.drawPath(velPath, curvePaint)
 
         // Vertical playhead & live endpoint dots
-        val playheadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.chartZeroLine
-            strokeWidth = (1f * scale).coerceAtLeast(1f)
-        }
-        canvas.drawLine(lastX, plotTop, lastX, plotBottom, playheadPaint)
+        strokePaint.color = palette.chartZeroLine
+        strokePaint.strokeWidth = (1f * scale).coerceAtLeast(1f)
+        strokePaint.pathEffect = null
+        canvas.drawLine(lastX, plotTop, lastX, plotBottom, strokePaint)
 
-        dotPaint.color = palette.chartPosLine
-        canvas.drawCircle(lastX, lastPy, 3.6f * scale, dotPaint)
+        fillPaint.color = palette.chartPosLine
+        canvas.drawCircle(lastX, lastPy, 3.6f * scale, fillPaint)
 
-        val outlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = palette.chartDotHalo
-            style = Paint.Style.STROKE
-            strokeWidth = (1.6f * scale).coerceAtLeast(1f)
-        }
-        dotPaint.color = palette.chartVelLine
-        canvas.drawCircle(lastX, lastVy, 4.8f * scale, dotPaint)
-        canvas.drawCircle(lastX, lastVy, 4.8f * scale, outlinePaint)
+        strokePaint.color = palette.chartDotHalo
+        strokePaint.strokeWidth = (1.6f * scale).coerceAtLeast(1f)
+        fillPaint.color = palette.chartVelLine
+        canvas.drawCircle(lastX, lastVy, 4.8f * scale, fillPaint)
+        canvas.drawCircle(lastX, lastVy, 4.8f * scale, strokePaint)
     }
 
     private fun fitTextSize(text: String, paint: Paint, maxWidth: Float, minSize: Float) {

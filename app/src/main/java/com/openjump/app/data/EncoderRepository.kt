@@ -27,7 +27,11 @@ import com.openjump.app.protocol.VideoSource
 import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.tracking.TrackingStatus
 import com.openjump.app.video.VideoFrameIndex
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 
 class EncoderRepository(
@@ -102,7 +106,18 @@ class EncoderRepository(
     suspend fun sessionById(id: Long): StoredEncoderSession? {
         val relation = dao.sessionWithData(id) ?: return null
         val athleteName = relation.session.athleteId?.let { dao.athleteName(it) }
-        return relation.toStored(athleteName)
+        val storedSamples = relation.samples.sortedBy { it.ordinal }.map { it.toDomain() }
+        return toStored(relation.session, storedSamples, relation.repetitions, athleteName)
+    }
+
+    /** Refreshes session header/repetitions without reloading or re-decoding kinematic samples. */
+    suspend fun sessionByIdReusingSamples(
+        id: Long,
+        existingSamples: List<EncoderSample>,
+    ): StoredEncoderSession? {
+        val summary = dao.sessionSummaryWithRepetitions(id) ?: return null
+        val athleteName = summary.session.athleteId?.let { dao.athleteName(it) }
+        return toStored(summary.session, existingSamples, summary.repetitions, athleteName)
     }
 
     suspend fun updateNotes(id: Long, notes: String?): Boolean =
@@ -157,17 +172,17 @@ class EncoderRepository(
         return deleted
     }
 
+    fun hasAnySessions(): Flow<Boolean> = dao.hasAnySessions().distinctUntilChanged()
     fun recentFive(): Flow<List<RecentEncoderSession>> = dao.recentFive()
     fun recentFiveForAthlete(athleteId: Long): Flow<List<RecentEncoderSession>> = dao.recentFiveForAthlete(athleteId)
 
     fun history(): Flow<List<RecentEncoderSession>> = dao.history()
+    suspend fun recordedExercises(): List<String> = dao.recordedExercises()
+
     suspend fun historyPage(query: HistoryQuery, cursor: AthleteHistoryCursor?, limit: Int): List<AthleteHistoryPage> =
         dao.historyPage(
-            // Search text is normalized here, where localized exercise labels can be mapped to
-            // the canonical enum persisted in Room without changing the schema.
-            search = query.search?.let { search ->
-                EncoderExercise.canonicalSearchValue(search) ?: search.normalizeForSearch()
-            },
+            search = query.search?.normalizeForSqlLikeSearch(),
+            matchingSeries = query.matchingSeries + listOfNotNull(query.search?.let { EncoderExercise.canonicalSearchValue(it) }),
             athleteId = query.athleteId,
             unassignedOnly = query.unassignedOnly,
             groupId = query.groupId,
@@ -182,15 +197,29 @@ class EncoderRepository(
         )
     fun athleteSummary(athleteId: Long): Flow<AthleteEncoderSummary> = dao.athleteSummary(athleteId)
     fun athleteEncoderRecords(athleteId: Long): Flow<List<AthleteEncoderRecord>> =
-        dao.athleteEncoderRecordCandidates(athleteId).map(::bestEncoderRecords)
+        dao.athleteEncoderRecordCandidates(athleteId)
+            .map(::bestEncoderRecords)
+            .flowOn(Dispatchers.Default)
     /** All valid sessions (with bestMcv) per athlete so LVP can filter by time window accurately. */
     fun athleteEncoderCandidates(athleteId: Long): Flow<List<AthleteEncoderRecord>> =
         dao.athleteEncoderRecordCandidates(athleteId)
-    suspend fun athleteEncoderStats(athleteId: Long, exercise: String, loadKg: Double): AthleteSeriesStats =
-        dao.athleteEncoderStats(athleteId, exercise, loadKg)
+    suspend fun athleteEncoderStats(athleteId: Long, exercise: String, loadKg: Double): AthleteSeriesStats {
+        // Scoped candidate snapshot for the requested exercise feeds count/recent/best/mean and CV
+        // of the exact same eligible subset using the composite index on `(athleteId, exercise, ...)`.
+        val candidates = dao.athleteEncoderRecordCandidatesForExercise(athleteId, exercise)
+        return encoderSeriesStats(candidates, exercise, loadKg)
+    }
+    suspend fun athleteEncoderEvolution(athleteId: Long, exercise: String, loadKg: Double): List<AthleteEvolutionPoint> {
+        val anchorLoad = resolveClusterAnchorLoad(athleteId, exercise, loadKg)
+        return dao.athleteEncoderEvolution(athleteId, exercise, anchorLoad).asReversed()
+    }
 
-    suspend fun athleteEncoderEvolution(athleteId: Long, exercise: String, loadKg: Double): List<AthleteEvolutionPoint> =
-        dao.athleteEncoderEvolution(athleteId, exercise, loadKg).asReversed()
+    private suspend fun resolveClusterAnchorLoad(athleteId: Long, exercise: String, loadKg: Double): Double {
+        // Invalid loads keep the original early return and never reach the candidates query.
+        if (!loadKg.isFinite() || loadKg < 0.0) return loadKg
+        val candidates = dao.athleteEncoderRecordCandidatesForExercise(athleteId, exercise)
+        return encoderClusterAnchorLoad(candidates, exercise, loadKg)
+    }
     suspend fun athleteHistoryPage(
         athleteId: Long,
         cursor: AthleteHistoryCursor?,
@@ -243,7 +272,12 @@ class EncoderRepository(
         reason = reason?.name,
     )
 
-    private fun EncoderSessionWithData.toStored(athleteName: String? = null): StoredEncoderSession {
+    private fun toStored(
+        session: EncoderSessionEntity,
+        storedSamples: List<EncoderSample>,
+        repetitions: List<EncoderRepetitionWithMetrics>,
+        athleteName: String? = null,
+    ): StoredEncoderSession {
         val calibration = MetricCalibration(
             frameIndex = session.calibrationFrameIndex,
             pointA = ImagePoint(session.calibrationAX, session.calibrationAY),
@@ -251,7 +285,6 @@ class EncoderRepository(
             referenceLengthM = session.referenceLengthM,
             metersPerPixel = session.metersPerPixel,
         )
-        val storedSamples = samples.sortedBy { it.ordinal }.map { it.toDomain() }
         val storedRepetitions = repetitions.sortedBy { it.repetition.ordinal }.map { relation ->
             relation.repetition.toDomain(relation.metrics)
         }

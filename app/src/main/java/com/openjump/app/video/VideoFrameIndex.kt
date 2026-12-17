@@ -15,8 +15,12 @@ import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.inspector.MediaExtractorCompat
 import java.io.File
 import java.io.FileDescriptor
+import java.io.FileInputStream
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CompletableFuture
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 
 /**
  * Índice de frames de un vídeo basado en los **presentation timestamps reales** de cada muestra.
@@ -57,9 +61,13 @@ data class VideoFrameIndex(
             "El vídeo supera el límite de frames procesables."
         }
         VideoFrameSafety.checkedArea(width, height)
-        require(rotationDegrees in setOf(0, 90, 180, 270)) { "Rotación de vídeo no compatible." }
-        require(frameTimesUs.asSequence().zipWithNext().all { (a, b) -> a < b }) {
-            "Los PTS deben estar ordenados y sin duplicados."
+        require(rotationDegrees == 0 || rotationDegrees == 90 || rotationDegrees == 180 || rotationDegrees == 270) {
+            "Rotación de vídeo no compatible."
+        }
+        for (i in 1 until frameTimesUs.size) {
+            require(frameTimesUs[i - 1] < frameTimesUs[i]) {
+                "Los PTS deben estar ordenados y sin duplicados."
+            }
         }
         require(nominalFrameRate == null || nominalFrameRate.isFinite() && nominalFrameRate > 0.0)
         require(metadataCaptureFrameRate == null || metadataCaptureFrameRate.isFinite() && metadataCaptureFrameRate > 0.0)
@@ -84,20 +92,25 @@ data class VideoFrameIndex(
      * mediana del delta: no invalida los cálculos (que siguen usando PTS reales),
      * pero advierte de que una grabación interna no entregó cadencia continua.
      */
-    val temporalContinuity: TemporalContinuity
-        get() {
-            if (frameTimesUs.size < 2) return TemporalContinuity(0L, 0L, 0, 0L)
+    val temporalContinuity: TemporalContinuity by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        if (frameTimesUs.size < 2) {
+            TemporalContinuity(0L, 0L, 0, 0L)
+        } else {
             val deltas = deltasUs()
             val median = medianOfSorted(deltas)
             val threshold = median * 2L
-            val gaps = deltas.count { it > threshold }
-            return TemporalContinuity(
+            var gaps = 0
+            for (d in deltas) {
+                if (d > threshold) gaps++
+            }
+            TemporalContinuity(
                 medianDeltaUs = median,
                 gapThresholdUs = threshold,
                 gapCount = gaps,
                 largestGapUs = deltas.last(),
             )
         }
+    }
 
     /** FPS detectado desde la mediana PTS; información, nunca fuente de la medida. */
     val detectedFps: Int
@@ -148,7 +161,7 @@ data class VideoFrameIndex(
         val slice = frameTimesUs.copyOfRange(firstFrameInclusive, lastFrameInclusive + 1)
         val stepUs = if (slice.size >= 2) {
             val deltas = LongArray(slice.size - 1) { slice[it + 1] - slice[it] }.apply { sort() }
-            deltas[deltas.size / 2]
+            medianOfSorted(deltas)
         } else {
             temporalContinuity.medianDeltaUs.coerceAtLeast(0L)
         }
@@ -190,7 +203,7 @@ object PresentationTimestampNormalizer {
     }
 }
 
-private class BoundedTimestampCollector(private val maximumCount: Int) {
+internal class BoundedTimestampCollector(private val maximumCount: Int) {
     private var values = LongArray(minOf(1024, maximumCount))
     private var size = 0
 
@@ -252,41 +265,138 @@ object VideoFrameIndexer {
     private const val TAG = "VideoFrameIndexer"
     private const val MAX_FALLBACK_COPY_BYTES = 512L * 1024L * 1024L
     private const val COPY_BUFFER_BYTES = 64 * 1024
+    private const val URI_CACHE_MAX_ENTRIES = 12
+
+    private data class UriIndexCacheKey(
+        val uri: String,
+        val sizeBytes: Long,
+        val lastModifiedMs: Long,
+    )
+
+    private val uriIndexCache = object : LinkedHashMap<UriIndexCacheKey, VideoFrameIndex>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<UriIndexCacheKey, VideoFrameIndex>?): Boolean =
+            size > URI_CACHE_MAX_ENTRIES
+    }
+
+    private fun resolveUriCacheKey(context: Context, uri: Uri): UriIndexCacheKey? {
+        if (uri.scheme == "file") {
+            val file = uri.path?.let(::File)?.takeIf { it.isFile } ?: return null
+            val len = file.length()
+            if (len <= 0L) return null
+            return UriIndexCacheKey(uri.toString(), len, file.lastModified())
+        }
+        return runCatching {
+            val projection = arrayOf(
+                android.provider.OpenableColumns.SIZE,
+                android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+            )
+            context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val sizeIdx = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                if (sizeIdx < 0 || cursor.isNull(sizeIdx)) return@use null
+                val size = cursor.getLong(sizeIdx)
+                if (size <= 0L) return@use null
+                val modIdx = cursor.getColumnIndex(android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                val lastMod = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
+                UriIndexCacheKey(uri.toString(), size, lastMod)
+            }
+        }.getOrNull()
+    }
 
     fun indexFromUri(
         context: Context,
         uri: Uri,
         cancellationCheck: () -> Unit = {},
     ): VideoFrameIndex {
-        val captureRate = readCaptureRate(cancellationCheck) { it.setDataSource(context, uri) }
         cancellationCheck()
-        return VideoIndexerFallback.run(
-            tiers = listOf(
-                "platform-fd" to {
-                    context.contentResolver.openFileDescriptor(uri, "r").use { pfd ->
-                        requireNotNull(pfd) { "No se pudo abrir el vídeo (URI inaccesible)." }
-                        indexWithPlatformFd(pfd.fileDescriptor, captureRate, cancellationCheck)
+        val cacheKey = resolveUriCacheKey(context, uri)
+        if (cacheKey != null) {
+            synchronized(uriIndexCache) { uriIndexCache[cacheKey] }?.let { return it }
+        }
+        val sharedPfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+        val indexed = sharedPfd.use { pfd ->
+            if (pfd != null) {
+                Mp4FastFrameIndexer.indexFromFd(pfd.fileDescriptor, cancellationCheck)?.let { fast ->
+                    if (cacheKey != null) {
+                        synchronized(uriIndexCache) { uriIndexCache[cacheKey] = fast }
+                    }
+                    return fast
+                }
+            }
+            // Probe capture-rate metadata concurrently on its own file descriptor so MediaMetadataRetriever
+            // never stalls container indexing (and skip waiting if MediaFormat already exposes it).
+            val captureRateFuture = CompletableFuture.supplyAsync(
+                {
+                    val probePfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+                    if (probePfd != null) {
+                        probePfd.use { readCaptureRate(cancellationCheck) { r -> r.setDataSource(it.fileDescriptor) } }
+                    } else {
+                        readCaptureRate(cancellationCheck) { r -> r.setDataSource(context, uri) }
                     }
                 },
-                "platform-uri" to {
-                    indexWithPlatformUri(context, uri, captureRate, cancellationCheck)
-                },
-                "media3-uri" to {
-                    indexWithMedia3Uri(context, uri, captureRate, cancellationCheck)
-                },
-                "media3-cache-copy" to {
-                    indexWithMedia3CacheCopy(context, uri, captureRate, cancellationCheck)
-                },
-            ),
-            cancellationCheck = cancellationCheck,
-            onTierFailure = { tier, error ->
-                Log.w(TAG, "Video indexing tier '$tier' failed for uri=$uri; trying fallback.", error)
-            },
-        )
+                Dispatchers.IO.asExecutor(),
+            )
+            try {
+                cancellationCheck()
+                val rawIndexed = VideoIndexerFallback.run(
+                    tiers = listOf(
+                        "platform-fd" to {
+                            requireNotNull(pfd) { "No se pudo abrir el vídeo (URI inaccesible)." }
+                            indexWithPlatformFd(pfd.fileDescriptor, null, cancellationCheck)
+                        },
+                        "platform-uri" to {
+                            indexWithPlatformUri(context, uri, null, cancellationCheck)
+                        },
+                        "media3-uri" to {
+                            indexWithMedia3Uri(context, uri, null, cancellationCheck)
+                        },
+                        "media3-cache-copy" to {
+                            indexWithMedia3CacheCopy(context, uri, null, cancellationCheck)
+                        },
+                    ),
+                    cancellationCheck = cancellationCheck,
+                    onTierFailure = { tier, error ->
+                        Log.w(TAG, "Video indexing tier '$tier' failed for uri=$uri; trying fallback.", error)
+                    },
+                )
+                if (rawIndexed.metadataCaptureFrameRate != null) {
+                    rawIndexed
+                } else {
+                    cancellationCheck()
+                    val probeRate = runCatching { captureRateFuture.get() }.getOrNull()
+                        ?.takeIf { it.isFinite() && it > 0.0 }
+                    if (probeRate != null) rawIndexed.copy(metadataCaptureFrameRate = probeRate) else rawIndexed
+                }
+            } finally {
+                if (!captureRateFuture.isDone) captureRateFuture.cancel(true)
+            }
+        }
+        if (cacheKey != null) {
+            synchronized(uriIndexCache) { uriIndexCache[cacheKey] = indexed }
+        }
+        return indexed
     }
 
-    fun indexFromPath(path: String, cancellationCheck: () -> Unit = {}): VideoFrameIndex {
-        val captureRate = readCaptureRate(cancellationCheck) { it.setDataSource(path) }
+    fun indexFromPath(
+        path: String,
+        includeCaptureRate: Boolean = true,
+        cancellationCheck: () -> Unit = {},
+    ): VideoFrameIndex {
+        runCatching {
+            FileInputStream(path).use { input ->
+                Mp4FastFrameIndexer.indexFromFd(input.fd, cancellationCheck)
+            }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            if (err is IllegalArgumentException && err.message == VideoIndexerFallback.MAX_FRAMES_EXCEEDED_MESSAGE) throw err
+        }.getOrNull()?.let { fast ->
+            return if (includeCaptureRate) fast else fast.copy(metadataCaptureFrameRate = null)
+        }
+        val captureRate = if (includeCaptureRate) {
+            readCaptureRate(cancellationCheck) { it.setDataSource(path) }
+        } else {
+            null
+        }
         cancellationCheck()
         return VideoIndexerFallback.run(
             tiers = listOf(
@@ -305,6 +415,7 @@ object VideoFrameIndexer {
     }
 
     fun indexFromFd(fd: FileDescriptor, cancellationCheck: () -> Unit = {}): VideoFrameIndex {
+        Mp4FastFrameIndexer.indexFromFd(fd, cancellationCheck)?.let { return it }
         val captureRate = readCaptureRate(cancellationCheck) { it.setDataSource(fd) }
         cancellationCheck()
         return VideoIndexerFallback.run(
@@ -462,7 +573,6 @@ object VideoFrameIndexer {
         val trackCount: Int
         fun getTrackFormat(trackIndex: Int): MediaFormat
         fun selectTrack(trackIndex: Int)
-        val sampleTrackIndex: Int
         val sampleTime: Long
         fun advance(): Boolean
     }
@@ -471,7 +581,6 @@ object VideoFrameIndexer {
         override val trackCount: Int get() = extractor.trackCount
         override fun getTrackFormat(trackIndex: Int): MediaFormat = extractor.getTrackFormat(trackIndex)
         override fun selectTrack(trackIndex: Int) = extractor.selectTrack(trackIndex)
-        override val sampleTrackIndex: Int get() = extractor.sampleTrackIndex
         override val sampleTime: Long get() = extractor.sampleTime
         override fun advance(): Boolean = extractor.advance()
     }
@@ -481,7 +590,6 @@ object VideoFrameIndexer {
         override val trackCount: Int get() = extractor.trackCount
         override fun getTrackFormat(trackIndex: Int): MediaFormat = extractor.getTrackFormat(trackIndex)
         override fun selectTrack(trackIndex: Int) = extractor.selectTrack(trackIndex)
-        override val sampleTrackIndex: Int get() = extractor.sampleTrackIndex
         override val sampleTime: Long get() = extractor.sampleTime
         override fun advance(): Boolean = extractor.advance()
     }
@@ -532,6 +640,14 @@ object VideoFrameIndexer {
             null
         }
 
+        val formatCaptureRate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            format.containsKey(MediaFormat.KEY_CAPTURE_RATE)
+        ) {
+            format.getNumber(MediaFormat.KEY_CAPTURE_RATE)?.toDouble()?.takeIf { it.isFinite() && it > 0.0 }
+        } else {
+            null
+        }
+
         extractor.selectTrack(videoTrackIndex)
 
         // MediaExtractor can expose decode order (for example with B-frames) and negative
@@ -542,12 +658,12 @@ object VideoFrameIndexer {
         val raw = BoundedTimestampCollector(VideoFrameSafety.MAX_FRAME_COUNT)
         val decodeOrderTracker = DecodeOrderPtsTracker()
         var scannedSamples = 0
+        cancellationCheck()
         while (true) {
-            cancellationCheck()
-            if (extractor.sampleTrackIndex < 0) break
             val timestampUs = extractor.sampleTime
             if (timestampUs == -1L) break
             scannedSamples++
+            if ((scannedSamples and 63) == 0) cancellationCheck()
             require(scannedSamples <= VideoFrameSafety.MAX_FRAME_COUNT) {
                 VideoIndexerFallback.MAX_FRAMES_EXCEEDED_MESSAGE
             }
@@ -578,7 +694,7 @@ object VideoFrameIndexer {
             rotationDegrees = rotation,
             mimeType = mime,
             nominalFrameRate = nominalFrameRate,
-            metadataCaptureFrameRate = captureRate?.takeIf { it.isFinite() && it > 0.0 },
+            metadataCaptureFrameRate = (captureRate ?: formatCaptureRate)?.takeIf { it.isFinite() && it > 0.0 },
             averageBitrate = averageBitrate,
             colorStandard = colorStandard,
             colorTransfer = colorTransfer,

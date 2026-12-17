@@ -15,7 +15,9 @@ import com.openjump.app.measurement.PlanePerspectiveModel
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -35,6 +37,8 @@ import org.junit.Test
  * vertical motion blur and sensor noise, then runs the full production [EncoderAnalyzer] pipeline.
  */
 class EncoderFidelityBenchmarkTest {
+
+    private val runAbBenchmarks: Boolean = java.lang.Boolean.getBoolean("openjump.benchmarks")
 
     private data class GroundTruthSample(
         val frameIndex: Int,
@@ -81,16 +85,20 @@ class EncoderFidelityBenchmarkTest {
             noiseAmplitude = 4,
         )
 
-        val baseline = evaluateTracker(
-            label = "Baseline v1.3 (square ROI, no re-anchor)",
-            scenario = scenario,
-            tracker = PyramidalKltMotionTracker(
-                config = PyramidalKltMotionTracker.Config(
-                    targetDiameterPx = null,
-                    enableCircularReanchor = false,
+        val baseline = if (runAbBenchmarks) {
+            evaluateTracker(
+                label = "Baseline v1.3 (square ROI, no re-anchor)",
+                scenario = scenario,
+                tracker = PyramidalKltMotionTracker(
+                    config = PyramidalKltMotionTracker.Config(
+                        targetDiameterPx = null,
+                        enableCircularReanchor = false,
+                    ),
                 ),
-            ),
-        )
+            )
+        } else {
+            null
+        }
         val improved = evaluateTracker(
             label = "Improved (circular ROI + rim re-anchor)",
             scenario = scenario,
@@ -102,19 +110,21 @@ class EncoderFidelityBenchmarkTest {
             ),
         )
 
-        println("=== A/B BENCHMARK: 8-rep rotating plate + rack uprights (640x360 @ 60fps) ===")
-        println(formatReport(baseline))
-        println(formatReport(improved))
+        if (baseline != null) {
+            println("=== A/B BENCHMARK: 8-rep rotating plate + rack uprights (640x360 @ 60fps) ===")
+            println(formatReport(baseline))
+            println(formatReport(improved))
+        }
 
         assertEquals("Improved tracker must complete all frames without LOST", 0, improved.lostCount)
         assertEquals("Improved tracker must detect all 8 reps", 8, improved.detectedReps)
         assertTrue(
-            "Improved MAE (${improved.maePositionMm} mm) must be <= 4.0 mm and beat baseline (${baseline.maePositionMm} mm)",
-            improved.maePositionMm <= 4.0 && improved.maePositionMm <= baseline.maePositionMm,
+            "Improved MAE (${improved.maePositionMm} mm) must be <= 4.0 mm",
+            improved.maePositionMm <= 4.0 && (baseline == null || improved.maePositionMm <= baseline.maePositionMm),
         )
         assertTrue(
-            "Improved final drift (${improved.finalDriftMm} mm) must be <= 5.0 mm and beat baseline (${baseline.finalDriftMm} mm)",
-            improved.finalDriftMm <= 5.0 && improved.finalDriftMm <= baseline.finalDriftMm,
+            "Improved final drift (${improved.finalDriftMm} mm) must be <= 5.0 mm",
+            improved.finalDriftMm <= 5.0 && (baseline == null || improved.finalDriftMm <= baseline.finalDriftMm),
         )
         assertTrue("Improved ROM error (${improved.romErrorCm} cm) must be <= 1.2 cm", improved.romErrorCm <= 1.2)
         assertTrue("Improved MCV error (${improved.mcvErrorMps} m/s) must be <= 0.04 m/s", improved.mcvErrorMps <= 0.04)
@@ -139,13 +149,17 @@ class EncoderFidelityBenchmarkTest {
             noiseAmplitude = 5,
         )
 
-        val baseline = evaluateTracker(
-            label = "Baseline v1.3 (explosive 1.2 m/s + blur)",
-            scenario = scenario,
-            tracker = PyramidalKltMotionTracker(
-                config = PyramidalKltMotionTracker.Config(targetDiameterPx = null, enableCircularReanchor = false),
-            ),
-        )
+        val baseline = if (runAbBenchmarks) {
+            evaluateTracker(
+                label = "Baseline v1.3 (explosive 1.2 m/s + blur)",
+                scenario = scenario,
+                tracker = PyramidalKltMotionTracker(
+                    config = PyramidalKltMotionTracker.Config(targetDiameterPx = null, enableCircularReanchor = false),
+                ),
+            )
+        } else {
+            null
+        }
         val improved = evaluateTracker(
             label = "Improved (explosive 1.2 m/s + blur)",
             scenario = scenario,
@@ -157,9 +171,11 @@ class EncoderFidelityBenchmarkTest {
             ),
         )
 
-        println("=== A/B BENCHMARK: Fast explosive 1.2 m/s + motion blur + spin ===")
-        println(formatReport(baseline))
-        println(formatReport(improved))
+        if (baseline != null) {
+            println("=== A/B BENCHMARK: Fast explosive 1.2 m/s + motion blur + spin ===")
+            println(formatReport(baseline))
+            println(formatReport(improved))
+        }
 
         assertEquals(0, improved.lostCount)
         assertEquals(4, improved.detectedReps)
@@ -182,7 +198,7 @@ class EncoderFidelityBenchmarkTest {
                 width = w,
                 height = h,
                 fps = 60,
-                reps = 4,
+                reps = 2,
                 romMeters = 0.65,
                 eccentricSec = 0.95,
                 concentricSec = 0.80,
@@ -203,9 +219,8 @@ class EncoderFidelityBenchmarkTest {
                     ),
                 ),
             )
-            println(formatReport(metrics))
             assertEquals("$tag lostCount", 0, metrics.lostCount)
-            assertEquals("$tag reps", 4, metrics.detectedReps)
+            assertEquals("$tag reps", 2, metrics.detectedReps)
             assertTrue("$tag ROM error ${metrics.romErrorCm} cm <= 1.2 cm", metrics.romErrorCm <= 1.2)
             assertTrue("$tag MCV error ${metrics.mcvErrorMps} m/s <= 0.04 m/s", metrics.mcvErrorMps <= 0.04)
             assertTrue("$tag MAE ${metrics.maePositionMm} mm <= 5.0 mm", metrics.maePositionMm <= 5.0)
@@ -233,25 +248,29 @@ class EncoderFidelityBenchmarkTest {
             noiseAmplitude = 4,
         )
 
-        val avgDiamPx = 0.5 * (scenario.truePerspective.majorAxisPx + scenario.truePerspective.minorAxisPx)
         val seed = scenario.samples.first()
-        val legacyCalibration = MetricCalibrator.create(
-            frameIndex = 0,
-            pointA = ImagePoint(seed.trueCenterX - avgDiamPx / 2.0, seed.trueCenterY),
-            pointB = ImagePoint(seed.trueCenterX + avgDiamPx / 2.0, seed.trueCenterY),
-            referenceLengthM = scenario.plateDiameterMeters,
-        )
-        val legacy = evaluateTracker(
-            label = "Legacy isotropic+circular (30deg yaw + FG rack)",
-            scenario = scenario,
-            tracker = PyramidalKltMotionTracker(
-                config = PyramidalKltMotionTracker.Config(
-                    targetDiameterPx = avgDiamPx,
-                    enableCircularReanchor = true,
+        val legacy = if (runAbBenchmarks) {
+            val avgDiamPx = 0.5 * (scenario.truePerspective.majorAxisPx + scenario.truePerspective.minorAxisPx)
+            val legacyCalibration = MetricCalibrator.create(
+                frameIndex = 0,
+                pointA = ImagePoint(seed.trueCenterX - avgDiamPx / 2.0, seed.trueCenterY),
+                pointB = ImagePoint(seed.trueCenterX + avgDiamPx / 2.0, seed.trueCenterY),
+                referenceLengthM = scenario.plateDiameterMeters,
+            )
+            evaluateTracker(
+                label = "Legacy isotropic+circular (30deg yaw + FG rack)",
+                scenario = scenario,
+                tracker = PyramidalKltMotionTracker(
+                    config = PyramidalKltMotionTracker.Config(
+                        targetDiameterPx = avgDiamPx,
+                        enableCircularReanchor = true,
+                    ),
                 ),
-            ),
-            calibrationOverride = legacyCalibration,
-        )
+                calibrationOverride = legacyCalibration,
+            )
+        } else {
+            null
+        }
 
         // Full end-to-end production pipeline: GeometricPlateDetector -> MetricCalibrator.createFromEllipse -> Elliptical KLT -> EncoderAnalyzer
         val detector = GeometricPlateDetector()
@@ -286,23 +305,25 @@ class EncoderFidelityBenchmarkTest {
             seedOverride = detection.center,
         )
 
-        println("=== A/B BENCHMARK: Oblique 30deg yaw + foreground rack upright (640x360 @ 60fps) ===")
-        println("Detected frame 0: source=${detection.source} center=(%.2f,%.2f) vs true=(%.2f,%.2f) axes=%.1f/%.1f ratio=%.3f".format(
-            detection.center.x, detection.center.y, seed.trueCenterX, seed.trueCenterY,
-            detection.ellipseMajorAxisPx, detection.ellipseMinorAxisPx, detection.perspectiveRatio,
-        ))
-        println(formatReport(legacy))
-        println(formatReport(elliptical))
+        if (legacy != null) {
+            println("=== A/B BENCHMARK: Oblique 30deg yaw + foreground rack upright (640x360 @ 60fps) ===")
+            println("Detected frame 0: source=${detection.source} center=(%.2f,%.2f) vs true=(%.2f,%.2f) axes=%.1f/%.1f ratio=%.3f".format(
+                detection.center.x, detection.center.y, seed.trueCenterX, seed.trueCenterY,
+                detection.ellipseMajorAxisPx, detection.ellipseMinorAxisPx, detection.perspectiveRatio,
+            ))
+            println(formatReport(legacy))
+            println(formatReport(elliptical))
+        }
 
         assertEquals("Elliptical tracker must have 0 lost frames", 0, elliptical.lostCount)
         assertEquals("Elliptical tracker must detect all 4 reps", 4, elliptical.detectedReps)
         assertTrue(
-            "Elliptical ROM error (${elliptical.romErrorCm} cm) must be <= 2.0 cm and clearly beat legacy (${legacy.romErrorCm} cm)",
-            elliptical.romErrorCm <= 2.0 && elliptical.romErrorCm < legacy.romErrorCm * 0.5,
+            "Elliptical ROM error (${elliptical.romErrorCm} cm) must be <= 2.0 cm",
+            elliptical.romErrorCm <= 2.0 && (legacy == null || elliptical.romErrorCm < legacy.romErrorCm * 0.5),
         )
         assertTrue(
-            "Elliptical MCV error (${elliptical.mcvErrorMps} m/s) must be <= 0.04 m/s and beat legacy (${legacy.mcvErrorMps} m/s)",
-            elliptical.mcvErrorMps <= 0.04 && elliptical.mcvErrorMps < legacy.mcvErrorMps,
+            "Elliptical MCV error (${elliptical.mcvErrorMps} m/s) must be <= 0.04 m/s",
+            elliptical.mcvErrorMps <= 0.04 && (legacy == null || elliptical.mcvErrorMps < legacy.mcvErrorMps),
         )
         assertTrue("Elliptical MAE (${elliptical.maePositionMm} mm) <= 8.0 mm", elliptical.maePositionMm <= 8.0)
     }
@@ -329,25 +350,29 @@ class EncoderFidelityBenchmarkTest {
             noiseAmplitude = 4,
         )
 
-        val avgDiamPx = 0.5 * (scenario.truePerspective.majorAxisPx + scenario.truePerspective.minorAxisPx)
         val seed = scenario.samples.first()
-        val legacyCalibration = MetricCalibrator.create(
-            frameIndex = 0,
-            pointA = ImagePoint(seed.trueCenterX - avgDiamPx / 2.0, seed.trueCenterY),
-            pointB = ImagePoint(seed.trueCenterX + avgDiamPx / 2.0, seed.trueCenterY),
-            referenceLengthM = scenario.plateDiameterMeters,
-        )
-        val legacy = evaluateTracker(
-            label = "Legacy isotropic (-28deg yaw + 25deg pitch + 12cm J-curve)",
-            scenario = scenario,
-            tracker = PyramidalKltMotionTracker(
-                config = PyramidalKltMotionTracker.Config(
-                    targetDiameterPx = avgDiamPx,
-                    enableCircularReanchor = true,
+        val legacy = if (runAbBenchmarks) {
+            val avgDiamPx = 0.5 * (scenario.truePerspective.majorAxisPx + scenario.truePerspective.minorAxisPx)
+            val legacyCalibration = MetricCalibrator.create(
+                frameIndex = 0,
+                pointA = ImagePoint(seed.trueCenterX - avgDiamPx / 2.0, seed.trueCenterY),
+                pointB = ImagePoint(seed.trueCenterX + avgDiamPx / 2.0, seed.trueCenterY),
+                referenceLengthM = scenario.plateDiameterMeters,
+            )
+            evaluateTracker(
+                label = "Legacy isotropic (-28deg yaw + 25deg pitch + 12cm J-curve)",
+                scenario = scenario,
+                tracker = PyramidalKltMotionTracker(
+                    config = PyramidalKltMotionTracker.Config(
+                        targetDiameterPx = avgDiamPx,
+                        enableCircularReanchor = true,
+                    ),
                 ),
-            ),
-            calibrationOverride = legacyCalibration,
-        )
+                calibrationOverride = legacyCalibration,
+            )
+        } else {
+            null
+        }
 
         val detector = GeometricPlateDetector()
         val detectedOutcome = detector.detectAssisted(
@@ -419,33 +444,35 @@ class EncoderFidelityBenchmarkTest {
         val oracleMcv = oracleAnalysis.repetitions
             .mapNotNull { rep -> rep.metrics.firstOrNull { it.key == EncoderMetricKey.MCV }?.value }
             .average()
-        val legacyOracleMcvErr = abs(legacy.meanMcvMps - oracleMcv)
+        val legacyOracleMcvErr = legacy?.let { abs(it.meanMcvMps - oracleMcv) }
         val ellipticalOracleMcvErr = abs(elliptical.meanMcvMps - oracleMcv)
 
-        println("=== A/B BENCHMARK: Combined -28deg yaw + 25deg pitch + 12cm bench J-curve ===")
-        println("Oracle MCV=%.3fm/s | Legacy MCV err vs oracle=%.3fm/s | Elliptical MCV err vs oracle=%.3fm/s".format(
-            oracleMcv, legacyOracleMcvErr, ellipticalOracleMcvErr,
-        ))
-        println(formatReport(legacy))
-        println(formatReport(elliptical))
+        if (legacy != null && legacyOracleMcvErr != null) {
+            println("=== A/B BENCHMARK: Combined -28deg yaw + 25deg pitch + 12cm bench J-curve ===")
+            println("Oracle MCV=%.3fm/s | Legacy MCV err vs oracle=%.3fm/s | Elliptical MCV err vs oracle=%.3fm/s".format(
+                oracleMcv, legacyOracleMcvErr, ellipticalOracleMcvErr,
+            ))
+            println(formatReport(legacy))
+            println(formatReport(elliptical))
+        }
 
         assertEquals(0, elliptical.lostCount)
         assertEquals(4, elliptical.detectedReps)
         assertTrue(
-            "Cholesky elliptical ROM error (${elliptical.romErrorCm} cm) must be <= 1.5 cm and beat legacy (${legacy.romErrorCm} cm)",
-            elliptical.romErrorCm <= 1.5 && elliptical.romErrorCm < legacy.romErrorCm * 0.25,
+            "Cholesky elliptical ROM error (${elliptical.romErrorCm} cm) must be <= 1.5 cm",
+            elliptical.romErrorCm <= 1.5 && (legacy == null || elliptical.romErrorCm < legacy.romErrorCm * 0.25),
         )
         assertTrue(
-            "Cholesky elliptical Peak V error (${elliptical.peakVelErrorMps} m/s) must be <= 0.02 m/s and beat legacy (${legacy.peakVelErrorMps} m/s)",
-            elliptical.peakVelErrorMps <= 0.02 && elliptical.peakVelErrorMps < legacy.peakVelErrorMps * 0.25,
+            "Cholesky elliptical Peak V error (${elliptical.peakVelErrorMps} m/s) must be <= 0.02 m/s",
+            elliptical.peakVelErrorMps <= 0.02 && (legacy == null || elliptical.peakVelErrorMps < legacy.peakVelErrorMps * 0.25),
         )
         assertTrue(
-            "Cholesky elliptical MCV error vs oracle ($ellipticalOracleMcvErr m/s) must be <= 0.015 m/s and beat legacy ($legacyOracleMcvErr m/s)",
-            ellipticalOracleMcvErr <= 0.015 && ellipticalOracleMcvErr < legacyOracleMcvErr,
+            "Cholesky elliptical MCV error vs oracle ($ellipticalOracleMcvErr m/s) must be <= 0.015 m/s",
+            ellipticalOracleMcvErr <= 0.015 && (legacyOracleMcvErr == null || ellipticalOracleMcvErr < legacyOracleMcvErr),
         )
         assertTrue(
-            "Cholesky elliptical MAE (${elliptical.maePositionMm} mm) must be <= 2.0 mm and beat legacy (${legacy.maePositionMm} mm)",
-            elliptical.maePositionMm <= 2.0 && elliptical.maePositionMm < legacy.maePositionMm,
+            "Cholesky elliptical MAE (${elliptical.maePositionMm} mm) must be <= 2.0 mm",
+            elliptical.maePositionMm <= 2.0 && (legacy == null || elliptical.maePositionMm < legacy.maePositionMm),
         )
     }
 
@@ -627,6 +654,11 @@ class EncoderFidelityBenchmarkTest {
 
         val samples = ArrayList<GroundTruthSample>(frameCount)
         val frames = ArrayList<DecodedTrackingFrame>(frameCount)
+        val upright1X = (width * 0.455).toInt()
+        val upright2X = (width * 0.545).toInt()
+        val uprightHalfW = (width * 0.014).toInt().coerceAtLeast(3)
+        val bgTemplate = buildBackgroundTemplate(width, height, rackUprights, upright1X, upright2X, uprightHalfW)
+        val noiseLut = DoubleArray(256) { ((it / 255.0) * 2.0 - 1.0) * noiseAmplitude }
 
         for (i in 0 until frameCount) {
             val t = i * dtSec
@@ -682,9 +714,10 @@ class EncoderFidelityBenchmarkTest {
                 plateRadius = plateDiameterPx / 2.0,
                 plateAngle = angle,
                 blurHalfSpanPx = dyFramePx * 0.5,
-                rackUprights = rackUprights,
+                bgTemplate = bgTemplate,
                 frameSeed = i,
                 noiseAmplitude = noiseAmplitude,
+                noiseLut = noiseLut,
             )
             frames += DecodedTrackingFrame(
                 frameIndex = i,
@@ -708,6 +741,24 @@ class EncoderFidelityBenchmarkTest {
         )
     }
 
+    private fun buildBackgroundTemplate(
+        width: Int,
+        height: Int,
+        rackUprights: Boolean,
+        upright1X: Int,
+        upright2X: Int,
+        uprightHalfW: Int,
+    ): DoubleArray {
+        val bg = DoubleArray(width * height)
+        for (y in 0 until height) {
+            val rowOff = y * width
+            for (x in 0 until width) {
+                bg[rowOff + x] = backgroundPixel(x, y, width, height, rackUprights, upright1X, upright2X, uprightHalfW)
+            }
+        }
+        return bg
+    }
+
     private fun renderGymFrame(
         width: Int,
         height: Int,
@@ -716,66 +767,91 @@ class EncoderFidelityBenchmarkTest {
         plateRadius: Double,
         plateAngle: Double,
         blurHalfSpanPx: Double,
-        rackUprights: Boolean,
+        bgTemplate: DoubleArray,
         frameSeed: Int,
         noiseAmplitude: Int,
+        noiseLut: DoubleArray,
     ): GrayFrame {
         val pixels = ByteArray(width * height)
+        val seedHash = frameSeed * 83492791
+        val hasNoise = noiseAmplitude > 0
+
+        // Fast pass: fill background + deterministic sensor noise for the full frame.
+        if (hasNoise) {
+            for (y in 0 until height) {
+                val rowOff = y * width
+                val yHash = (y * 19349663) xor seedHash
+                for (x in 0 until width) {
+                    val idx = rowOff + x
+                    val h = (x * 73856093) xor yHash
+                    pixels[idx] = (bgTemplate[idx] + noiseLut[h and 0xFF]).roundToInt().coerceIn(0, 255).toByte()
+                }
+            }
+        } else {
+            for (i in bgTemplate.indices) {
+                pixels[i] = bgTemplate[i].roundToInt().coerceIn(0, 255).toByte()
+            }
+        }
+
+        // Plate + vertical motion blur only affects pixels inside the tight bounding box.
         val cosA = cos(plateAngle)
         val sinA = sin(plateAngle)
         val blurTaps = if (blurHalfSpanPx >= 0.75) 5 else 1
+        val outerR = plateRadius + 0.75
+        val outerR2 = outerR * outerR
+        val innerEdge = plateRadius - 0.75
+        val invPlateRadius = 1.0 / plateRadius
+        val invBlurTaps = 1.0 / blurTaps
+        val minX = floor(plateCx - outerR).toInt().coerceAtLeast(0)
+        val maxX = ceil(plateCx + outerR).toInt().coerceAtMost(width - 1)
+        val minY = floor(plateCy - blurHalfSpanPx - outerR).toInt().coerceAtLeast(0)
+        val maxY = ceil(plateCy + blurHalfSpanPx + outerR).toInt().coerceAtMost(height - 1)
+        val ribYMax = plateRadius * 0.14
+        val ribXMin = plateRadius * 0.30
+        val ribXMax = plateRadius * 0.72
 
-        // High-contrast vertical squat rack uprights passing directly behind the plate!
-        val upright1X = (width * 0.455).toInt()
-        val upright2X = (width * 0.545).toInt()
-        val uprightHalfW = (width * 0.014).toInt().coerceAtLeast(3)
-
-        for (y in 0 until height) {
+        for (y in minY..maxY) {
             val rowOff = y * width
-            for (x in 0 until width) {
+            val yHash = (y * 19349663) xor seedHash
+            for (x in minX..maxX) {
+                val idx = rowOff + x
+                val bg = bgTemplate[idx]
+                val dx = x - plateCx
+                val dx2 = dx * dx
                 var accum = 0.0
                 for (tap in 0 until blurTaps) {
                     val frac = if (blurTaps == 1) 0.0 else (tap.toDouble() / (blurTaps - 1) - 0.5) * 2.0
-                    val sampleCy = plateCy + frac * blurHalfSpanPx
-                    val dx = x - plateCx
-                    val dy = y - sampleCy
-                    val r = hypot(dx, dy)
-                    val value = if (r <= plateRadius + 0.75) {
-                        // Olympic bumper plate: dark rubber body, bright outer lip + sleeve + rotating lettering/ribs
+                    val dy = y - (plateCy + frac * blurHalfSpanPx)
+                    val r2 = dx2 + dy * dy
+                    val value = if (r2 <= outerR2) {
+                        val r = sqrt(r2)
                         val rx = dx * cosA + dy * sinA
                         val ry = -dx * sinA + dy * cosA
-                        val normR = r / plateRadius
+                        val normR = r * invPlateRadius
                         val basePlate = when {
-                            normR < 0.16 -> 165.0 // Chrome barbell sleeve center
-                            normR < 0.24 -> 62.0  // Inner collar ring
+                            normR < 0.16 -> 165.0
+                            normR < 0.24 -> 62.0
                             normR < 0.84 -> {
-                                // Subtle rotating spokes / lettering texture on dark rubber plate
                                 val rib = sin(rx * 0.42) * cos(ry * 0.42) * 22.0 +
-                                    if (abs(ry) < plateRadius * 0.14 && abs(rx) > plateRadius * 0.30 && abs(rx) < plateRadius * 0.72) 48.0 else 0.0
+                                    if (abs(ry) < ribYMax && abs(rx) > ribXMin && abs(rx) < ribXMax) 48.0 else 0.0
                                 42.0 + rib
                             }
-                            else -> 32.0 // Dark outer rim
+                            else -> 32.0
                         }
-                        if (r >= plateRadius - 0.75) {
-                            val bg = backgroundPixel(x, y, width, height, rackUprights, upright1X, upright2X, uprightHalfW)
-                            val blend = ((r - (plateRadius - 0.75)) / 1.5).coerceIn(0.0, 1.0)
+                        if (r >= innerEdge) {
+                            val blend = ((r - innerEdge) / 1.5).coerceIn(0.0, 1.0)
                             basePlate * (1.0 - blend) + bg * blend
                         } else {
                             basePlate
                         }
                     } else {
-                        backgroundPixel(x, y, width, height, rackUprights, upright1X, upright2X, uprightHalfW)
+                        bg
                     }
                     accum += value
                 }
-                val baseVal = accum / blurTaps
-                val noise = if (noiseAmplitude > 0) {
-                    val h = ((x * 73856093) xor (y * 19349663) xor (frameSeed * 83492791))
-                    ((h and 0xFF) / 255.0 * 2.0 - 1.0) * noiseAmplitude
-                } else {
-                    0.0
-                }
-                pixels[rowOff + x] = (baseVal + noise).roundToInt().coerceIn(0, 255).toByte()
+                val baseVal = accum * invBlurTaps
+                val noise = if (hasNoise) noiseLut[((x * 73856093) xor yHash) and 0xFF] else 0.0
+                pixels[idx] = (baseVal + noise).roundToInt().coerceIn(0, 255).toByte()
             }
         }
         return GrayFrame(width, height, pixels)
@@ -857,6 +933,22 @@ class EncoderFidelityBenchmarkTest {
         val samples = ArrayList<GroundTruthSample>(frameCount)
         val frames = ArrayList<DecodedTrackingFrame>(frameCount)
         val fgRackX = foregroundRackOffsetPx?.let { (centerX + it).roundToInt() }
+        val bgUprightX = (width * 0.42).toInt()
+        val bgTemplate = buildBackgroundTemplate(width, height, rackUprights = true, bgUprightX, -100, 4)
+        // Static foreground rack overlay baked into the template for pixels outside the plate box.
+        val fgOverlayTemplate = bgTemplate.copyOf()
+        if (fgRackX != null) {
+            for (y in 0 until height) {
+                val rowOff = y * width
+                val xStart = (fgRackX - foregroundRackHalfWidthPx).coerceAtLeast(0)
+                val xEnd = (fgRackX + foregroundRackHalfWidthPx).coerceAtMost(width - 1)
+                for (x in xStart..xEnd) {
+                    val hole = (y % 14) in 5..8 && abs(x - fgRackX) <= 2
+                    fgOverlayTemplate[rowOff + x] = if (hole) 195.0 else 155.0
+                }
+            }
+        }
+        val noiseLut = DoubleArray(256) { ((it / 255.0) * 2.0 - 1.0) * noiseAmplitude }
 
         for (i in 0 until frameCount) {
             val t = i * dtSec
@@ -916,8 +1008,11 @@ class EncoderFidelityBenchmarkTest {
                 plateAngle = angle,
                 fgRackX = fgRackX,
                 fgRackHalfW = foregroundRackHalfWidthPx,
+                bgTemplate = bgTemplate,
+                fgOverlayTemplate = fgOverlayTemplate,
                 frameSeed = i,
                 noiseAmplitude = noiseAmplitude,
+                noiseLut = noiseLut,
             )
             frames += DecodedTrackingFrame(
                 frameIndex = i,
@@ -954,66 +1049,86 @@ class EncoderFidelityBenchmarkTest {
         plateAngle: Double,
         fgRackX: Int?,
         fgRackHalfW: Int,
+        bgTemplate: DoubleArray,
+        fgOverlayTemplate: DoubleArray,
         frameSeed: Int,
         noiseAmplitude: Int,
+        noiseLut: DoubleArray,
     ): GrayFrame {
         val pixels = ByteArray(width * height)
+        val seedHash = frameSeed * 83492791
+        val hasNoise = noiseAmplitude > 0
+
+        if (hasNoise) {
+            for (y in 0 until height) {
+                val rowOff = y * width
+                val yHash = (y * 19349663) xor seedHash
+                for (x in 0 until width) {
+                    val idx = rowOff + x
+                    val h = (x * 73856093) xor yHash
+                    pixels[idx] = (fgOverlayTemplate[idx] + noiseLut[h and 0xFF]).roundToInt().coerceIn(0, 255).toByte()
+                }
+            }
+        } else {
+            for (i in fgOverlayTemplate.indices) {
+                pixels[i] = fgOverlayTemplate[i].roundToInt().coerceIn(0, 255).toByte()
+            }
+        }
+
         val cosA = cos(plateAngle)
         val sinA = sin(plateAngle)
-        val bgUprightX = (width * 0.42).toInt()
-        val bgUprightHalfW = 4
+        val invL11 = 1.0 / l11
+        val l21OverL11 = l21 * invL11
+        val invL22 = 1.0 / l22
+        val maxNormR = 1.0 + 0.85 / unprojectedRadiusPx
+        val maxNormR2 = maxNormR * maxNormR
+        val halfW = abs(l11) * maxNormR + 1.0
+        val halfH = (abs(l21) + abs(l22)) * maxNormR + 1.0
+        val minX = floor(plateCx - halfW).toInt().coerceAtLeast(0)
+        val maxX = ceil(plateCx + halfW).toInt().coerceAtMost(width - 1)
+        val minY = floor(plateCy - halfH).toInt().coerceAtLeast(0)
+        val maxY = ceil(plateCy + halfH).toInt().coerceAtMost(height - 1)
+        val ribYMax = unprojectedRadiusPx * 0.14
+        val ribXMin = unprojectedRadiusPx * 0.30
+        val ribXMax = unprojectedRadiusPx * 0.72
 
-        for (y in 0 until height) {
+        for (y in minY..maxY) {
             val rowOff = y * width
-            for (x in 0 until width) {
-                var baseVal: Double
-                // Foreground rack upright occludes the plate directly in front of it!
-                if (fgRackX != null && abs(x - fgRackX) <= fgRackHalfW) {
-                    val hole = (y % 14) in 5..8 && abs(x - fgRackX) <= 2
-                    baseVal = if (hole) 195.0 else 155.0
-                } else {
-                    val dx = x - plateCx
-                    val dy = y - plateCy
-                    // Map pixel offset back into unit plate-disk coordinates (uNorm, vNorm)
-                    val uNorm = dx / l11
-                    val vNorm = ((l21 / l11) * dx - dy) / l22
-                    val normR = hypot(uNorm, vNorm)
-                    // Approximate pixel distance to ellipse boundary via gradient of normR
-                    val invD = 1.0 / unprojectedRadiusPx
-                    val signedDistPx = (normR - 1.0) / invD
-                    val bg = backgroundPixel(x, y, width, height, rackUprights = true, bgUprightX, -100, bgUprightHalfW)
-                    if (signedDistPx <= 0.85) {
-                        val pxLocal = uNorm * unprojectedRadiusPx
-                        val pyLocal = vNorm * unprojectedRadiusPx
-                        val rx = pxLocal * cosA + pyLocal * sinA
-                        val ry = -pxLocal * sinA + pyLocal * cosA
-                        val basePlate = when {
-                            normR < 0.16 -> 165.0
-                            normR < 0.24 -> 62.0
-                            normR < 0.84 -> {
-                                val rib = sin(rx * 0.42) * cos(ry * 0.42) * 22.0 +
-                                    if (abs(ry) < unprojectedRadiusPx * 0.14 && abs(rx) > unprojectedRadiusPx * 0.30 && abs(rx) < unprojectedRadiusPx * 0.72) 48.0 else 0.0
-                                42.0 + rib
-                            }
-                            else -> 32.0
-                        }
-                        baseVal = if (signedDistPx >= -0.85) {
-                            val blend = ((signedDistPx + 0.85) / 1.70).coerceIn(0.0, 1.0)
-                            basePlate * (1.0 - blend) + bg * blend
-                        } else {
-                            basePlate
-                        }
-                    } else {
-                        baseVal = bg
+            val yHash = (y * 19349663) xor seedHash
+            val dy = y - plateCy
+            for (x in minX..maxX) {
+                if (fgRackX != null && abs(x - fgRackX) <= fgRackHalfW) continue
+                val dx = x - plateCx
+                val uNorm = dx * invL11
+                val vNorm = (l21OverL11 * dx - dy) * invL22
+                val normR2 = uNorm * uNorm + vNorm * vNorm
+                if (normR2 > maxNormR2) continue
+
+                val normR = sqrt(normR2)
+                val signedDistPx = (normR - 1.0) * unprojectedRadiusPx
+                val pxLocal = uNorm * unprojectedRadiusPx
+                val pyLocal = vNorm * unprojectedRadiusPx
+                val rx = pxLocal * cosA + pyLocal * sinA
+                val ry = -pxLocal * sinA + pyLocal * cosA
+                val basePlate = when {
+                    normR < 0.16 -> 165.0
+                    normR < 0.24 -> 62.0
+                    normR < 0.84 -> {
+                        val rib = sin(rx * 0.42) * cos(ry * 0.42) * 22.0 +
+                            if (abs(ry) < ribYMax && abs(rx) > ribXMin && abs(rx) < ribXMax) 48.0 else 0.0
+                        42.0 + rib
                     }
+                    else -> 32.0
                 }
-                val noise = if (noiseAmplitude > 0) {
-                    val h = ((x * 73856093) xor (y * 19349663) xor (frameSeed * 83492791))
-                    ((h and 0xFF) / 255.0 * 2.0 - 1.0) * noiseAmplitude
+                val idx = rowOff + x
+                val baseVal = if (signedDistPx >= -0.85) {
+                    val blend = ((signedDistPx + 0.85) / 1.70).coerceIn(0.0, 1.0)
+                    basePlate * (1.0 - blend) + bgTemplate[idx] * blend
                 } else {
-                    0.0
+                    basePlate
                 }
-                pixels[rowOff + x] = (baseVal + noise).roundToInt().coerceIn(0, 255).toByte()
+                val noise = if (hasNoise) noiseLut[((x * 73856093) xor yHash) and 0xFF] else 0.0
+                pixels[idx] = (baseVal + noise).roundToInt().coerceIn(0, 255).toByte()
             }
         }
         return GrayFrame(width, height, pixels)

@@ -48,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,6 +79,7 @@ import com.openjump.app.angles.AngleMarkNameContract
 import com.openjump.app.angles.AngleMarker
 import com.openjump.app.angles.AngleMeasurement
 import com.openjump.app.angles.AnglePoint
+import com.openjump.app.data.mobility.MobilityTest
 import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.tracking.VideoPresentationGeometry
 import com.openjump.app.ui.components.OpenJumpTopAppBar
@@ -226,6 +228,9 @@ internal fun AngleEditorScreen(
     transport: AngleEditorTransportActions? = null,
     angleMultiFrameSaveUiEnabled: Boolean = false,
     workspaceRequested: Boolean = false,
+    initialTemplate: AnglePlacementTemplate = AnglePlacementTemplate.DEFAULT,
+    mobilityContext: MobilityTest? = null,
+    onConfirmMobilitySave: ((leftDegrees: Double?, rightDegrees: Double?) -> Unit)? = null,
 ) {
     val editor by viewModel.editor.collectAsStateWithLifecycle()
     val videoState by viewModel.videoState.collectAsStateWithLifecycle()
@@ -325,6 +330,17 @@ internal fun AngleEditorScreen(
     // otro player y no toca la superficie). Vive aquí porque el atrás tiene que reducirlo ANTES de
     // plantear el cierre, sin saltarse las guardas de guardado/fotogramas.
     var viewportExpanded by remember(editor?.sourceIdentity) { mutableStateOf(false) }
+    // Guía de colocación activa: estado de PRESENTACIÓN de esta ruta. No se persiste, no viaja al
+    // modelo ni al guardado, y empieza libre en cada entrada nueva al editor. Solo cambia el texto
+    // de orientación: nunca puntos, marcas, nombres, ids, ancla, confirmaciones, visibilidad,
+    // selección, descarte, deshacer, guardado ni finalización.
+    var placementTemplateKey by rememberSaveable(editor?.sourceIdentity, initialTemplate) {
+        mutableStateOf(initialTemplate.key)
+    }
+    val placementTemplate = AnglePlacementTemplate.fromKey(placementTemplateKey)
+    val onPlacementTemplateChange: (AnglePlacementTemplate) -> Unit = { selected ->
+        placementTemplateKey = selected.key
+    }
     var closeConfirm by remember { mutableStateOf<AngleEditorDiscardContent?>(null) }
     val multiFrameHasFrames = angleMultiFrameHasFrames(multiFrameState)
     // Guardado multi-fotograma en vuelo: mientras dure, ni el cierre ni la navegación pueden
@@ -366,6 +382,10 @@ internal fun AngleEditorScreen(
             viewModel = viewModel,
             onCloseRequest = requestClose,
             modifier = modifier,
+            placementTemplate = placementTemplate,
+            onPlacementTemplateChange = onPlacementTemplateChange,
+            mobilityContext = mobilityContext,
+            onConfirmMobilitySave = onConfirmMobilitySave,
         )
     } else {
         AngleEditorBackHandler(
@@ -386,6 +406,8 @@ internal fun AngleEditorScreen(
                 onBackToViewer = { if (!multiFrameSaving) multiFrameMode = false },
                 onClose = requestClose,
                 modifier = modifier,
+                placementTemplate = placementTemplate,
+                onPlacementTemplateChange = onPlacementTemplateChange,
                 saveState = multiFrameSaveState,
                 // Única lectura del gate de producto en esta capa: decidir si el botón de guardado se
                 // ofrece hoy. El valor por defecto de la pantalla usa la constante; aquí se propaga el
@@ -408,6 +430,8 @@ internal fun AngleEditorScreen(
                 loading = loading,
                 errorMessage = errorMessage,
                 confirmation = confirmation,
+                placementTemplate = placementTemplate,
+                onPlacementTemplateChange = onPlacementTemplateChange,
                 actions = AngleEditorContentActions(
                     onSelectAngle = viewModel::select,
                     // Confirmación fresca en cada intención (toque o control accesible): la guarda de
@@ -599,6 +623,9 @@ internal fun AngleEditorContent(
      */
     viewportExpanded: Boolean = false,
     onViewportExpandedChange: (Boolean) -> Unit = {},
+    /** Guía de colocación activa (solo texto de orientación). No participa en la colocación. */
+    placementTemplate: AnglePlacementTemplate = AnglePlacementTemplate.DEFAULT,
+    onPlacementTemplateChange: (AnglePlacementTemplate) -> Unit = {},
 ) {
     val locale = currentAppLocale()
     val numberFormat = remember(locale) {
@@ -759,6 +786,12 @@ internal fun AngleEditorContent(
                 subtitle = subtitle,
                 onNavigationClick = actions.onCancel,
                 navigationContentDescription = stringResource(R.string.angle_cancel),
+                actions = {
+                    AnglePlacementTemplateAction(
+                        template = placementTemplate,
+                        onTemplateChange = onPlacementTemplateChange,
+                    )
+                },
             )
         },
         bottomBar = {
@@ -1089,6 +1122,7 @@ internal fun AngleEditorContent(
                             overlayAvailable = mapper != null,
                             selectedAngle = selectedAngle,
                             onModeChange = { mode = it },
+                            placementTemplate = placementTemplate,
                             onAddAngle = {
                                 // Nunca descarta un borrador pendiente: A/B ya colocados solo se
                                 // pueden completar en colocación, y recrear la Activity reinicia el
@@ -1359,6 +1393,7 @@ private fun modeControls(
     onAddAngle: () -> Unit,
     onCancelDraft: () -> Unit,
     modifier: Modifier = Modifier,
+    placementTemplate: AnglePlacementTemplate = AnglePlacementTemplate.DEFAULT,
 ) {
     val framing = mode == AngleOverlayMode.FRAMING
     Column(
@@ -1407,11 +1442,7 @@ private fun modeControls(
         }
         when {
             mode == AngleOverlayMode.PLACEMENT -> Text(
-                text = stringResource(
-                    R.string.angle_placement_hint,
-                    markerName(draftPointCount),
-                    (draftPointCount + 1).coerceAtMost(3),
-                ),
+                text = anglePlacementHintText(placementTemplate, draftPointCount),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -1499,7 +1530,7 @@ internal fun AngleRow(
             .fillMaxWidth()
             .selectable(
                 selected = selected,
-                enabled = angle.visible,
+                enabled = true,
                 onClick = onSelect,
                 role = Role.Button,
             ),
@@ -1566,7 +1597,10 @@ internal fun AngleRow(
                         onClick = onDelete,
                         modifier = Modifier.heightIn(min = Spacing.xxxl),
                     ) {
-                        Text(stringResource(R.string.angle_delete))
+                        Text(
+                            stringResource(R.string.angle_delete),
+                            color = MaterialTheme.colorScheme.error,
+                        )
                     }
                 }
             }
@@ -1780,6 +1814,7 @@ internal fun angleOverlayDescription(
     editor: AngleEditorState,
     selectedAngle: Angle?,
     formatDegrees: (Double) -> String,
+    formatAngleLabel: ((Angle, Double) -> String)? = null,
 ): String {
     val visible = editor.angles.count { it.visible }
     val detail = when {
@@ -1791,7 +1826,7 @@ internal fun angleOverlayDescription(
         selectedAngle != null -> stringResource(
             R.string.angle_overlay_detail_selected,
             selectedAngle.name,
-            formatDegrees(selectedAngle.degrees),
+            formatAngleLabel?.invoke(selectedAngle, selectedAngle.degrees) ?: formatDegrees(selectedAngle.degrees),
         )
 
         else -> stringResource(R.string.angle_overlay_detail_none)

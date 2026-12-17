@@ -376,8 +376,10 @@ class FrameSelectorViewModel(
 
     val player: StateFlow<ExoPlayer?> get() = transport.player
     val displayState: StateFlow<FrameDisplayState> get() = transport.displayState
+    fun currentRenderedIndex(): Int? = displayState.value.renderedIndex
     val loading: StateFlow<Boolean> get() = transport.loading
     val error: StateFlow<String?> get() = transport.error
+    val playbackSpeed: StateFlow<Float> get() = transport.playbackSpeed
 
     private val _trackingState = MutableStateFlow(TrackingUiState())
     val trackingState: StateFlow<TrackingUiState> = _trackingState.asStateFlow()
@@ -483,6 +485,12 @@ class FrameSelectorViewModel(
     fun togglePlayback() = transport.togglePlayback()
 
     fun pausePlayback() = transport.pausePlayback()
+
+    fun setPlaybackSpeed(speed: Float) = transport.setPlaybackSpeed(speed)
+
+    fun cyclePlaybackSpeed() {
+        transport.setPlaybackSpeed(nextSelectorPlaybackSpeed(transport.playbackSpeed.value))
+    }
 
     /**
      * PlayerView crea una superficie nueva al volver desde Resultados. ExoPlayer
@@ -2341,8 +2349,7 @@ class FrameSelectorViewModel(
     fun mark(type: EventType): Boolean {
         val renderedIndex = transport.confirmedFrameIndex ?: return false
         if (_exportState.value.blocksViewer) return false
-        AppSession.markAt(type, renderedIndex)
-        return true
+        return AppSession.markAt(type, renderedIndex)
     }
 
     override fun onCleared() {

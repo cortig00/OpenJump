@@ -59,9 +59,9 @@ object CsvDataExportWriter {
         // La familia F-V-P se pagina con su propio cursor, así que sus filas van después de
         // jump/encoder (mismo orden en el escritor streaming y en este camino canónico).
         // Los ángulos (V1 y V2) también tienen cursor propio y van al final, igual que en el JSON.
-        return measurements + canonical.fvp.flatMap { fvpObservations(it) } +
-            canonical.angleAnalyses.flatMap { angleObservations(it) } +
-            canonical.angleV2.flatMap { angleV2Observations(it) }
+        return measurements + canonical.fvp.flatMap { fvpObservations(it, it.athleteId?.let(athleteById::get)) } +
+            canonical.angleAnalyses.flatMap { angleObservations(it, it.athleteId?.let(athleteById::get)) } +
+            canonical.angleV2.flatMap { angleV2Observations(it, it.athleteId?.let(athleteById::get)) }
     }
 
     /**
@@ -73,7 +73,10 @@ object CsvDataExportWriter {
      * `attempt_ordinal` el del intento; las filas de condición/intento propagan en `load_kg` la
      * carga añadida de su condición y en `notes` las notas de la evaluación.
      */
-    internal fun fvpObservations(assessment: ExportFvpAssessment): List<CsvObservation> {
+    internal fun fvpObservations(
+        assessment: ExportFvpAssessment,
+        athlete: ExportAthlete? = null,
+    ): List<CsvObservation> {
         fun row(
             type: String,
             key: String,
@@ -91,9 +94,9 @@ object CsvDataExportWriter {
             measurementId = assessment.id,
             dateTimeUtc = assessment.dateTimeUtc,
             athleteId = assessment.athleteId,
-            athleteName = null,
-            athleteBirthDate = null,
-            athleteSex = null,
+            athleteName = athlete?.name,
+            athleteBirthDate = athlete?.birthDate,
+            athleteSex = athlete?.sex,
             testingSessionId = assessment.testingSessionId,
             testingGroupName = null,
             protocolId = assessment.protocolId,
@@ -218,7 +221,10 @@ object CsvDataExportWriter {
      * (`VISIBLE`/`HIDDEN`), no un filtro. Los grados se publican ya calculados; una marca no
      * medible publica `INVALID_REASON` en lugar de un 0° falso.
      */
-    internal fun angleObservations(analysis: ExportAngleAnalysis): List<CsvObservation> {
+    internal fun angleObservations(
+        analysis: ExportAngleAnalysis,
+        athlete: ExportAthlete? = null,
+    ): List<CsvObservation> {
         fun row(
             type: String,
             key: String,
@@ -234,9 +240,9 @@ object CsvDataExportWriter {
             measurementId = analysis.id,
             dateTimeUtc = analysis.createdAtUtc,
             athleteId = analysis.athleteId,
-            athleteName = null,
-            athleteBirthDate = null,
-            athleteSex = null,
+            athleteName = athlete?.name,
+            athleteBirthDate = athlete?.birthDate,
+            athleteSex = athlete?.sex,
             testingSessionId = null,
             testingGroupName = null,
             protocolId = null,
@@ -635,14 +641,15 @@ internal class StreamingCsvDataExportWriter(delegate: java.io.Writer) : DataExpo
     private var primaryContext: ExportJumpContext? = null
     private var primaryWritten = false
     private var pendingSummary = mutableListOf<ExportEncoderSummary>()
+    private val athletesById = HashMap<String, ExportAthlete>()
     private suspend fun line(values: List<Any?>) { out.write(values.joinToString(",", transform = { value -> CsvDataExportWriter.cell(value) })); out.write("\r\n") }
     private suspend fun metric(type: String, measurement: ExportMeasurementRow, context: ExportJumpContext?, repetition: ExportEncoderDetailRow?, quality: String?, reasons: String?, metric: ExportMetric) {
         requireFinite(measurement.loadKg, "loadKg"); requireFinite(metric.value, metric.key); requireFinite(context?.dropHeightCm, "dropHeightCm"); requireFinite(context?.distanceCm, "distanceCm")
         line(listOf(DATA_EXPORT_SCHEMA_VERSION, type, measurement.kind ?: if (measurement.protocolId != null) "jump" else "encoder", measurement.idText, measurement.dateTime.toUtcString(), measurement.athleteId?.toString(), measurement.athleteName, measurement.athleteBirthDate?.let { java.time.LocalDate.ofEpochDay(it).toString() }, measurement.athleteSex, measurement.testingSessionId?.toString(), measurement.groupNameSnapshot, measurement.protocolId, measurement.exercise, context?.ordinal, repetition?.repetitionOrdinal, context?.side, measurement.loadKg, context?.dropHeightCm, context?.distanceCm, measurement.analysisVersion, quality, reasons, metric.key, metric.value, metric.unit, metric.validity, metric.reason, metric.isPrimary, measurement.notes))
     }
     override suspend fun begin(exportedAt: String) { out.write(CsvDataExportWriter.header.joinToString(",", transform = { value -> CsvDataExportWriter.cell(value) })); out.write("\r\n") }
-    /** CSV roots already project the only athlete fields needed by observations. */
-    override suspend fun athlete(athlete: ExportAthlete) = Unit
+    /** Cache streamed athletes so F-V-P and Angle CSV rows resolve the same athlete metadata as jump/encoder rows. */
+    override suspend fun athlete(athlete: ExportAthlete) { athletesById[athlete.id] = athlete }
     override suspend fun endAthletes() = Unit
     override suspend fun beginJump(row: ExportMeasurementRow) {
         this.row = row
@@ -702,13 +709,13 @@ internal class StreamingCsvDataExportWriter(delegate: java.io.Writer) : DataExpo
         row = null
     }
     override suspend fun fvp(assessment: ExportFvpAssessment) {
-        CsvDataExportWriter.fvpObservations(assessment).forEach { observation ->
+        CsvDataExportWriter.fvpObservations(assessment, assessment.athleteId?.let(athletesById::get)).forEach { observation ->
             out.write(CsvDataExportWriter.csvLine(observation))
             out.write("\r\n")
         }
     }
     override suspend fun angle(analysis: ExportAngleAnalysis) {
-        CsvDataExportWriter.angleObservations(analysis).forEach { observation ->
+        CsvDataExportWriter.angleObservations(analysis, analysis.athleteId?.let(athletesById::get)).forEach { observation ->
             out.write(CsvDataExportWriter.csvLine(observation))
             out.write("\r\n")
         }
@@ -716,7 +723,7 @@ internal class StreamingCsvDataExportWriter(delegate: java.io.Writer) : DataExpo
     override suspend fun angleV2(analysis: ExportAngleV2Analysis) {
         // Mismas filas que el camino canónico (`observations`), en el mismo orden: después de la
         // familia de ángulos V1 y con la familia `angleV2` como discriminante.
-        angleV2Observations(analysis).forEach { observation ->
+        angleV2Observations(analysis, analysis.athleteId?.let(athletesById::get)).forEach { observation ->
             out.write(CsvDataExportWriter.csvLine(observation))
             out.write("\r\n")
         }

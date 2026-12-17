@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Button
@@ -39,7 +40,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -214,9 +214,15 @@ private fun ResultsContent(
             return
         }
     }
-    val rankedRows = comparisonRankRows(state.rows)
+    val rankedRows = remember(state.rows) { comparisonRankRows(state.rows) }
+    val selectedAthletes = remember(state.athletes, state.selectedIds) {
+        comparisonSelectedAthletes(state.athletes, state.selectedIds)
+    }
+    val coverage = remember(state.rows) { comparisonCoverage(state.rows) }
+    val dataRows = remember(state.rows) { comparisonDataRows(state.rows) }
     val unitProfile = LocalUnitSystem.current
     val locale = currentAppLocale()
+    val fontScale = LocalDensity.current.fontScale
     val encoderLoadLabels = remember(state.series, unitProfile, locale) {
         MeasurementFormatting.formatMassLabels(
             state.series.filterIsInstance<ComparisonSeries.Encoder>().map { it.loadKg },
@@ -224,105 +230,109 @@ private fun ResultsContent(
             locale,
         )
     }
-    LazyColumn(
-        Modifier.fillMaxSize().padding(padding),
-        contentPadding = PaddingValues(horizontal = Spacing.screenHorizontal, vertical = Spacing.md),
-        verticalArrangement = Arrangement.spacedBy(Spacing.md),
-    ) {
-        item {
-            Text(
-                stringResource(R.string.comparison_selected_summary, state.selectedIds.size),
-                style = OpenJumpTypes.SectionTitle,
-            )
-        }
-        item {
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                comparisonSelectedAthletes(state.athletes, state.selectedIds).forEach { athlete ->
-                    Surface(
-                        shape = ShapeTokens.medium,
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
-                    ) {
-                        Row(Modifier.padding(Spacing.sm), verticalAlignment = Alignment.CenterVertically) {
-                            AthleteAvatar(athlete.displayName, athlete.avatarKey, size = 32.dp)
-                            Text(athlete.displayName, modifier = Modifier.padding(start = Spacing.xs))
+    BoxWithConstraints(Modifier.fillMaxSize().padding(padding)) {
+        // Hoist layout breakpoint out of LazyColumn rows so scrolling never runs SubcomposeLayout per row.
+        val rowInnerWidth = maxWidth - (Spacing.screenHorizontal * 2) - (Spacing.md * 2)
+        val stackedStats = rowInnerWidth < 300.dp || fontScale >= 1.5f
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = Spacing.screenHorizontal, vertical = Spacing.md),
+            verticalArrangement = Arrangement.spacedBy(Spacing.md),
+        ) {
+            item {
+                Text(
+                    stringResource(R.string.comparison_selected_summary, state.selectedIds.size),
+                    style = OpenJumpTypes.SectionTitle,
+                )
+            }
+            item {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                    selectedAthletes.forEach { athlete ->
+                        Surface(
+                            shape = ShapeTokens.medium,
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+                        ) {
+                            Row(Modifier.padding(Spacing.sm), verticalAlignment = Alignment.CenterVertically) {
+                                AthleteAvatar(athlete.displayName, athlete.avatarKey, size = 32.dp)
+                                Text(athlete.displayName, modifier = Modifier.padding(start = Spacing.xs))
+                            }
                         }
                     }
                 }
             }
-        }
-        item {
-            when {
-                state.optionsLoading -> Row(
+            item {
+                when {
+                    state.optionsLoading -> Row(
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text(
+                            stringResource(R.string.comparison_series_loading),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    state.optionsError -> Column {
+                        Text(stringResource(R.string.comparison_series_error), color = MaterialTheme.colorScheme.error)
+                        TextButton(onClick = { viewModel.prepareResults(force = true) }) { Text(stringResource(R.string.common_retry)) }
+                    }
+                    state.series.isEmpty() && state.resultsPrepared -> EmptyState(
+                        title = stringResource(R.string.comparison_no_series_title),
+                        body = stringResource(R.string.comparison_no_series),
+                    )
+                    else -> SeriesSelector(state, viewModel, encoderLoadLabels)
+                }
+            }
+            if (state.valuesLoading) item {
+                Row(
                     horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                     Text(
-                        stringResource(R.string.comparison_series_loading),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                state.optionsError -> Column {
-                    Text(stringResource(R.string.comparison_series_error), color = MaterialTheme.colorScheme.error)
-                    TextButton(onClick = { viewModel.prepareResults(force = true) }) { Text(stringResource(R.string.common_retry)) }
-                }
-                state.series.isEmpty() && state.resultsPrepared -> EmptyState(
-                    title = stringResource(R.string.comparison_no_series_title),
-                    body = stringResource(R.string.comparison_no_series),
-                )
-                else -> SeriesSelector(state, viewModel, encoderLoadLabels)
-            }
-        }
-        if (state.valuesLoading) item {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                Text(
-                    stringResource(R.string.comparison_values_loading),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-        if (state.valuesError) item {
-            Column {
-                Text(stringResource(R.string.comparison_values_error), color = MaterialTheme.colorScheme.error)
-                TextButton(onClick = {
-                    state.selectedSeries?.let { viewModel.selectSeries(it) }
-                }) { Text(stringResource(R.string.common_retry)) }
-            }
-        }
-        if (!state.valuesLoading && !state.valuesError && state.selectedSeries != null && state.resultsPrepared) {
-            val coverage = comparisonCoverage(state.rows)
-            val dataRows = comparisonDataRows(state.rows)
-            if (coverage == ComparisonCoverage.NONE) {
-                item {
-                    EmptyState(
-                        title = stringResource(R.string.comparison_no_points_title),
-                        body = stringResource(R.string.comparison_no_points),
-                    )
-                }
-            } else {
-                item {
-                    Text(
-                        if (coverage == ComparisonCoverage.PARTIAL) {
-                            stringResource(R.string.comparison_partial, dataRows.size, state.rows.size)
-                        } else {
-                            stringResource(R.string.comparison_complete, state.rows.size)
-                        },
-                        style = OpenJumpTypes.Secondary,
+                        stringResource(R.string.comparison_values_loading),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
-            items(rankedRows, key = { comparisonResultKey(it.athlete.id) }) { row ->
-                ComparisonRow(
-                    row = row,
-                    series = state.selectedSeries,
-                    rank = rankedRows.indexOf(row).takeIf { row.stats?.count ?: 0 > 0 }?.plus(1),
-                )
+            if (state.valuesError) item {
+                Column {
+                    Text(stringResource(R.string.comparison_values_error), color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = {
+                        state.selectedSeries?.let { viewModel.selectSeries(it) }
+                    }) { Text(stringResource(R.string.common_retry)) }
+                }
+            }
+            if (!state.valuesLoading && !state.valuesError && state.selectedSeries != null && state.resultsPrepared) {
+                if (coverage == ComparisonCoverage.NONE) {
+                    item {
+                        EmptyState(
+                            title = stringResource(R.string.comparison_no_points_title),
+                            body = stringResource(R.string.comparison_no_points),
+                        )
+                    }
+                } else {
+                    item {
+                        Text(
+                            if (coverage == ComparisonCoverage.PARTIAL) {
+                                stringResource(R.string.comparison_partial, dataRows.size, state.rows.size)
+                            } else {
+                                stringResource(R.string.comparison_complete, state.rows.size)
+                            },
+                            style = OpenJumpTypes.Secondary,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                itemsIndexed(rankedRows, key = { _, row -> comparisonResultKey(row.athlete.id) }) { index, row ->
+                    ComparisonRow(
+                        row = row,
+                        series = state.selectedSeries,
+                        rank = if ((row.stats?.count ?: 0) > 0) index + 1 else null,
+                        stacked = stackedStats,
+                    )
+                }
             }
         }
     }
@@ -368,8 +378,12 @@ private fun AthleteChoice(athlete: AthleteEntity, selected: Boolean, canSelect: 
 }
 
 @Composable
-private fun ComparisonRow(row: ComparisonAthlete, series: ComparisonSeries, rank: Int?) {
-    val resources = LocalContext.current.resources
+private fun ComparisonRow(
+    row: ComparisonAthlete,
+    series: ComparisonSeries,
+    rank: Int?,
+    stacked: Boolean,
+) {
     val unitSystem = LocalUnitSystem.current
     val quantity = comparisonQuantity(series)
     val stats = row.stats?.let { canonical ->
@@ -419,65 +433,69 @@ private fun ComparisonRow(row: ComparisonAthlete, series: ComparisonSeries, rank
             if (!hasData || stats == null) {
                 Text(stringResource(R.string.comparison_no_data), style = OpenJumpTypes.Body)
             } else {
-                val fontScale = LocalDensity.current.fontScale
-                BoxWithConstraints(Modifier.fillMaxWidth()) {
-                    val stacked = maxWidth < 300.dp || fontScale >= 1.5f
-                    if (stacked) {
-                        Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                            ComparisonStat(
-                                modifier = Modifier.fillMaxWidth(),
-                                label = stringResource(R.string.comparison_recent),
-                                value = stats.recent,
-                                unit = unit,
-                                prominent = false,
-                            )
-                            ComparisonStat(
-                                modifier = Modifier.fillMaxWidth(),
-                                label = stringResource(R.string.comparison_best),
-                                value = stats.best,
-                                unit = unit,
-                                prominent = true,
-                            )
-                            ComparisonStat(
-                                modifier = Modifier.fillMaxWidth(),
-                                label = stringResource(R.string.comparison_average),
-                                value = stats.average,
-                                unit = unit,
-                                prominent = false,
-                            )
-                        }
-                    } else {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                            ComparisonStat(
-                                modifier = Modifier.weight(1f),
-                                label = stringResource(R.string.comparison_recent),
-                                value = stats.recent,
-                                unit = unit,
-                                prominent = false,
-                            )
-                            ComparisonStat(
-                                modifier = Modifier.weight(1f),
-                                label = stringResource(R.string.comparison_best),
-                                value = stats.best,
-                                unit = unit,
-                                prominent = true,
-                            )
-                            ComparisonStat(
-                                modifier = Modifier.weight(1f),
-                                label = stringResource(R.string.comparison_average),
-                                value = stats.average,
-                                unit = unit,
-                                prominent = false,
-                            )
-                        }
+                if (stacked) {
+                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                        ComparisonStat(
+                            modifier = Modifier.fillMaxWidth(),
+                            label = stringResource(R.string.comparison_recent),
+                            value = stats.recent,
+                            unit = unit,
+                            prominent = false,
+                        )
+                        ComparisonStat(
+                            modifier = Modifier.fillMaxWidth(),
+                            label = stringResource(R.string.comparison_best),
+                            value = stats.best,
+                            unit = unit,
+                            prominent = true,
+                        )
+                        ComparisonStat(
+                            modifier = Modifier.fillMaxWidth(),
+                            label = stringResource(R.string.comparison_average),
+                            value = stats.average,
+                            unit = unit,
+                            prominent = false,
+                        )
+                    }
+                } else {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+                        ComparisonStat(
+                            modifier = Modifier.weight(1f),
+                            label = stringResource(R.string.comparison_recent),
+                            value = stats.recent,
+                            unit = unit,
+                            prominent = false,
+                        )
+                        ComparisonStat(
+                            modifier = Modifier.weight(1f),
+                            label = stringResource(R.string.comparison_best),
+                            value = stats.best,
+                            unit = unit,
+                            prominent = true,
+                        )
+                        ComparisonStat(
+                            modifier = Modifier.weight(1f),
+                            label = stringResource(R.string.comparison_average),
+                            value = stats.average,
+                            unit = unit,
+                            prominent = false,
+                        )
                     }
                 }
+                val coefficient = stats.coefficientOfVariationPercent
                 Text(
-                    resources.getQuantityString(
-                        R.plurals.comparison_measurements,
-                        stats.count,
-                        stats.count,
-                    ),
+                    if (coefficient != null) {
+                        stringResource(
+                            R.string.comparison_variability,
+                            MeasurementFormatting.format(
+                                coefficient, MeasurementQuantity.PERCENT, unitSystem, currentAppLocale(),
+                            ),
+                            stats.count,
+                        )
+                    } else {
+                        // Keep n visible when the CV cannot be computed for these measurements.
+                        stringResource(R.string.comparison_variability_n, stats.count)
+                    },
                     style = OpenJumpTypes.Secondary,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

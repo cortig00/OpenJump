@@ -261,3 +261,10 @@ internal fun JumpFitZoomGestureArena(
         content()
     }
 }
+
+/**
+ * Zoom/pan is purely visual, so it stays active both on a confirmed paused frame ([FrameDisplayState.canMark])
+ * and while the video is actively playing with a rendered frame.
+ */
+internal fun isJumpFitZoomFrameReady(displayState: FrameDisplayState): Boolean =
+    displayState.canMark || (displayState.isPlaying && displayState.renderedIndex != null)

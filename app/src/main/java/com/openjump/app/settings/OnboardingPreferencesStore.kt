@@ -17,13 +17,17 @@ class OnboardingPreferencesStore(context: Context) {
     private val _completion = MutableStateFlow(initializeCompletion(context, preferences))
     val completion: StateFlow<OnboardingCompletion> = _completion.asStateFlow()
 
+    var progress: Int
+        get() = preferences.getInt(KEY_PROGRESS, 0)
+        set(value) { preferences.edit().putInt(KEY_PROGRESS, value).apply() }
+
     /** Persists the final CTA synchronously before callers leave onboarding. */
     fun completeOnboarding() {
         persistCompletion(OnboardingCompletion.COMPLETED)
     }
 
     private fun persistCompletion(value: OnboardingCompletion) {
-        val editor = preferences.edit().putString(KEY_COMPLETION, value.name)
+        val editor = preferences.edit().remove(KEY_PROGRESS).putString(KEY_COMPLETION, value.name)
         if (!editor.commit()) {
             Log.w(TAG, "Unable to synchronously commit onboarding completion; falling back to apply().")
             editor.apply()
@@ -35,6 +39,7 @@ class OnboardingPreferencesStore(context: Context) {
         private const val TAG = "OnboardingPrefs"
         private const val PREFERENCES = "openjump_settings"
         private const val DATABASE_NAME = "openjump.db"
+        private const val KEY_PROGRESS = "onboarding_progress"
         private const val KEY_COMPLETION = "onboarding_completion"
 
         private fun initializeCompletion(

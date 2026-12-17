@@ -86,10 +86,11 @@ object LiveGuided1RmEngine {
             val suggested = if (historical != null && historical.estimatedExternal1RmKg > 0.0) {
                 roundToPracticalLoad(historical.estimatedExternal1RmKg * 0.45, massUnit, exercise)
             } else {
+                val safeLoad = currentLoadKg.takeIf { it.isFinite() } ?: 0.0
                 val base = if (exercise == EncoderExercise.PULL_UP) {
-                    currentLoadKg.coerceAtLeast(0.0)
+                    safeLoad.coerceAtLeast(0.0)
                 } else {
-                    currentLoadKg.coerceAtLeast(20.0)
+                    safeLoad.coerceAtLeast(20.0)
                 }
                 roundToPracticalLoad(base, massUnit, exercise)
             }
@@ -221,6 +222,7 @@ object LiveGuided1RmEngine {
         exercise: EncoderExercise,
     ): Double {
         val minLoad = if (exercise == EncoderExercise.PULL_UP) 0.0 else 20.0
+        if (!loadKg.isFinite()) return minLoad
         val clamped = loadKg.coerceAtLeast(minLoad)
         return when (massUnit) {
             MassUnit.KILOGRAM -> ((clamped / 2.5).roundToInt() * 2.5).coerceAtLeast(minLoad)

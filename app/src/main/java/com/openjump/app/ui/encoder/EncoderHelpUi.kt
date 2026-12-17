@@ -1,61 +1,70 @@
 package com.openjump.app.ui.encoder
 
-import androidx.compose.animation.AnimatedVisibility
+import androidx.activity.compose.BackHandler
+import androidx.annotation.StringRes
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
-import androidx.annotation.StringRes
-import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.openjump.app.R
+import com.openjump.app.encoder.EncoderMetricKey
 import com.openjump.app.encoder.RepetitionQuality
+import com.openjump.app.ui.LocalUnitSystem
+import com.openjump.app.ui.MeasurementFormatting
+import com.openjump.app.ui.MeasurementQuantity
 import com.openjump.app.ui.components.OpenJumpTopAppBar
 import com.openjump.app.ui.components.StatusPill
+import com.openjump.app.ui.currentAppLocale
+import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
-import com.openjump.app.ui.theme.OpenJumpTypes
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -83,44 +92,26 @@ fun EncoderMetricsHelpSheet(onDismiss: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(Spacing.md),
             ) {
                 Text(stringResource(R.string.encoder_help_metrics_title), style = MaterialTheme.typography.titleLarge)
-                Text(
-                    stringResource(R.string.encoder_help_metrics_intro),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                encoderMetricHelp.forEach { help ->
-                    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                        Text(
-                            stringResource(help.titleResource),
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            stringResource(help.shortDescriptionResource),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                HorizontalDivider()
-                Text(stringResource(R.string.encoder_help_quality_title), style = MaterialTheme.typography.titleMedium)
-                QualityHelp(
-                    RepetitionQuality.VALID,
-                    stringResource(R.string.encoder_help_valid_description),
-                )
-                QualityHelp(
-                    RepetitionQuality.UNCERTAIN,
-                    stringResource(R.string.encoder_help_uncertain_description),
-                )
-                QualityHelp(
-                    RepetitionQuality.INVALID,
-                    stringResource(R.string.encoder_help_invalid_description),
-                )
-                EncoderInfoNote(
-                    title = stringResource(R.string.encoder_help_important),
-                    body = stringResource(R.string.encoder_help_loss_caveat),
-                )
+                HelpText(R.string.encoder_help_metrics_intro)
+                ResultsHelp()
             }
         }
+    }
+}
+
+@Composable
+private fun HelpMetricItem(title: String, description: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+            text = description,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -132,268 +123,304 @@ private fun QualityHelp(quality: RepetitionQuality, description: String) {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private enum class GuidePage(@StringRes val title: Int) {
+    GUIDE(R.string.encoder_method_title),
+    RESULTS(R.string.encoder_guide_results),
+    CALCULATIONS(R.string.encoder_guide_calculations),
+}
+
 @Composable
 fun EncoderMethodologyScreen(onBack: () -> Unit) {
+    var page by rememberSaveable { mutableStateOf(GuidePage.GUIDE) }
+    var calculationsParent by rememberSaveable { mutableStateOf(GuidePage.GUIDE) }
+    val pages = rememberSaveableStateHolder()
+
+    fun back() {
+        when (page) {
+            GuidePage.GUIDE -> onBack()
+            GuidePage.RESULTS -> page = GuidePage.GUIDE
+            GuidePage.CALCULATIONS -> page = calculationsParent
+        }
+    }
+
+    fun showCalculations() {
+        calculationsParent = page
+        page = GuidePage.CALCULATIONS
+    }
+
+    BackHandler(enabled = page != GuidePage.GUIDE, onBack = ::back)
     Scaffold(
         topBar = {
             OpenJumpTopAppBar(
-                title = stringResource(R.string.encoder_method_title),
-                onNavigationClick = onBack,
+                title = stringResource(page.title),
+                onNavigationClick = ::back,
                 navigationContentDescription = stringResource(R.string.common_back),
             )
         },
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = Spacing.screenHorizontal)
-                .padding(top = Spacing.md, bottom = Spacing.xl),
-            verticalArrangement = Arrangement.spacedBy(Spacing.lg),
-        ) {
-            Text(
-                stringResource(R.string.encoder_method_intro),
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            EncoderInfoNote(
-                title = stringResource(R.string.encoder_method_one_line_title),
-                body = stringResource(R.string.encoder_method_one_line_body),
-            )
-
-            MethodStep(
-                number = "1",
-                title = stringResource(R.string.encoder_method_step_scale_title),
-                body = stringResource(R.string.encoder_method_step_scale_body),
-            )
-            MethodStep(
-                number = "2",
-                title = stringResource(R.string.encoder_method_step_time_title),
-                body = stringResource(R.string.encoder_method_step_time_body),
-            )
-            MethodStep(
-                number = "3",
-                title = stringResource(R.string.encoder_method_step_track_title),
-                body = stringResource(R.string.encoder_method_step_track_body),
-            )
-            MethodStep(
-                number = "4",
-                title = stringResource(R.string.encoder_method_step_phases_title),
-                body = stringResource(R.string.encoder_method_step_phases_body),
-            )
-            EncoderInfoNote(
-                title = stringResource(R.string.encoder_method_units_note_title),
-                body = stringResource(R.string.encoder_method_units_note),
-            )
-
-            FormulaSectionHeader(
-                title = stringResource(R.string.encoder_method_conversion_title),
-                body = stringResource(R.string.encoder_method_conversion_body),
-            )
-            FormulaReferenceGroup(
-                formulas = formulasFor(EncoderFormulaGroup.CONVERSION),
-                initiallyExpanded = null,
-            )
-
-            FormulaSectionHeader(
-                title = stringResource(R.string.encoder_method_metrics_title),
-                body = stringResource(R.string.encoder_method_metrics_body),
-            )
-            FormulaReferenceGroup(
-                formulas = formulasFor(EncoderFormulaGroup.METRICS),
-                initiallyExpanded = EncoderFormulaId.MCV,
-            )
-
-            FormulaSectionHeader(
-                title = stringResource(R.string.encoder_method_technical_title),
-                body = stringResource(R.string.encoder_method_technical_body),
-            )
-            TechnicalMethodGroup(specs = encoderTechnicalDeepDives)
-            FormulaReferenceGroup(
-                formulas = formulasFor(EncoderFormulaGroup.TECHNICAL),
-                initiallyExpanded = null,
-            )
-
-            EncoderInfoNote(
-                title = stringResource(R.string.encoder_method_quality_title),
-                body = stringResource(R.string.encoder_method_quality_body),
-            )
-            EncoderInfoNote(
-                title = stringResource(R.string.encoder_method_limits_title),
-                body = stringResource(R.string.encoder_method_limits_body),
-                warning = true,
-            )
-            Spacer(Modifier.height(Spacing.sm))
-        }
-    }
-}
-
-@Composable
-private fun MethodStep(number: String, title: String, body: String) {
-    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.md), verticalAlignment = Alignment.Top) {
-        StatusPill(number, containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = MaterialTheme.colorScheme.onSurface)
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-            Text(title, style = OpenJumpTypes.SectionTitle)
-            Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-}
-
-@Composable
-private fun FormulaSectionHeader(title: String, body: String) {
-    Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-        Text(title, style = OpenJumpTypes.SectionTitle)
-        Text(body, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
-
-@Composable
-private fun FormulaReferenceGroup(
-    formulas: List<EncoderFormulaSpec>,
-    initiallyExpanded: EncoderFormulaId?,
-) {
-    var expandedName by rememberSaveable(formulas) { mutableStateOf(initiallyExpanded?.name) }
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = ShapeTokens.large,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
-        Column {
-            formulas.forEachIndexed { index, formula ->
-                if (index > 0) HorizontalDivider(Modifier.padding(horizontal = Spacing.lg))
-                FormulaReferenceRow(
-                    formula = formula,
-                    expanded = expandedName == formula.id.name,
-                    onToggle = {
-                        expandedName = if (expandedName == formula.id.name) null else formula.id.name
-                    },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun FormulaReferenceRow(
-    formula: EncoderFormulaSpec,
-    expanded: Boolean,
-    onToggle: () -> Unit,
-) {
-    Column(Modifier.fillMaxWidth()) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val stackedHeader = maxWidth < 340.dp || LocalDensity.current.fontScale >= 1.3f
-            if (stackedHeader) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(start = Spacing.lg, top = Spacing.md, end = Spacing.sm, bottom = Spacing.sm),
-                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
-                ) {
-                    FormulaHeaderText(formula)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        formula.unit?.let { StatusPill(it) }
-                        Spacer(Modifier.width(Spacing.sm))
-                        FormulaToggleButton(formula, expanded, onToggle)
-                    }
-                }
-            } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = Spacing.lg, top = Spacing.md, end = Spacing.sm, bottom = Spacing.md),
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FormulaHeaderText(formula, Modifier.weight(1f))
-                    Column(horizontalAlignment = Alignment.End) {
-                        formula.unit?.let { StatusPill(it) }
-                        FormulaToggleButton(formula, expanded, onToggle)
-                    }
-                }
-            }
-        }
-        AnimatedVisibility(visible = expanded) {
+        // Removing the player stops its clock. Keep each page's scroll, selection and playback position.
+        pages.SaveableStateProvider(page.name) {
             Column(
-                modifier = Modifier.fillMaxWidth().padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.lg),
+                modifier = Modifier.fillMaxSize().padding(padding)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = Spacing.screenHorizontal)
+                    .padding(top = Spacing.md, bottom = Spacing.xl),
                 verticalArrangement = Arrangement.spacedBy(Spacing.sm),
             ) {
-                HorizontalDivider()
-                LatexFormulaImage(formula)
-                Text(
-                    stringResource(formula.explanationResource),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                Text(
-                    stringResource(formula.symbolsResource),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                when (page) {
+                    GuidePage.GUIDE -> {
+                        EncoderAnimationGuide()
+                        Disclosure(R.string.encoder_guide_problems, "troubleshooting") {
+                            HelpText(R.string.encoder_guide_lost)
+                            HelpText(R.string.encoder_guide_speed)
+                            HelpText(R.string.encoder_guide_excluded)
+                            HelpText(R.string.encoder_guide_peak)
+                        }
+                        Surface(shape = ShapeTokens.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                            Column {
+                                GuideLink(GuidePage.RESULTS, R.string.encoder_guide_results_hint) {
+                                    page = GuidePage.RESULTS
+                                }
+                                HorizontalDivider(Modifier.padding(horizontal = Spacing.md))
+                                GuideLink(GuidePage.CALCULATIONS, R.string.encoder_guide_calculations_hint, ::showCalculations)
+                            }
+                        }
+                    }
+                    GuidePage.RESULTS -> {
+                        ResultsHelp()
+                        Surface(shape = ShapeTokens.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                            GuideLink(GuidePage.CALCULATIONS, R.string.encoder_guide_calculations_hint, ::showCalculations)
+                        }
+                    }
+                    GuidePage.CALCULATIONS -> CalculationsHelp()
+                }
             }
         }
     }
 }
 
 @Composable
-private fun FormulaHeaderText(formula: EncoderFormulaSpec, modifier: Modifier = Modifier) {
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-        Text(stringResource(formula.titleResource), style = MaterialTheme.typography.titleMedium)
-        Text(
-            stringResource(formula.summaryResource),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+private fun GuideLink(page: GuidePage, @StringRes hint: Int, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().testTag("encoder-guide-open-${page.name}")
+            .clickable(role = Role.Button, onClick = onClick).padding(Spacing.md),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+    ) {
+        if (page == GuidePage.RESULTS) {
+            Icon(painterResource(R.drawable.ic_progress), null, tint = MaterialTheme.colorScheme.primary)
+        } else {
+            Text(
+                "∑",
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.width(24.dp).clearAndSetSemantics {},
+            )
+        }
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(page.title), style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Icon(painterResource(R.drawable.ic_chevron_right), null)
     }
 }
 
 @Composable
-private fun FormulaToggleButton(
-    formula: EncoderFormulaSpec,
-    expanded: Boolean,
-    onToggle: () -> Unit,
-) {
-    val formulaTitle = stringResource(formula.titleResource)
-    val toggleDescription = stringResource(
-        if (expanded) {
-            R.string.encoder_formula_hide_description
-        } else {
-            R.string.encoder_formula_show_description
-        },
-        formulaTitle,
+private fun Disclosure(@StringRes title: Int, tag: String, content: @Composable () -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val action = stringResource(
+        if (expanded) R.string.encoder_result_disclosure_collapse else R.string.encoder_result_disclosure_expand,
     )
-    TextButton(
-        onClick = onToggle,
-        modifier = Modifier.semantics { contentDescription = toggleDescription },
-    ) {
+    Surface(shape = ShapeTokens.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth().testTag("encoder-help-$tag")
+                    .clickable(role = Role.Button, onClickLabel = action) { expanded = !expanded }
+                    .heightIn(min = 48.dp).padding(horizontal = Spacing.md, vertical = Spacing.sm),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+            ) {
+                Text(stringResource(title), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                Text(
+                    if (expanded) "−" else "+",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.clearAndSetSemantics {},
+                )
+            }
+            if (expanded) {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = Spacing.md).padding(bottom = Spacing.md),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+                ) { content() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HelpText(@StringRes text: Int, modifier: Modifier = Modifier) {
+    Text(
+        stringResource(text),
+        modifier = modifier,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun HelpHeading(@StringRes title: Int) {
+    Text(
+        stringResource(title), style = OpenJumpTypes.SectionTitle, color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(top = Spacing.sm).semantics { heading() },
+    )
+}
+
+@Composable
+private fun ResultsHelp() {
+    val profile = LocalUnitSystem.current
+    val locale = currentAppLocale()
+    val duration = 0.8
+    val displacement = 0.48
+    val mcv = displacement / duration
+    val best = 0.75
+    fun speed(value: Double) = MeasurementFormatting.format(value, MeasurementQuantity.SPEED_MPS, profile, locale, 2)
+
+    Surface(shape = ShapeTokens.large, color = MaterialTheme.colorScheme.primaryContainer) {
+        Column(Modifier.fillMaxWidth().padding(Spacing.md), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
+            Text(
+                stringResource(R.string.encoder_guide_example, stringResource(R.string.encoder_metric_mcv)),
+                style = MaterialTheme.typography.titleSmall,
+            )
+            Text(speed(mcv), style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+            Text(
+                stringResource(
+                    R.string.encoder_guide_ascent,
+                    MeasurementFormatting.format(
+                        displacement, MeasurementQuantity.DISPLACEMENT_M, profile, locale,
+                        decimals = MeasurementFormatting.unit(MeasurementQuantity.DISPLACEMENT_M, profile).decimals.coerceAtMost(2),
+                    ),
+                    MeasurementFormatting.format(duration, MeasurementQuantity.DURATION_S, profile, locale, 2),
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(stringResource(R.string.encoder_help_mcv_description), style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+    HelpHeading(R.string.encoder_help_quality_title)
+    Surface(shape = ShapeTokens.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth().padding(Spacing.md), verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+            QualityHelp(RepetitionQuality.VALID, stringResource(R.string.encoder_help_valid_description))
+            QualityHelp(RepetitionQuality.UNCERTAIN, stringResource(R.string.encoder_help_uncertain_description))
+            QualityHelp(RepetitionQuality.INVALID, stringResource(R.string.encoder_help_invalid_description))
+        }
+    }
+    Disclosure(R.string.encoder_velocity_loss, "loss") {
+        HelpText(R.string.encoder_help_loss_description)
         Text(
             stringResource(
-                if (expanded) R.string.encoder_formula_hide else R.string.encoder_formula_show,
+                R.string.encoder_guide_loss_example, speed(best), speed(mcv),
+                MeasurementFormatting.format(100 * (best - mcv) / best, MeasurementQuantity.PERCENT, profile, locale, 0),
             ),
+            style = MaterialTheme.typography.bodyMedium,
         )
+        EncoderInfoNote(stringResource(R.string.encoder_help_important), stringResource(R.string.encoder_help_loss_caveat))
+    }
+    Disclosure(R.string.encoder_guide_range_times, "motion") {
+        MetricDefinition(EncoderMetricKey.ROM)
+        MetricDefinition(EncoderMetricKey.CONCENTRIC_TIME)
+        MetricDefinition(EncoderMetricKey.ECCENTRIC_TIME)
+        MetricDefinition(EncoderMetricKey.PAUSE_TIME)
+    }
+    Disclosure(R.string.encoder_guide_speeds, "speeds") {
+        MetricDefinition(EncoderMetricKey.PEAK_VELOCITY)
+        HelpText(R.string.encoder_guide_peak)
+        MetricDefinition(EncoderMetricKey.MEAN_ECCENTRIC_VELOCITY)
+    }
+    HelpHeading(R.string.encoder_help_estimates_title)
+    HelpText(R.string.encoder_guide_estimates)
+    Disclosure(R.string.encoder_help_power_title, "power") { HelpText(R.string.encoder_help_power_description) }
+    Disclosure(R.string.encoder_help_1rm_title, "1rm") { HelpText(R.string.encoder_help_1rm_description) }
+    Disclosure(R.string.encoder_help_rir_title, "rir") { HelpText(R.string.encoder_help_rir_description) }
+}
+
+@Composable
+private fun MetricDefinition(key: EncoderMetricKey) {
+    val metric = metricHelpFor(key)
+    HelpMetricItem(stringResource(metric.titleResource), stringResource(metric.shortDescriptionResource))
+}
+
+@Composable
+private fun CalculationsHelp() {
+    HelpText(R.string.encoder_guide_calculations_intro)
+    EncoderInfoNote(stringResource(R.string.encoder_method_units_note_title), stringResource(R.string.encoder_method_units_note))
+    HelpHeading(R.string.encoder_method_conversion_title)
+    FormulaReferenceGroup(EncoderFormulaGroup.CONVERSION)
+    HelpHeading(R.string.encoder_method_metrics_title)
+    FormulaReferenceGroup(EncoderFormulaGroup.METRICS)
+    HelpHeading(R.string.encoder_guide_trajectory)
+    FormulaReferenceGroup(EncoderFormulaGroup.TECHNICAL)
+    HelpHeading(R.string.encoder_guide_plate_processing)
+    HelpText(R.string.encoder_guide_plate_note)
+    for (spec in encoderTechnicalDeepDives) {
+        Disclosure(spec.titleResource, spec.id) {
+            HelpText(spec.summaryResource)
+            Surface(shape = ShapeTokens.small, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                Text(
+                    spec.equation,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    modifier = Modifier.fillMaxWidth().padding(Spacing.md),
+                )
+            }
+            HelpText(spec.bodyResource)
+        }
+    }
+    EncoderInfoNote(
+        title = stringResource(R.string.encoder_method_limits_title),
+        body = stringResource(R.string.encoder_method_limits_body),
+        warning = true,
+    )
+}
+
+@Composable
+private fun FormulaReferenceGroup(group: EncoderFormulaGroup) {
+    for (formula in formulasFor(group)) {
+        Disclosure(formula.titleResource, "formula-${formula.id.name}") {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+            ) {
+                HelpText(formula.summaryResource, Modifier.weight(1f))
+                formula.unit?.let { StatusPill(it) }
+            }
+            LatexFormulaImage(formula)
+            HelpText(formula.explanationResource)
+            Text(
+                stringResource(formula.symbolsResource),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
     }
 }
 
 @Composable
 private fun LatexFormulaImage(formula: EncoderFormulaSpec) {
     BoxWithConstraints(
-        modifier = Modifier.fillMaxWidth().padding(top = Spacing.sm),
+        modifier = Modifier.fillMaxWidth().padding(vertical = Spacing.xs),
         contentAlignment = Alignment.Center,
     ) {
-        val fontScale = LocalDensity.current.fontScale
-        val resource = formula.drawableFor(maxWidth.value, fontScale)
-        val painter = painterResource(resource)
+        val density = LocalDensity.current
+        val painter = painterResource(formula.drawableFor(maxWidth.value, density.fontScale))
         val intrinsic = painter.intrinsicSize
-        val aspectRatio = (intrinsic.width / intrinsic.height).takeIf { it.isFinite() && it > 0f } ?: 1f
+        // The vectors share a 10 pt LaTeX base. Size the glyphs consistently, even for short equations.
+        val preferredWidth = with(density) { 17.sp.toDp() * (intrinsic.width / 10.dp.toPx()) }
         Image(
             painter = painter,
             contentDescription = stringResource(formula.spokenEquationResource),
             modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(aspectRatio)
-                .heightIn(min = 54.dp, max = 132.dp),
+                .width(preferredWidth.coerceAtMost(maxWidth))
+                .aspectRatio(intrinsic.width / intrinsic.height),
             contentScale = ContentScale.Fit,
             colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.onSurface),
             alignment = Alignment.Center,
@@ -432,80 +459,3 @@ private val encoderTechnicalDeepDives: List<TechnicalMethodSpec> = listOf(
         bodyResource = R.string.encoder_tech_tracking_body,
     ),
 )
-
-@Composable
-private fun TechnicalMethodGroup(specs: List<TechnicalMethodSpec>) {
-    var expandedId by rememberSaveable { mutableStateOf<String?>(null) }
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = ShapeTokens.large,
-        color = MaterialTheme.colorScheme.surfaceContainerLow,
-    ) {
-        Column {
-            specs.forEachIndexed { index, spec ->
-                if (index > 0) HorizontalDivider(Modifier.padding(horizontal = Spacing.lg))
-                val expanded = expandedId == spec.id
-                val title = stringResource(spec.titleResource)
-                val toggleDescription = stringResource(
-                    if (expanded) R.string.encoder_formula_hide_description else R.string.encoder_formula_show_description,
-                    title,
-                )
-                Column(Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = Spacing.lg, top = Spacing.md, end = Spacing.sm, bottom = Spacing.md),
-                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                            Text(title, style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                stringResource(spec.summaryResource),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        TextButton(
-                            onClick = { expandedId = if (expanded) null else spec.id },
-                            modifier = Modifier.semantics { contentDescription = toggleDescription },
-                        ) {
-                            Text(
-                                stringResource(
-                                    if (expanded) R.string.encoder_formula_hide else R.string.encoder_formula_show,
-                                ),
-                            )
-                        }
-                    }
-                    AnimatedVisibility(visible = expanded) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.lg),
-                            verticalArrangement = Arrangement.spacedBy(Spacing.sm),
-                        ) {
-                            HorizontalDivider()
-                            Surface(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = ShapeTokens.small,
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            ) {
-                                Text(
-                                    text = spec.equation,
-                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.padding(Spacing.md),
-                                )
-                            }
-                            Text(
-                                text = stringResource(spec.bodyResource),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}

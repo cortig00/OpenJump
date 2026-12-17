@@ -21,8 +21,11 @@ import androidx.room.Relation
     indices = [
         Index(value = ["sessionKey"], unique = true),
         Index(value = ["athleteId", "dateTime", "id"]),
+        Index(value = ["athleteId", "exercise", "loadKg", "dateTime", "id"]),
         Index(value = ["testingSessionId", "dateTime", "id"]),
+        Index(value = ["testingSessionId", "athleteId"]),
         Index(value = ["dateTime", "id"]),
+        Index(value = ["videoUri"]),
     ],
 )
 data class EncoderSessionEntity(
@@ -82,7 +85,6 @@ data class EncoderSessionEntity(
             onDelete = ForeignKey.CASCADE,
         ),
     ],
-    indices = [Index("sessionId")],
 )
 data class EncoderSampleEntity(
     val sessionId: Long,
@@ -106,6 +108,41 @@ data class EncoderSampleEntity(
 )
 
 @Entity(
+    tableName = "encoder_session_traces",
+    foreignKeys = [
+        ForeignKey(
+            entity = EncoderSessionEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["sessionId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+)
+data class EncoderSessionTraceEntity(
+    @PrimaryKey val sessionId: Long,
+    val codec: Int,
+    val sampleCount: Int,
+    val payload: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is EncoderSessionTraceEntity) return false
+        return sessionId == other.sessionId &&
+            codec == other.codec &&
+            sampleCount == other.sampleCount &&
+            payload.contentEquals(other.payload)
+    }
+
+    override fun hashCode(): Int {
+        var result = sessionId.hashCode()
+        result = 31 * result + codec
+        result = 31 * result + sampleCount
+        result = 31 * result + payload.contentHashCode()
+        return result
+    }
+}
+
+@Entity(
     tableName = "encoder_repetitions",
     foreignKeys = [
         ForeignKey(
@@ -116,7 +153,6 @@ data class EncoderSampleEntity(
         ),
     ],
     indices = [
-        Index("sessionId"),
         Index(value = ["sessionId", "ordinal"], unique = true),
     ],
 )
@@ -145,7 +181,6 @@ data class EncoderRepetitionEntity(
             onDelete = ForeignKey.CASCADE,
         ),
     ],
-    indices = [Index("repetitionId")],
 )
 data class EncoderRepMetricEntity(
     val repetitionId: Long,
@@ -166,6 +201,16 @@ data class EncoderSessionWithData(
     @Embedded val session: EncoderSessionEntity,
     @Relation(parentColumn = "id", entityColumn = "sessionId")
     val samples: List<EncoderSampleEntity>,
+    @Relation(
+        entity = EncoderRepetitionEntity::class,
+        parentColumn = "id",
+        entityColumn = "sessionId",
+    )
+    val repetitions: List<EncoderRepetitionWithMetrics>,
+)
+
+data class EncoderSessionSummaryWithRepetitions(
+    @Embedded val session: EncoderSessionEntity,
     @Relation(
         entity = EncoderRepetitionEntity::class,
         parentColumn = "id",
@@ -197,4 +242,5 @@ data class RecentEncoderSession(
     val validRepetitions: Int,
     val bestMcv: Double?,
     val hasNotes: Boolean = false,
+    val hasVideo: Boolean = false,
 )

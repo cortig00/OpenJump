@@ -2,6 +2,7 @@ package com.openjump.app.ui.history
 
 import com.openjump.app.data.RecentEncoderSession
 import com.openjump.app.data.RecentMeasurement
+import com.openjump.app.data.mobility.MobilityEvaluation
 
 /**
  * Fuente persistida de una fila de la familia Ángulos.
@@ -57,11 +58,21 @@ data class AngleAnalysisHistoryEntry(
      * generación» y no habilita ningún borrado: no se rellena a posteriori ni se serializa.
      */
     val restoreToken: Long? = null,
+    val firstMarkName: String? = null,
+    val evaluation: MobilityEvaluation? = null,
 )
 
 sealed interface MeasurementHistoryItem {
     val id: Long
     val dateTime: Long
+
+    data class Mobility(
+        override val id: Long,
+        val evaluation: MobilityEvaluation,
+        val athleteName: String,
+    ) : MeasurementHistoryItem {
+        override val dateTime: Long = evaluation.createdAt
+    }
 
     data class Jump(val measurement: RecentMeasurement) : MeasurementHistoryItem {
         override val id: Long = measurement.id
@@ -84,11 +95,12 @@ fun mergeMeasurementHistory(
     encoderSessions: List<RecentEncoderSession>,
     limit: Int? = null,
     angleAnalyses: List<AngleAnalysisHistoryEntry> = emptyList(),
+    mobility: List<MeasurementHistoryItem.Mobility> = emptyList(),
 ): List<MeasurementHistoryItem> {
     require(limit == null || limit >= 0)
     val merged = (jumps.map(MeasurementHistoryItem::Jump) +
         encoderSessions.map(MeasurementHistoryItem::Encoder) +
-        angleAnalyses.map(MeasurementHistoryItem::Angle))
+        angleAnalyses.map(MeasurementHistoryItem::Angle) + mobility)
         .sortedWith(
             compareByDescending<MeasurementHistoryItem> { it.dateTime }
                 .thenByDescending { it.id }
@@ -104,12 +116,11 @@ fun mergeMeasurementHistory(
  * rompería la frontera del cursor keyset de `EncoderDao.historyPage` (que sólo puede emitir
  * `id < :cursorId`).
  *
- * Las dos fuentes de Ángulos van al final y en este orden: `ANGLE` (legacy) y después `ANGLE_V2`.
- * Así los predicados de saltos y encoder siguen siendo correctos sin tocarlos, y el de la consulta
- * V2 es el único que necesita `id = :cursorId` para las otras tres familias. Un `id` igual en
- * `angle_analyses` y en `angle_analysis_v2_roots` queda resuelto por este orden, nunca por el número.
+ * Las evaluaciones sin vídeo van después de ANGLE_V2. Una evaluación vinculada viaja
+ * en la propia fila ANGLE_V2, con el cursor y la identidad de la raíz.
  */
 private fun MeasurementHistoryItem.kindOrder(): Int = when (this) {
+    is MeasurementHistoryItem.Mobility -> 4
     is MeasurementHistoryItem.Encoder -> 0
     is MeasurementHistoryItem.Jump -> 1
     is MeasurementHistoryItem.Angle -> when (entry.source) {
@@ -127,6 +138,7 @@ private fun MeasurementHistoryItem.kindOrder(): Int = when (this) {
  * se cambian juntos.
  */
 internal fun MeasurementHistoryItem.kindKey(): String = when (this) {
+    is MeasurementHistoryItem.Mobility -> "MOBILITY"
     is MeasurementHistoryItem.Jump -> "JUMP"
     is MeasurementHistoryItem.Encoder -> "ENCODER"
     is MeasurementHistoryItem.Angle -> when (entry.source) {
@@ -143,6 +155,7 @@ internal fun MeasurementHistoryItem.kindKey(): String = when (this) {
  * `IllegalArgumentException` en cuanto ambas familias tuvieran filas numeradas igual.
  */
 internal fun MeasurementHistoryItem.historyRowKey(): String = when (this) {
+    is MeasurementHistoryItem.Mobility -> "mobility-${evaluation.id}"
     is MeasurementHistoryItem.Jump -> "jump-$id"
     is MeasurementHistoryItem.Encoder -> "encoder-$id"
     is MeasurementHistoryItem.Angle -> when (entry.source) {

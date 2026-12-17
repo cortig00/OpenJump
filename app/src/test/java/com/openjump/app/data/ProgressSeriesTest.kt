@@ -2,6 +2,8 @@ package com.openjump.app.data
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -62,5 +64,45 @@ class ProgressSeriesTest {
     @Test fun invalidRowsCannotAppearInProgressEvenIfPresentInRoomProjection() {
         assertTrue(buildProgressSeries(listOf(row(1, 0.0), row(2, 4.0, side = null),
             row(3, 3.0, "DROP_JUMP", null, box = null))).isEmpty())
+    }
+
+    @Test fun plottedVariabilityCoversExactlyTheLatestWindow() {
+        val input = (1L..12).map { row(it, it.toDouble(), date = it) }
+        val series = buildProgressSeries(input, pointLimit = 4).single()
+        assertEquals(12, series.totalCount)
+        assertEquals(listOf(9.0, 10.0, 11.0, 12.0), series.points.map { it.value })
+        val variability = progressVariability(series.points)!!
+        // mean 10.5, deviations +-1.5 and +-0.5 -> variance 5/3; the CV oracle is derived independently.
+        assertEquals(kotlin.math.sqrt(5.0 / 3.0), variability.standardDeviation!!, 1e-15)
+        assertEquals(kotlin.math.sqrt(5.0 / 3.0) / 10.5 * 100.0, variability.coefficientOfVariationPercent!!, 1e-13)
+    }
+
+    @Test fun defaultWindowUsesOnlyTheFiftyPlottedPointsNotTheFullHistory() {
+        val full = (1L..70).map { row(it, it.toDouble(), date = it) }
+        val series = buildProgressSeries(full).single()
+        assertEquals(70, series.totalCount)
+        assertEquals(50, series.points.size)
+        assertEquals(21L, series.points.first().assessmentId)
+        assertEquals(70L, series.points.last().assessmentId)
+        val windowed = progressVariability(series.points)!!
+        val standaloneWindow = progressVariability(buildProgressSeries(full.takeLast(50)).single().points)!!
+        assertEquals(standaloneWindow.coefficientOfVariationPercent!!, windowed.coefficientOfVariationPercent!!, 0.0)
+        assertNotEquals(
+            seriesVariability(full.map { it.value })!!.coefficientOfVariationPercent!!,
+            windowed.coefficientOfVariationPercent,
+        )
+    }
+
+    @Test fun singlePlottedPointHasNoVariabilityButKeepsItsPoint() {
+        val series = buildProgressSeries(listOf(row(5, 21.0))).single()
+        assertEquals(1, series.points.size)
+        assertNull(progressVariability(series.points))
+    }
+
+    @Test fun constantPlottedWindowIsExactlyZeroVariability() {
+        val input = (1L..3).map { row(it, 21.0, date = it) }
+        val variability = progressVariability(buildProgressSeries(input).single().points)!!
+        assertEquals(0L, java.lang.Double.doubleToRawLongBits(variability.standardDeviation!!))
+        assertEquals(0L, java.lang.Double.doubleToRawLongBits(variability.coefficientOfVariationPercent!!))
     }
 }

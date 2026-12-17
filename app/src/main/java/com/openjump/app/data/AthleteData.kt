@@ -21,6 +21,7 @@ import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.atomic.AtomicLong
 
 /** Shown for new athletes; existing null/unknown keys still retain their initials fallback. */
+const val DEFAULT_ATHLETE_NAME = "Atleta 1"
 const val DEFAULT_ATHLETE_AVATAR_KEY = "avatar_frog_jump"
 
 /** Local athlete identity. Archiving keeps all historical measurements intact. */
@@ -29,6 +30,7 @@ const val DEFAULT_ATHLETE_AVATAR_KEY = "avatar_frog_jump"
     indices = [
         Index(value = ["archivedAt", "displayName"]),
         Index(value = ["displayName"]),
+        Index(value = ["normalizedDisplayName"]),
     ],
 )
 data class AthleteEntity(
@@ -46,6 +48,8 @@ data class AthleteEntity(
     /** Canonical metric values; the UI converts them to the configured display units. */
     val weightKg: Double? = null,
     val heightCm: Double? = null,
+    @androidx.room.ColumnInfo(defaultValue = "")
+    val normalizedDisplayName: String = displayName.normalizeForSearch(),
 ) {
     init {
         require(displayName.isNotBlank()) { "El nombre del atleta es obligatorio." }
@@ -169,9 +173,9 @@ interface AthleteDao {
         ), updatedAt = :updatedAt
         WHERE id IN (:sessionIds) AND status = 'ACTIVE'
           AND NOT EXISTS (
-            SELECT 1 FROM testing_participants AS current
-            WHERE current.sessionId = testing_sessions.id
-              AND current.ordinal = testing_sessions.currentOrdinal
+            SELECT 1 FROM testing_participants AS cur
+            WHERE cur.sessionId = testing_sessions.id
+              AND cur.ordinal = testing_sessions.currentOrdinal
           )
         """,
     )
@@ -225,10 +229,24 @@ interface AthleteDao {
         }
     }
 
+    @Query("SELECT EXISTS(SELECT 1 FROM athletes)")
+    suspend fun hasAnyAthletes(): Boolean
+
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM athletes) " +
+            "OR EXISTS(SELECT 1 FROM assessments) " +
+            "OR EXISTS(SELECT 1 FROM encoder_sessions) " +
+            "OR EXISTS(SELECT 1 FROM fvp_assessments) " +
+            "OR EXISTS(SELECT 1 FROM angle_analyses) " +
+            "OR EXISTS(SELECT 1 FROM angle_analysis_v2_roots) " +
+            "OR EXISTS(SELECT 1 FROM mobility_evaluations)",
+    )
+    suspend fun hasAnyPersistedRoots(): Boolean
+
     @Transaction
     suspend fun bootstrapIfInstallationEmpty(): AthleteEntity? {
-        if (allOnce().isNotEmpty() || persistedRootCount() != 0) return null
-        val id = insert(AthleteEntity(displayName = "Atleta 1", avatarKey = DEFAULT_ATHLETE_AVATAR_KEY))
+        if (hasAnyPersistedRoots()) return null
+        val id = insert(AthleteEntity(displayName = DEFAULT_ATHLETE_NAME, avatarKey = DEFAULT_ATHLETE_AVATAR_KEY))
         return byId(id)
     }
 }
@@ -270,7 +288,12 @@ class AthleteRepository(
     )
 
     suspend fun update(athlete: AthleteEntity): Boolean =
-        dao.update(athlete.copy(updatedAt = System.currentTimeMillis())) == 1
+        dao.update(
+            athlete.copy(
+                updatedAt = System.currentTimeMillis(),
+                normalizedDisplayName = athlete.displayName.normalizeForSearch(),
+            ),
+        ) == 1
 
     suspend fun archive(id: Long): Boolean = dao.setArchived(id, System.currentTimeMillis()) == 1
     suspend fun unarchive(id: Long): Boolean = dao.unarchive(id) == 1
@@ -322,7 +345,33 @@ class SelectedAthleteStore(context: Context) {
             val active = repository.activeOnce()
             val resolved = stored?.takeIf { id -> active.any { it.id == id } }
                 ?: active.singleOrNull()?.id
-            if (request == latestMutation.get()) persist(resolved)
+            if (request == latestMutation.get()) {
+                if (resolved != stored || prefs.contains(LEGACY_LAST_USED_KEY)) {
+                    persist(resolved)
+                } else {
+                    _selectedAthleteId.value = resolved
+                }
+            }
+            resolved.takeIf { request == latestMutation.get() }
+        }
+    }
+
+    /** Resolves against an already-loaded active roster without an extra Room round-trip. */
+    suspend fun resolve(activeIds: Collection<Long>): Long? {
+        val request = nextMutation()
+        return mutationMutex.withLock {
+            if (request != latestMutation.get()) return@withLock selectedAthleteId.value
+            val stored = readStoredId()
+            _selectedAthleteId.value = stored
+            val resolved = stored?.takeIf { it in activeIds }
+                ?: activeIds.singleOrNull()
+            if (request == latestMutation.get()) {
+                if (resolved != stored || prefs.contains(LEGACY_LAST_USED_KEY)) {
+                    persist(resolved)
+                } else {
+                    _selectedAthleteId.value = resolved
+                }
+            }
             resolved.takeIf { request == latestMutation.get() }
         }
     }
@@ -365,8 +414,7 @@ class SelectedAthleteStore(context: Context) {
 
     private fun nextMutation(): Long = latestMutation.incrementAndGet()
 
-    private fun readStoredId(): Long? =
-        (prefs.all[SELECTED_ID_KEY] as? Long)?.takeIf { it > 0L }
+    private fun readStoredId(): Long? = readPositiveLong(prefs, SELECTED_ID_KEY)
 
     private fun persist(id: Long?) {
         prefs.edit().apply {
@@ -384,17 +432,26 @@ class SelectedAthleteStore(context: Context) {
         private val mutationMutex = Mutex()
         private val latestMutation = AtomicLong()
 
+        private fun readPositiveLong(prefs: android.content.SharedPreferences, key: String): Long? {
+            if (!prefs.contains(key)) return null
+            return try {
+                prefs.getLong(key, -1L).takeIf { it > 0L }
+            } catch (_: ClassCastException) {
+                null
+            }
+        }
+
         /** The last-used key was written by the current implementation and takes precedence. */
         private fun migratePreferences(prefs: android.content.SharedPreferences): Long? =
             synchronized(migrationLock) {
-                val current = (prefs.all[LEGACY_LAST_USED_KEY] as? Long)?.takeIf { it > 0L }
-                val selected = (prefs.all[SELECTED_ID_KEY] as? Long)?.takeIf { it > 0L }
+                val current = readPositiveLong(prefs, LEGACY_LAST_USED_KEY)
+                val selected = readPositiveLong(prefs, SELECTED_ID_KEY)
                 val canonical = current ?: selected
                 if (prefs.contains(LEGACY_LAST_USED_KEY) || canonical == null && prefs.contains(SELECTED_ID_KEY)) {
                     prefs.edit().apply {
                         if (canonical == null) remove(SELECTED_ID_KEY) else putLong(SELECTED_ID_KEY, canonical)
                         remove(LEGACY_LAST_USED_KEY)
-                    }.commit()
+                    }.apply()
                 }
                 canonical
             }

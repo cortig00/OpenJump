@@ -61,11 +61,11 @@ class JumpTemporalSensitivityPresenterTest {
     @Test
     fun `temporal rows format converted US and seconds units`() {
         assertEquals(
-            "3.94 in",
+            "3.9 in",
             formatTemporalSensitivityValue(10.0, MetricUnit.CENTIMETER, UnitProfile.UNITED_STATES, Locale.US),
         )
         assertEquals(
-            "0.70 s",
+            "0.700 s",
             formatTemporalSensitivityValue(
                 700.0,
                 MetricUnit.MILLISECOND,

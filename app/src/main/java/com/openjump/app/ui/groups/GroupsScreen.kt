@@ -33,7 +33,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -75,8 +75,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class GroupsViewModel(private val groups: GroupRepository, private val athletes: com.openjump.app.data.AthleteRepository) : ViewModel() {
-    // Con miembros cargados: la tarjeta muestra cuantos atletas tiene cada grupo (F-031).
-    val groupList: StateFlow<List<com.openjump.app.data.GroupWithMembers>> = groups.allWithMembers().stateIn(
+    // Con conteo agregado en SQL: la tarjeta muestra cuantos atletas tiene cada grupo sin cargar entidades Athlete.
+    val groupList: StateFlow<List<com.openjump.app.data.GroupWithActiveMemberCount>> = groups.allWithActiveMemberCount().stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList(),
     )
     val activeAthletes: StateFlow<List<AthleteEntity>> = athletes.active().stateIn(
@@ -125,7 +125,9 @@ fun GroupsScreen(
     var editing by remember { mutableStateOf<GroupEntity?>(null) }
     var creating by remember { mutableStateOf(false) }
     var archiveCandidate by remember { mutableStateOf<GroupEntity?>(null) }
-    val visible = groups.filter { (it.group.archivedAt != null) == showArchived }
+    val visible = remember(groups, showArchived) {
+        groups.filter { (it.group.archivedAt != null) == showArchived }
+    }
 
     if (archiveCandidate != null) {
         AlertDialog(
@@ -171,7 +173,7 @@ fun GroupsScreen(
                 Modifier.fillMaxSize().padding(padding),
                 verticalArrangement = Arrangement.spacedBy(Spacing.md),
             ) {
-                TabRow(selectedTabIndex = if (showArchived) 1 else 0) {
+                PrimaryTabRow(selectedTabIndex = if (showArchived) 1 else 0) {
                     Tab(!showArchived, { showArchived = false }, text = { Text(stringResource(R.string.group_active)) })
                     Tab(showArchived, { showArchived = true }, text = { Text(stringResource(R.string.group_archived)) })
                 }
@@ -193,7 +195,7 @@ fun GroupsScreen(
                     ) {
                         items(visible, key = { it.group.id }) { entry ->
                             val group = entry.group
-                            val activeMembers = entry.members.count { it.archivedAt == null }
+                            val activeMembers = entry.activeMemberCount
                             var menuOpen by remember(group.id) { mutableStateOf(false) }
                             Surface(
                                 modifier = Modifier.fillMaxWidth(),

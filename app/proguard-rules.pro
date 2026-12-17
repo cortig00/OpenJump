@@ -9,3 +9,9 @@
     public static void horizontal(boofcv.struct.convolve.Kernel1D_S32, boofcv.struct.image.GrayU8, boofcv.struct.image.GrayI8, int);
     public static void vertical(boofcv.struct.convolve.Kernel1D_S32, boofcv.struct.image.GrayU8, boofcv.struct.image.GrayI8, int);
 }
+
+# Strip verbose/debug logs in release builds while keeping Log.w / Log.e diagnostics intact.
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+}

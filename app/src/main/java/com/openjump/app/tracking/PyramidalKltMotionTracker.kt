@@ -5,6 +5,7 @@ import boofcv.abst.feature.detect.interest.ConfigPointDetector
 import boofcv.abst.feature.detect.interest.ConfigShiTomasi
 import boofcv.abst.feature.detect.interest.PointDetectorTypes
 import boofcv.abst.filter.derivative.ImageGradient
+import boofcv.abst.tracker.PointTrack
 import boofcv.abst.tracker.PointTrackerKltPyramid
 import boofcv.alg.feature.detect.interest.GeneralFeatureDetector
 import boofcv.alg.filter.derivative.DerivativeType
@@ -85,6 +86,8 @@ class PyramidalKltMotionTracker(
         val targetEllipse: PlateEllipseTarget? = null,
         val enableCircularReanchor: Boolean = true,
         val reanchorIntervalFrames: Int = 1,
+        /** Set false in live camera tracking when per-frame feature points are never rendered or stored. */
+        val emitFeaturePoints: Boolean = true,
     )
 
     private val gradient: ImageGradient<GrayU8, GrayS16> =
@@ -103,8 +106,17 @@ class PyramidalKltMotionTracker(
     }
 
     private var klt: PointTrackerKltPyramid<GrayU8, GrayS16>? = null
+    private val activeTracksScratch = ArrayList<PointTrack>(64)
+    private val previousPositionsScratch = HashMap<Long, ImagePoint>(64)
+    private val survivingIdsScratch = HashSet<Long>(64)
+    private val rawTrackedMotionsScratch = ArrayList<Pair<PointTrack, FeatureMotion>>(64)
+    private val keptTrackedMotionsScratch = ArrayList<Pair<PointTrack, FeatureMotion>>(64)
+    private val motionsScratch = ArrayList<FeatureMotion>(64)
+    private var trackedSpansScratch = IntArray(64)
+    private val inlierSetScratch = HashSet<FeatureMotion>(64)
     private var gray = GrayU8(1, 1)
     private var roiGray = GrayU8(1, 1)
+    private var roiStretched = GrayU8(1, 1)
     private var derivX = GrayS16(1, 1)
     private var derivY = GrayS16(1, 1)
     private var frameWidth = 0
@@ -256,9 +268,12 @@ class PyramidalKltMotionTracker(
         val dtSec = ((timestampUs - previousTimestamp) / 1_000_000.0).coerceIn(1e-4, 0.25)
         val previousRegion = requireNotNull(region)
         val tracker = requireNotNull(klt)
-        val previousPositions = tracker.getActiveTracks(null).associate { track ->
-            track.featureId to ImagePoint(track.pixel.x, track.pixel.y)
+        activeTracksScratch.clear()
+        previousPositionsScratch.clear()
+        for (track in tracker.getActiveTracks(activeTracksScratch)) {
+            previousPositionsScratch[track.featureId] = ImagePoint(track.pixel.x, track.pixel.y)
         }
+        val previousPositions = previousPositionsScratch
         val attempted = previousPositions.size
 
         // Kinematic displacement prediction bounded to physically plausible plate motion per frame.
@@ -280,21 +295,46 @@ class PyramidalKltMotionTracker(
         performanceProfiler.measure(TrackingPerformanceProfiler.Stage.KLT_FORWARD_BACKWARD) {
             tracker.process(gray)
         }
-        val rawTrackedMotions = tracker.getActiveTracks(null).mapNotNull { track ->
+        activeTracksScratch.clear()
+        val rawTrackedMotions = rawTrackedMotionsScratch
+        rawTrackedMotions.clear()
+        for (track in tracker.getActiveTracks(activeTracksScratch)) {
             previousPositions[track.featureId]?.let { previous ->
-                track to FeatureMotion(previous, ImagePoint(track.pixel.x, track.pixel.y))
+                rawTrackedMotions.add(track to FeatureMotion(previous, ImagePoint(track.pixel.x, track.pixel.y)))
             }
         }
-        // Free-point flat-patch guard: reject tracks whose 7x7 local patch collapsed into flat
-        // uniform fabric (span < 9), preventing zero-gradient mirage clusters at (0, 0).
-        val trackedMotions = if (activePlateEllipse == null) {
-            rawTrackedMotions.filter { (_, motion) ->
-                localPatchSpan(gray, motion.to.x, motion.to.y, halfRadius = 3) >= MIN_TRACK_PATCH_SPAN
+        // Free-point flat-patch guard: compute 7x7 local patch span ONCE per track (reused for
+        // contrast weighting below instead of recomputing per track).
+        val trackedMotions: List<Pair<PointTrack, FeatureMotion>>
+        val trackedSpans: IntArray?
+        if (activePlateEllipse == null) {
+            val kept = keptTrackedMotionsScratch
+            kept.clear()
+            if (trackedSpansScratch.size < rawTrackedMotions.size) {
+                trackedSpansScratch = IntArray(rawTrackedMotions.size)
             }
+            val spans = trackedSpansScratch
+            var keptCount = 0
+            for (i in rawTrackedMotions.indices) {
+                val pair = rawTrackedMotions[i]
+                val motion = pair.second
+                val span = localPatchSpan(gray, motion.to.x, motion.to.y, halfRadius = 3)
+                if (span >= MIN_TRACK_PATCH_SPAN) {
+                    kept.add(pair)
+                    spans[keptCount++] = span
+                }
+            }
+            trackedMotions = kept
+            trackedSpans = spans
         } else {
-            rawTrackedMotions
+            trackedMotions = rawTrackedMotions
+            trackedSpans = null
         }
-        val motions = trackedMotions.map { it.second }
+        val motions = motionsScratch
+        motions.clear()
+        for (i in trackedMotions.indices) {
+            motions.add(trackedMotions[i].second)
+        }
         val matureMask = BooleanArray(trackedMotions.size) { i ->
             (trackAges[trackedMotions[i].first.featureId] ?: 0) >= 2
         }
@@ -311,7 +351,7 @@ class PyramidalKltMotionTracker(
                 val dist = hypot(motion.from.x - previousRegion.center.x, motion.from.y - previousRegion.center.y)
                 val radialW = exp(-0.5 * (dist / sigma) * (dist / sigma))
                 val ageW = if ((trackAges[track.featureId] ?: 0) >= 2) 1.35 else 1.0
-                val span = localPatchSpan(gray, motion.to.x, motion.to.y, halfRadius = 3)
+                val span = trackedSpans!![i]
                 val contrastW = (span / 28.0).coerceIn(0.35, 1.25)
                 val affinityW = if (uniformCore && coreLumaRef != null && dist > halfExtent * 0.52) {
                     val lumaDiff = abs(localPatchMean(gray, motion.from.x, motion.from.y, halfRadius = 2) - coreLumaRef)
@@ -412,7 +452,8 @@ class PyramidalKltMotionTracker(
                         prepareForManualSeeding(tracker)
                         seedFeatures(tracker, recoveredRegion)
                     }
-                    tracker.getActiveTracks(null).forEach { track -> trackAges[track.featureId] = 1 }
+                    activeTracksScratch.clear()
+                    tracker.getActiveTracks(activeTracksScratch).forEach { track -> trackAges[track.featureId] = 1 }
                     val currentFeatures = activeFeaturePoints(tracker)
                     val rimConfidence = if (strongRimLock) {
                         (rimFallback.supportFraction * 0.95).coerceIn(0.65, 0.88)
@@ -474,7 +515,8 @@ class PyramidalKltMotionTracker(
                         prepareForManualSeeding(tracker)
                         seedFeatures(tracker, recoveredRegion)
                     }
-                    tracker.getActiveTracks(null).forEach { track -> trackAges[track.featureId] = 1 }
+                    activeTracksScratch.clear()
+                    tracker.getActiveTracks(activeTracksScratch).forEach { track -> trackAges[track.featureId] = 1 }
                     val currentFeatures = activeFeaturePoints(tracker)
                     val tplConfidence = (templateFallback.score * 0.72).coerceIn(0.30, 0.70)
                     return TrackingResult(
@@ -588,16 +630,20 @@ class PyramidalKltMotionTracker(
             )
         }
 
-        // Retain mature inlier support inside the target interior; prune outliers, collapsed
-        // flat-patch free-point tracks, and out-of-ellipse tracks before replenishment.
-        val inliers = estimate.inliers.toSet()
-        val survivingIds = HashSet<Long>(rawTrackedMotions.size)
+        // Retain mature inlier support inside the target interior; prune outliers and out-of-ellipse
+        // tracks before replenishment. Flat-patch tracks were already excluded from trackedMotions
+        // and therefore from `inliers` above.
+        val inliers = inlierSetScratch
+        inliers.clear()
+        inliers.addAll(estimate.inliers)
+        val survivingIds = survivingIdsScratch
+        survivingIds.clear()
         val plate = activePlateEllipse
-        rawTrackedMotions.forEach { (track, motion) ->
-            val pt = ImagePoint(track.pixel.x, track.pixel.y)
+        for (i in rawTrackedMotions.indices) {
+            val (track, motion) = rawTrackedMotions[i]
+            val pt = motion.to
             val outsidePlate = plate != null && plate.normalizedDistance(pt, nextRegion.center) > 1.08
-            val collapsedFlat = plate == null && localPatchSpan(gray, pt.x, pt.y, halfRadius = 3) < MIN_TRACK_PATCH_SPAN
-            if (motion !in inliers || outsidePlate || collapsedFlat) {
+            if (motion !in inliers || outsidePlate) {
                 tracker.dropTrack(track)
                 trackAges.remove(track.featureId)
             } else {
@@ -605,6 +651,7 @@ class PyramidalKltMotionTracker(
                 trackAges[track.featureId] = (trackAges[track.featureId] ?: 1) + 1
             }
         }
+        inliers.clear()
         trackAges.keys.retainAll(survivingIds)
 
         val replenishThreshold = (config.targetFeatures * config.replenishmentRatio)
@@ -615,7 +662,8 @@ class PyramidalKltMotionTracker(
                 prepareForManualSeeding(tracker)
                 seedFeatures(tracker, nextRegion)
             }
-            tracker.getActiveTracks(null).forEach { track ->
+            activeTracksScratch.clear()
+            tracker.getActiveTracks(activeTracksScratch).forEach { track ->
                 if (track.featureId !in trackAges) trackAges[track.featureId] = 1
             }
         }
@@ -651,6 +699,13 @@ class PyramidalKltMotionTracker(
 
     override fun reset() {
         klt = null
+        activeTracksScratch.clear()
+        previousPositionsScratch.clear()
+        survivingIdsScratch.clear()
+        rawTrackedMotionsScratch.clear()
+        keptTrackedMotionsScratch.clear()
+        motionsScratch.clear()
+        inlierSetScratch.clear()
         frameWidth = 0
         frameHeight = 0
         region = null
@@ -675,8 +730,10 @@ class PyramidalKltMotionTracker(
         frameWidth = frame.width
         frameHeight = frame.height
         gray = GrayU8(frame.width, frame.height)
-        derivX = GrayS16(frame.width, frame.height)
-        derivY = GrayS16(frame.width, frame.height)
+        // derivX/derivY are only reshaped to ROI size inside seedFeatures(); keep them tiny here
+        // to save 1-2 MB of permanent full-frame ShortArray heap on budget devices.
+        derivX = GrayS16(1, 1)
+        derivY = GrayS16(1, 1)
         val kltConfig = ConfigPKlt().apply {
             templateRadius = 4
             toleranceFB = this@PyramidalKltMotionTracker.config.forwardBackwardTolerancePx
@@ -1013,14 +1070,14 @@ class PyramidalKltMotionTracker(
         val contrastSpan = maxVal - minVal
         var stretchedRoi: GrayU8? = null
         if (selected.size < config.minimumFeatures && contrastSpan in 8..150) {
-            val stretched = GrayU8(roiWidth, roiHeight)
+            roiStretched.reshape(roiWidth, roiHeight)
             val scale = 255.0 / contrastSpan
             for (idx in 0 until roiWidth * roiHeight) {
                 val raw = roiGray.data[idx].toInt() and 0xFF
-                stretched.data[idx] = ((raw - minVal) * scale).toInt().coerceIn(0, 255).toByte()
+                roiStretched.data[idx] = ((raw - minVal) * scale).toInt().coerceIn(0, 255).toByte()
             }
-            stretchedRoi = stretched
-            addCandidatesFromRoi(stretched, maxPlateNormDist = 0.88)
+            stretchedRoi = roiStretched
+            addCandidatesFromRoi(roiStretched, maxPlateNormDist = 0.88)
         }
 
         // Pass 3 (matte-black plates in dim gyms): if the interior <= 0.88 still lacks features,
@@ -1030,8 +1087,11 @@ class PyramidalKltMotionTracker(
         }
     }
 
-    private fun activeFeaturePoints(tracker: PointTrackerKltPyramid<GrayU8, GrayS16>): List<ImagePoint> =
-        tracker.getActiveTracks(null).map { ImagePoint(it.pixel.x, it.pixel.y) }
+    private fun activeFeaturePoints(tracker: PointTrackerKltPyramid<GrayU8, GrayS16>): List<ImagePoint> {
+        if (!config.emitFeaturePoints) return emptyList()
+        activeTracksScratch.clear()
+        return tracker.getActiveTracks(activeTracksScratch).map { ImagePoint(it.pixel.x, it.pixel.y) }
+    }
 
     private fun lostResult(timestampUs: Long, attempted: Int, valid: Int): TrackingResult = TrackingResult(
         sample = TrackingSample(timestampUs, null, 0.0, TrackingStatus.LOST),

@@ -1,5 +1,6 @@
 package com.openjump.app.ui.selector
 
+import androidx.compose.ui.test.performClick
 import android.content.Context
 import android.content.res.Configuration
 import androidx.activity.ComponentActivity
@@ -15,7 +16,6 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -61,6 +61,7 @@ class JumpOptionalStartUiTest {
     private val rendered = mutableStateOf<RenderSpec?>(null)
     private var contentInstalled = false
     private var generation = 0
+    private var editedEvent: EventType? = null
 
     private fun render(
         draft: MeasurementDraft,
@@ -93,10 +94,9 @@ class JumpOptionalStartUiTest {
                                         events = draft.events,
                                         completedEvents = draft.markingEvents.count { EventKey(it) in draft.events },
                                         labels = current.labels,
-                                        canJump = true,
-                                        canReplace = true,
-                                        onJump = {},
-                                        onReplace = {},
+                                        editing = null,
+                                        canEdit = true,
+                                        onEdit = { editedEvent = it },
                                     )
                                     JumpMarkingActionBar(
                                         action = JumpMarkingActionPolicy.resolve(
@@ -207,7 +207,7 @@ class JumpOptionalStartUiTest {
         assertNoNodeWithText(labelOf(EventType.MOVEMENT_START))
         compose.onNodeWithText(markCta(EventType.TAKEOFF)).assertHeightIsAtLeast(48.dp)
 
-        // A marked row keeps its 48 dp jump and edit affordances.
+        // The whole marked card is a single edit target.
         render(
             draft(EventType.TAKEOFF to 1_000_000L, markMovementStart = false),
             dark = false,
@@ -215,12 +215,8 @@ class JumpOptionalStartUiTest {
         )
         compose.onNodeWithText(countText(completed = 1, total = 2)).assertIsDisplayed()
         val timestamp = Formatting.usToClockMs(1_000_000L)
-        compose.onNodeWithContentDescription(
-            strings.getString(R.string.selector_event_go_description, labelOf(EventType.TAKEOFF), timestamp),
-        ).assertHeightIsAtLeast(48.dp)
-        compose.onNodeWithContentDescription(
-            strings.getString(R.string.selector_event_change_description, labelOf(EventType.TAKEOFF)),
-        ).assertHeightIsAtLeast(48.dp)
+        compose.onNodeWithText(timestamp).assertHeightIsAtLeast(48.dp).performClick()
+        compose.runOnIdle { assertEquals(EventType.TAKEOFF, editedEvent) }
 
         render(draft(markMovementStart = true), dark = true, fontScale = 1.5f)
         compose.onNodeWithText(countText(completed = 0, total = 3)).assertIsDisplayed()

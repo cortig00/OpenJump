@@ -1,6 +1,8 @@
 package com.openjump.app.settings
 
 import android.content.Context
+import androidx.annotation.StringRes
+import com.openjump.app.R
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -82,11 +84,59 @@ enum class ThemeMode {
     }
 }
 
+/** Visual guide preference, independent of the selected athlete and their measurements. */
+enum class GuideAthleteModel {
+    MALE, FEMALE, MIXED;
+
+    /** Resolves deterministically to a concrete character artwork ([MALE] or [FEMALE]) for a scene. */
+    fun resolve(sceneKey: String): GuideAthleteModel = when (this) {
+        MALE -> MALE
+        FEMALE -> FEMALE
+        MIXED -> if (sceneKey in MIXED_FEMALE_SCENES) FEMALE else MALE
+    }
+
+    @StringRes
+    fun titleResource(): Int = when (this) {
+        MALE -> R.string.visual_guide_model_male
+        FEMALE -> R.string.visual_guide_model_female
+        MIXED -> R.string.visual_guide_model_mixed
+    }
+
+    companion object {
+        // Fixed, non-random assignment balanced across jumps, encoder, angles, and each mobility region.
+        private val MIXED_FEMALE_SCENES = setOf(
+            // Jumps (4 female / 4 male)
+            "CMJ",
+            "ABALAKOV",
+            "UNILATERAL",
+            "REPEATED_10_5",
+            // Encoder (1 female / 1 male)
+            "PLATE",
+            // Angles
+            "angle-squat",
+            // Mobility (balanced inside each anatomical region)
+            "ANKLE_PLANTARFLEXION",
+            "KNEE_FLEXION",
+            "KNEE_AKE_90_90",
+            "HIP_FLEXION",
+            "HIP_EXTERNAL_ROTATION",
+            "MODIFIED_THOMAS",
+            "SHOULDER_ABDUCTION",
+            "SHOULDER_EXTERNAL_ROTATION",
+            "ELBOW_FLEXION",
+        )
+
+        internal fun decode(raw: String?) = entries.firstOrNull { it.name == raw } ?: MIXED
+    }
+}
+
 data class DisplayPreferences(
     val unitProfile: UnitProfile = UnitProfile.METRIC,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = false,
     val colorblindMode: Boolean = false,
+    val guideAthleteModel: GuideAthleteModel = GuideAthleteModel.MIXED,
+    val lastCustomUnits: UnitProfile? = null,
 ) {
     /** Compatibility projection for callers not yet migrated. */
     val unitSystem: UnitSystem
@@ -104,6 +154,7 @@ object DisplayPreferencesCodec {
     const val KEY_SPEED = "display_unit_speed"
     const val KEY_JUMP_TIMING = "display_unit_jump_timing"
     const val KEY_LEGACY_SYSTEM = "display_unit_system"
+    const val KEY_GUIDE_ATHLETE = "display_guide_athlete"
     const val KEY_THEME = "display_theme_mode"
     const val KEY_DYNAMIC_COLOR = "display_dynamic_color"
     const val KEY_COLORBLIND_MODE = "display_colorblind_mode"
@@ -153,10 +204,18 @@ class DisplayPreferencesStore(context: Context) {
 
     @Synchronized
     fun setUnitProfile(profile: UnitProfile) {
+        val current = _state.value
+        val custom = profile.takeIf { it.preset() == UnitPreset.CUSTOM } ?: current.lastCustomUnits
         val editor = preferences.edit()
         DisplayPreferencesCodec.encode(profile).forEach { (key, value) -> editor.putString(key, value) }
+        // A custom selection from older installs may only exist in the active profile.
+        if (custom != null && custom != profile && current.unitProfile == custom) {
+            DisplayPreferencesCodec.encode(custom).forEach { (key, value) ->
+                editor.putString(CUSTOM_PREFIX + key, value)
+            }
+        }
         editor.apply()
-        _state.value = _state.value.copy(unitProfile = profile)
+        _state.value = current.copy(unitProfile = profile, lastCustomUnits = custom)
     }
 
     /** Atomically transforms the latest complete tuple, avoiding stale Compose callbacks. */
@@ -169,6 +228,11 @@ class DisplayPreferencesStore(context: Context) {
     fun setUnitSystem(unitSystem: UnitSystem) = setUnitProfile(
         if (unitSystem == UnitSystem.US_CUSTOMARY) UnitProfile.UNITED_STATES else UnitProfile.METRIC,
     )
+
+    fun setGuideAthleteModel(model: GuideAthleteModel) {
+        preferences.edit().putString(DisplayPreferencesCodec.KEY_GUIDE_ATHLETE, model.name).apply()
+        _state.value = _state.value.copy(guideAthleteModel = model)
+    }
 
     fun setThemeMode(themeMode: ThemeMode) {
         preferences.edit().putString(DisplayPreferencesCodec.KEY_THEME, themeMode.name).apply()
@@ -198,19 +262,32 @@ class DisplayPreferencesStore(context: Context) {
                 DisplayPreferencesCodec.KEY_JUMP_TIMING,
                 DisplayPreferencesCodec.KEY_LEGACY_SYSTEM,
                 DisplayPreferencesCodec.KEY_THEME,
+                DisplayPreferencesCodec.KEY_GUIDE_ATHLETE,
                 DisplayPreferencesCodec.KEY_DYNAMIC_COLOR,
                 DisplayPreferencesCodec.KEY_COLORBLIND_MODE,
             ).associateWith { preferences.getString(it, null) },
         )
         val colorblind = DisplayPreferencesCodec.decodeColorblindMode(snapshot[DisplayPreferencesCodec.KEY_COLORBLIND_MODE])
         com.openjump.app.tracking.TrackingVisualStyle.colorblindSafe = colorblind
+        val active = DisplayPreferencesCodec.decode(snapshot)
+        val custom = if (active.preset() == UnitPreset.CUSTOM) active else {
+            val saved = DisplayPreferencesCodec.Snapshot(
+                DisplayPreferencesCodec.encode(active).keys.associateWith { preferences.getString(CUSTOM_PREFIX + it, null) },
+            )
+            DisplayPreferencesCodec.decode(saved).takeIf { it.preset() == UnitPreset.CUSTOM }
+        }
         return DisplayPreferences(
-            unitProfile = DisplayPreferencesCodec.decode(snapshot),
+            unitProfile = active,
+            lastCustomUnits = custom,
             themeMode = ThemeMode.decode(snapshot[DisplayPreferencesCodec.KEY_THEME]),
             dynamicColor = DisplayPreferencesCodec.decodeDynamicColor(snapshot[DisplayPreferencesCodec.KEY_DYNAMIC_COLOR]),
             colorblindMode = colorblind,
+            guideAthleteModel = GuideAthleteModel.decode(snapshot[DisplayPreferencesCodec.KEY_GUIDE_ATHLETE]),
         )
     }
 
-    companion object { private const val PREFERENCES_NAME = "openjump_settings" }
+    companion object {
+        private const val PREFERENCES_NAME = "openjump_settings"
+        private const val CUSTOM_PREFIX = "custom_"
+    }
 }

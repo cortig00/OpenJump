@@ -5,6 +5,8 @@ import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.horizontalScroll
@@ -40,7 +43,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -62,19 +64,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -113,6 +124,7 @@ import com.openjump.app.settings.ShortLengthUnit
 import com.openjump.app.settings.UnitProfile
 import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.tracking.TrackingFrameResult
+import com.openjump.app.tracking.TrackingStatus
 import com.openjump.app.tracking.VideoPresentationGeometry
 import com.openjump.app.ui.Formatting
 import com.openjump.app.ui.LocalUnitSystem
@@ -133,6 +145,7 @@ import com.openjump.app.ui.components.VideoSourceInfoAction
 import com.openjump.app.ui.components.VideoSourceInfoRow
 import com.openjump.app.ui.components.remainingVideoPreparationFeedbackDelayMs
 import java.util.Locale
+import com.openjump.app.ui.theme.OpenJumpTheme
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.titleResource
@@ -144,6 +157,13 @@ import com.openjump.app.video.SeriesFeedback
 import com.openjump.app.video.completedCount
 import com.openjump.app.video.VideoFrameIndex
 import kotlin.math.roundToInt
+
+private data class SelectorDisplayMode(
+    val isPlaying: Boolean,
+    val isSeeking: Boolean,
+    val canMark: Boolean,
+    val hasRenderedFrame: Boolean,
+)
 
 private data class VisibleProtocolFeedback(
     val event: java.io.Serializable,
@@ -199,16 +219,45 @@ fun FrameSelectorScreen(
     val loading by viewModel.loading.collectAsStateWithLifecycle()
     val error by viewModel.error.collectAsStateWithLifecycle()
     val player by viewModel.player.collectAsStateWithLifecycle()
-    val displayState by viewModel.displayState.collectAsStateWithLifecycle()
+    val initialDisplay = remember(viewModel) { viewModel.displayState.value }
+    val displayMode by remember(viewModel) {
+        viewModel.displayState
+            .map {
+                SelectorDisplayMode(
+                    isPlaying = it.isPlaying,
+                    isSeeking = it.isSeeking,
+                    canMark = it.canMark,
+                    hasRenderedFrame = it.renderedIndex != null,
+                )
+            }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(
+        initialValue = SelectorDisplayMode(
+            isPlaying = initialDisplay.isPlaying,
+            isSeeking = initialDisplay.isSeeking,
+            canMark = initialDisplay.canMark,
+            hasRenderedFrame = initialDisplay.renderedIndex != null,
+        ),
+    )
+    val renderedIndexFlow = remember(viewModel) {
+        viewModel.displayState
+            .map { it.renderedIndex }
+            .distinctUntilChanged()
+    }
+    val playbackSpeed by viewModel.playbackSpeed.collectAsStateWithLifecycle()
     val trackingState by viewModel.trackingState.collectAsStateWithLifecycle()
     val plateDetectionState by viewModel.plateDetectionState.collectAsStateWithLifecycle()
     val exportState by viewModel.exportState.collectAsStateWithLifecycle()
     val androidContext = LocalContext.current
+    val resources = LocalResources.current
     val app = androidContext.applicationContext as OpenJumpApp
-    val activeAthletes by app.athleteRepository.active().collectAsStateWithLifecycle(initialValue = emptyList())
+    val activeAthletes by remember(app) { app.athleteRepository.active() }
+        .collectAsStateWithLifecycle(initialValue = emptyList())
     val roster by AppSession.testingParticipantIds.collectAsStateWithLifecycle()
     val shareTrajectoryTitle = stringResource(R.string.selector_share_trajectory)
-    val localizedEventLabels = EventType.entries.associateWith { stringResource(it.titleResource()) }
+    val localizedEventLabels = remember(resources) {
+        EventType.entries.associateWith { resources.getString(it.titleResource()) }
+    }
     val saveExportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("video/mp4"),
     ) { destination ->
@@ -217,7 +266,6 @@ fun FrameSelectorScreen(
 
     val index by AppSession.frameIndex.collectAsStateWithLifecycle()
     val videoUri by AppSession.videoUri.collectAsStateWithLifecycle()
-    val currentIdx by AppSession.currentFrameIndex.collectAsStateWithLifecycle()
     val draft by AppSession.draft.collectAsStateWithLifecycle()
     val bilateralSession by AppSession.bilateral.collectAsStateWithLifecycle()
     val encoderDraft by AppSession.encoderDraft.collectAsStateWithLifecycle()
@@ -235,6 +283,7 @@ fun FrameSelectorScreen(
         remainingVideoPreparationFeedbackDelayMs(recordedVideoStopElapsedMs, SystemClock.elapsedRealtime())
     }
     var firstPreparationComplete by remember(videoUri) { mutableStateOf(false) }
+
     LaunchedEffect(loading) {
         if (!loading) firstPreparationComplete = true
     }
@@ -291,10 +340,8 @@ fun FrameSelectorScreen(
     // and encoder reference): FULL_SENSOR while visible, PORTRAIT on dispose.
     // Manifest keeps portrait + configChanges, so rotation never recreates.
     val analysisActivityEntry = remember(androidContext) { androidContext.findAnalysisActivity() }
-    SideEffect {
-        analysisActivityEntry?.applyAnalysisOrientation(AnalysisOrientationPolicy.onEnter())
-    }
     DisposableEffect(analysisActivityEntry) {
+        analysisActivityEntry?.applyAnalysisOrientation(AnalysisOrientationPolicy.onEnter())
         onDispose {
             analysisActivityEntry?.applyAnalysisOrientation(AnalysisOrientationPolicy.onExit())
         }
@@ -308,7 +355,9 @@ fun FrameSelectorScreen(
         EncoderReferenceScreen(
             viewModel = viewModel,
             draft = requireNotNull(encoderDraft),
-            athleteName = activeAthletes.firstOrNull { it.id == encoderDraft?.athleteId }?.displayName,
+            athleteName = remember(activeAthletes, encoderDraft?.athleteId) {
+                activeAthletes.firstOrNull { it.id == encoderDraft?.athleteId }?.displayName
+            },
             onBack = onBack,
             preparingFirstRecording = preparingFirstRecording,
             preparationFeedbackDelayMs = preparationFeedbackDelayMs,
@@ -316,7 +365,7 @@ fun FrameSelectorScreen(
         return
     }
     val isHorizontal = draft?.protocolId == ProtocolId.HORIZONTAL
-    val pickerScope = rememberCoroutineScope()
+    val screenScope = rememberCoroutineScope()
     // Claim-once guard shared by encoder/jump/horizontal result navigation. The
     // synchronous check drops a repeated onCompute callback before recomposition
     // disables the button; the remember keys reset it for a new session and the
@@ -371,11 +420,11 @@ fun FrameSelectorScreen(
     val testingPickerVisible = roster.isNotEmpty() &&
         (draft?.testingSessionId != null || encoderDraft?.testingSessionId != null)
     val terminalErrorWithoutIndex = error != null && !hasVideoIndex && player == null
-    val athleteName = activeAthletes.firstOrNull {
-        it.id == (draft?.athleteId ?: encoderDraft?.athleteId)
-    }?.displayName
+    val targetAthleteId = draft?.athleteId ?: encoderDraft?.athleteId
+    val athleteName = remember(activeAthletes, targetAthleteId) {
+        activeAthletes.firstOrNull { it.id == targetAthleteId }?.displayName
+    }
     val isTemporalJump = draft != null && !isHorizontal && requiredEvents.isNotEmpty()
-    val renderedIdx = displayState.renderedIndex
     var videoViewport by remember { mutableStateOf(IntSize.Zero) }
     var scaleMode by remember(index) { mutableStateOf(VideoScaleMode.FIT) }
     var cropAlignment by remember(index) { mutableStateOf(CropAlignment.Centered) }
@@ -411,14 +460,36 @@ fun FrameSelectorScreen(
         plateDetectionState.phase !in setOf(PlateDetectionPhase.IDLE, PlateDetectionPhase.MANUAL, PlateDetectionPhase.DETECTED)
     val framingEnabled = !loading && !trackingState.isBusy &&
         !plateDetectionState.isBusy && !exportState.blocksViewer && !reviewActive
-    val navigationEnabled = player != null && renderedIdx != null && !trackingState.isBusy &&
+    val navigationEnabled = player != null && displayMode.hasRenderedFrame && !trackingState.isBusy &&
         !plateDetectionState.isBusy && !exportState.blocksViewer && !effectiveIsCropFraming && !reviewActive
-    val markingEnabled = displayState.canMark && !trackingState.isBusy &&
+    val markingEnabled = displayMode.canMark && !trackingState.isBusy &&
         !plateDetectionState.isBusy && !exportState.blocksViewer && !effectiveIsCropFraming
+    var editingEvent by remember(index, draft?.sessionKey, requiredEvents) { mutableStateOf<EventType?>(null) }
+    val editTarget = editingEvent
+    androidx.activity.compose.BackHandler(enabled = editTarget != null) { editingEvent = null }
+    val haptics = LocalHapticFeedback.current
+    var lastEdit by remember(index, draft?.sessionKey, requiredEvents) { mutableStateOf<JumpMarkEdit?>(null) }
+    val undoable = lastEdit?.takeIf { it.updated == draft }
+    val canEdit = navigationEnabled && editTarget == null && !resultNavigationInFlight
+    // Keep the edit state for the whole attempt. A local function reference can compare
+    // equal across recompositions while still capturing the disabled state from loading.
+    val beginEdit: (EventType) -> Unit = { type ->
+        if (canEdit && type in requiredEvents && draft?.events?.get(EventKey(type)) != null) {
+            viewModel.pausePlayback()
+            viewModel.jumpTo(type)
+            editingEvent = type
+        }
+    }
+    fun markEvent(type: EventType, original: EventMark? = null) {
+        if (resultNavigationInFlight || !viewModel.mark(type)) return
+        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        editingEvent = null
+        lastEdit = if (original == null) null else AppSession.draft.value?.let { JumpMarkEdit(it, original) }
+    }
     val markingAction = JumpMarkingActionPolicy.resolve(
         draft = draft,
         markingEnabled = markingEnabled,
-        isPlaying = displayState.isPlaying,
+        isPlaying = displayMode.isPlaying,
         isCropFraming = effectiveIsCropFraming,
     )
     // While result navigation is in flight the jump Compute button mirrors the
@@ -461,7 +532,7 @@ fun FrameSelectorScreen(
     val jumpFitZoomControlsEnabled = jumpFitZoomEligible && !loading && !trackingState.isBusy &&
         !plateDetectionState.isBusy && !exportState.blocksViewer &&
         player != null && hasVideoIndex && videoUri != null &&
-        coordinateMapper != null && displayState.canMark
+        coordinateMapper != null && (displayMode.canMark || (displayMode.isPlaying && displayMode.hasRenderedFrame))
     val jumpFitZoomGestureEnabled = jumpFitZoomControlsEnabled
     val basePlateMapper = remember(index, videoViewport) {
         val frameIndex = index
@@ -536,11 +607,6 @@ fun FrameSelectorScreen(
         mutableStateOf(false)
     }
     val lostFrameIdx = trackingState.lostFrameIndex
-    val canResumeAfterLossHere = resumeAfterLossActive &&
-        trackingState.canResumeAfterLoss &&
-        renderedIdx != null &&
-        lostFrameIdx != null &&
-        renderedIdx >= lostFrameIdx
     val encoderStepPresentation = encoderDraft?.let {
         encoderStepPresentationFor(
             hasCalibration = it.calibration != null,
@@ -549,32 +615,28 @@ fun FrameSelectorScreen(
             fontScale = LocalDensity.current.fontScale,
         )
     }
-    val currentTrackingResult = remember(trackingState.results, renderedIdx) {
-        renderedIdx?.let { visible ->
-            trackingState.results.asReversed().firstOrNull { it.frameIndex == visible }
-        }
-    }
-    val recentTrackingResults = remember(trackingState.results, renderedIdx) {
-        renderedIdx?.let { visible ->
-            trackingState.results.asReversed().asSequence()
-                .filter { it.frameIndex <= visible && it.result.sample.point != null }
-                .take(60)
-                .toList()
-                .asReversed()
-        }.orEmpty()
-    }
 
     // Durante el drag Media3 conserva el último seek solicitado; al soltar se
     // exige el target exacto final. Los marcadores siguen deshabilitados hasta
     // confirmar ese mismo frame.
     var dragIndex by remember { mutableStateOf<Int?>(null) }
-    val labelIndex = dragIndex ?: renderedIdx ?: currentIdx
-    val displayIndex = if (hasVideoIndex) labelIndex + 1 else 0 // base 1
     val timelineMapper = remember(index) { index?.let { PtsTimelineMapper(it.frameTimesUs) } }
     val markerColor = MaterialTheme.colorScheme.primary
-    val timelineMarkers = remember(draft?.events, draft?.markMovementStart, markerColor, localizedEventLabels) {
-        visibleTimelineMarks(draft)
-            .map { mark -> TimelineMarker(mark.ptsUs, localizedEventLabels.getValue(mark.key.type), markerColor) }
+    val visibleMarks = remember(draft) { visibleTimelineMarks(draft) }
+    val editColor = MaterialTheme.colorScheme.tertiary
+    val timelineMarkers = remember(visibleMarks, editTarget, markerColor, editColor, localizedEventLabels) {
+        visibleMarks.map { mark ->
+            val type = mark.key.type
+            TimelineMarker(mark.ptsUs, localizedEventLabels.getValue(type), if (type == editTarget) editColor else markerColor)
+        }
+    }
+    val dockTimelineMarkers = remember(visibleMarks, editTarget, localizedEventLabels) {
+        val dockMarked = Color(0xFF71ECCC)
+        val dockEditing = Color(0xFFFFD277)
+        visibleMarks.map { mark ->
+            val type = mark.key.type
+            TimelineMarker(mark.ptsUs, localizedEventLabels.getValue(type), if (type == editTarget) dockEditing else dockMarked)
+        }
     }
     val presentationAspectRatio = remember(index) {
         index?.takeIf { it.width > 0 && it.height > 0 }?.let { frameIndex ->
@@ -681,6 +743,7 @@ fun FrameSelectorScreen(
     // the ViewModel + rememberSaveable with configChanges (no recreation).
     // Landscape video is fit-within via plain aspectRatio in the bounded pane;
     // FIT/CROP mapping from the existing videoViewport stays untouched.
+    val immersiveJumpHeader = isTemporalJump || isEncoder
     val analysisHeaderPane: @Composable () -> Unit = {
             if (testingPickerVisible) {
                 QuickAthletePicker(
@@ -690,7 +753,7 @@ fun FrameSelectorScreen(
                     enabled = true,
                     singleLine = true,
                     onAthleteSelected = { athleteId ->
-                        pickerScope.launch {
+                        screenScope.launch {
                             val testingId = draft?.testingSessionId ?: encoderDraft?.testingSessionId
                             if (testingId != null && app.testingRepository.setCurrentAthlete(testingId, athleteId)) {
                                 AppSession.reassignActiveAthlete(
@@ -700,12 +763,19 @@ fun FrameSelectorScreen(
                             }
                         }
                     },
-                    modifier = Modifier.fillMaxWidth().padding(bottom = Spacing.xs),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = if (immersiveJumpHeader) Spacing.xs else 0.dp, bottom = Spacing.xs),
                 )
             }
             bilateralSession?.let { session ->
                 val currentSide = session.currentSide
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = if (immersiveJumpHeader && !testingPickerVisible) Spacing.xs else 0.dp),
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                ) {
                     MeasurementSide.entries.forEach { side ->
                         val count = session.completedCount(side)
                         val sideName = stringResource(if (side == MeasurementSide.LEFT) R.string.protocol_side_left else R.string.protocol_side_right)
@@ -730,6 +800,11 @@ fun FrameSelectorScreen(
                 Spacer(Modifier.height(Spacing.xs))
             }
             if (draft != null && encoderDraft == null) {
+                if (immersiveJumpHeader && !testingPickerVisible && bilateralSession == null &&
+                    (shownRecords.isNotEmpty() || feedbackText != null)
+                ) {
+                    Spacer(Modifier.height(Spacing.xs))
+                }
                 shownRecords.forEach { record ->
                     PersonalRecordFeedbackBanner(record)
                     Spacer(Modifier.height(Spacing.xs))
@@ -801,23 +876,26 @@ fun FrameSelectorScreen(
                                     )
                                 }
                             }
-                            TrackingOverlay(
+                            SelectorTrackingOverlayHost(
+                                renderedIndexFlow = renderedIndexFlow,
+                                initialRenderedIndex = remember(viewModel) { viewModel.currentRenderedIndex() },
+                                results = trackingState.results,
                                 mapper = mapper,
-                                current = currentTrackingResult,
-                                recent = recentTrackingResults,
                                 trackingPhase = trackingState.phase,
                                 plateDetection = plateDetectionState.detection.takeUnless { reviewActive },
-                                selectionEnabled = markingEnabled && navigationEnabled &&
-                                    (canResumeAfterLossHere ||
-                                        (!reviewActive && !reviewPolicy.visible && (assistedPlateTap || manualTargetTap))),
-                                onTargetSelected = when {
-                                    canResumeAfterLossHere -> { point ->
-                                        resumeAfterLossActive = false
-                                        viewModel.resumeTrackingAfterLoss(point)
-                                    }
-                                    assistedPlateTap -> viewModel::detectPlateNear
-                                    else -> viewModel::selectTrackingTarget
-                                },
+                                canResumeAfterLoss = trackingState.canResumeAfterLoss,
+                                resumeAfterLossActive = resumeAfterLossActive,
+                                lostFrameIndex = lostFrameIdx,
+                                markingEnabled = markingEnabled,
+                                navigationEnabled = navigationEnabled,
+                                reviewActive = reviewActive,
+                                reviewVisible = reviewPolicy.visible,
+                                assistedPlateTap = assistedPlateTap,
+                                manualTargetTap = manualTargetTap,
+                                onConsumeResumeAfterLoss = { resumeAfterLossActive = false },
+                                onResumeTrackingAfterLoss = viewModel::resumeTrackingAfterLoss,
+                                onDetectPlateNear = viewModel::detectPlateNear,
+                                onSelectTrackingTarget = viewModel::selectTrackingTarget,
                                 modifier = Modifier.fillMaxSize(),
                                 trackedPerspective = if (trackingState.targetsPlate) encoderDraft?.calibration?.perspective else null,
                             )
@@ -901,23 +979,26 @@ fun FrameSelectorScreen(
                             )
                         }
                     }
-                    TrackingOverlay(
+                    SelectorTrackingOverlayHost(
+                        renderedIndexFlow = renderedIndexFlow,
+                        initialRenderedIndex = remember(viewModel) { viewModel.currentRenderedIndex() },
+                        results = trackingState.results,
                         mapper = mapper,
-                        current = currentTrackingResult,
-                        recent = recentTrackingResults,
                         trackingPhase = trackingState.phase,
                         plateDetection = plateDetectionState.detection.takeUnless { reviewActive },
-                        selectionEnabled = markingEnabled && navigationEnabled &&
-                            (canResumeAfterLossHere ||
-                                (!reviewActive && !reviewPolicy.visible && (assistedPlateTap || manualTargetTap))),
-                        onTargetSelected = when {
-                            canResumeAfterLossHere -> { point ->
-                                resumeAfterLossActive = false
-                                viewModel.resumeTrackingAfterLoss(point)
-                            }
-                            assistedPlateTap -> viewModel::detectPlateNear
-                            else -> viewModel::selectTrackingTarget
-                        },
+                        canResumeAfterLoss = trackingState.canResumeAfterLoss,
+                        resumeAfterLossActive = resumeAfterLossActive,
+                        lostFrameIndex = lostFrameIdx,
+                        markingEnabled = markingEnabled,
+                        navigationEnabled = navigationEnabled,
+                        reviewActive = reviewActive,
+                        reviewVisible = reviewPolicy.visible,
+                        assistedPlateTap = assistedPlateTap,
+                        manualTargetTap = manualTargetTap,
+                        onConsumeResumeAfterLoss = { resumeAfterLossActive = false },
+                        onResumeTrackingAfterLoss = viewModel::resumeTrackingAfterLoss,
+                        onDetectPlateNear = viewModel::detectPlateNear,
+                        onSelectTrackingTarget = viewModel::selectTrackingTarget,
                         modifier = Modifier.fillMaxSize(),
                         trackedPerspective = if (trackingState.targetsPlate) encoderDraft?.calibration?.perspective else null,
                     )
@@ -1002,8 +1083,10 @@ fun FrameSelectorScreen(
             VideoPreparationOverlay(active = preparingFirstRecording, delayMillis = preparationFeedbackDelayMs)
             // Keep the in-video seek indicator unobstructed while its frame is pending.
             if (jumpFitZoomEligible && hasVideoIndex && videoUri != null &&
-                !terminalErrorWithoutIndex && !(displayState.isSeeking && renderedIdx != null)
+                !terminalErrorWithoutIndex && !(displayMode.isSeeking && !displayMode.isPlaying && displayMode.hasRenderedFrame)
             ) {
+                val videoWidthDp = with(LocalDensity.current) { videoViewport.width.toDp() }
+                val useVerticalZoom = videoWidthDp > 0.dp && videoWidthDp < 320.dp
                 AngleSourceZoomControls(
                     zoom = jumpFitZoomState.zoom,
                     enabled = jumpFitZoomControlsEnabled,
@@ -1012,6 +1095,7 @@ fun FrameSelectorScreen(
                     onZoomOut = { stepJumpFitZoom(-JUMP_FIT_ZOOM_STEP) },
                     onZoomIn = { stepJumpFitZoom(JUMP_FIT_ZOOM_STEP) },
                     onReset = { jumpFitZoomState = CropViewportState() },
+                    vertical = useVerticalZoom,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(Spacing.sm)
@@ -1120,47 +1204,108 @@ fun FrameSelectorScreen(
                     )
                 }
             }
-            if (displayState.isSeeking && renderedIdx != null) {
-                Text(
-                    stringResource(R.string.selector_seeking_frame, currentIdx + 1),
+            if (displayMode.isSeeking && displayMode.hasRenderedFrame) {
+                SelectorSeekingBadgeHost(
+                    currentIndexFlow = AppSession.currentFrameIndex,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(8.dp)
-                        .background(Color.Black.copy(alpha = 0.65f))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    color = Color.White,
-                    style = MaterialTheme.typography.bodySmall,
+                        .padding(8.dp),
                 )
             }
-            if (hasVideoIndex && !isCropFraming) {
-                // Frame + PTS time only: the effective PTS rate lives in the TopAppBar info action.
-                val frameLabel = when {
-                    dragIndex != null -> stringResource(R.string.selector_target_frame, displayIndex, frameCount)
-                    displayState.isPlaying -> stringResource(R.string.selector_playing_frame, displayIndex, frameCount)
-                    displayState.isSeeking -> stringResource(R.string.selector_visible_frame, displayIndex, frameCount)
-                    else -> stringResource(R.string.selector_frame, displayIndex, frameCount)
-                }
-                VideoInfoChip(
-                    text = if (showFloatingTransport) {
-                        timeLabel(displayIndex - 1)
-                    } else {
-                        "$frameLabel · ${timeLabel(displayIndex - 1)}"
-                    },
+            if (hasVideoIndex && !isCropFraming && !(showFloatingTransport && isTemporalJump && requiredEvents.isNotEmpty())) {
+                SelectorFrameReadoutChipHost(
+                    renderedIndexFlow = renderedIndexFlow,
+                    initialRenderedIndex = remember(viewModel) { viewModel.currentRenderedIndex() },
+                    currentIndexFlow = AppSession.currentFrameIndex,
+                    dragIndex = dragIndex,
+                    isPlaying = displayMode.isPlaying,
+                    isSeeking = displayMode.isSeeking,
+                    frameCount = frameCount,
+                    showFloatingTransport = showFloatingTransport,
+                    timeLabel = ::timeLabel,
                     modifier = Modifier
                         .align(if (showFloatingTransport) Alignment.TopStart else Alignment.BottomStart)
                         .padding(8.dp)
                         .zIndex(2f),
                 )
             }
+            val showTopStartSpeedDial = showFloatingTransport && hasVideoIndex &&
+                !isCropFraming && !terminalErrorWithoutIndex && !isEncoder
+            val showImmersiveProgressPill = immersiveJumpHeader &&
+                !(displayMode.isSeeking && displayMode.hasRenderedFrame) &&
+                seriesPresentation.showProgress
+            if (immersiveJumpHeader || showTopStartSpeedDial) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(Spacing.sm)
+                        .zIndex(3f),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (immersiveJumpHeader) {
+                            ImmersiveBackButton(
+                                onClick = { if (editingEvent != null) editingEvent = null else navigateBack() },
+                            )
+                        }
+                        if (isEncoder && encoderStepPresentation != null) {
+                            Surface(
+                                shape = CircleShape,
+                                color = Color(0xFF141916).copy(alpha = 0.78f),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.20f)),
+                            ) {
+                                Text(
+                                    text = "${encoderStepPresentation.step.number}/$ENCODER_STEP_COUNT",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                        if (showTopStartSpeedDial) {
+                            FloatingPlaybackSpeedDial(
+                                speed = playbackSpeed,
+                                enabled = navigationEnabled,
+                                onSelectSpeed = viewModel::setPlaybackSpeed,
+                            )
+                        }
+                    }
+                    if (showImmersiveProgressPill) {
+                        val contextLabel = seriesPresentation.progressTextOverride
+                            ?: seriesPresentation.progressResource?.let { res ->
+                                stringResource(res, *seriesPresentation.progressArgs.toTypedArray())
+                            }
+                        if (contextLabel != null) {
+                            Surface(
+                                shape = CircleShape,
+                                color = Color(0xFF141916).copy(alpha = 0.78f),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.20f)),
+                            ) {
+                                Text(
+                                    text = contextLabel,
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             if (showFloatingTransport && hasVideoIndex && !isCropFraming && !terminalErrorWithoutIndex) {
                 FloatingVideoTransportOverlay(
-                    isPlaying = displayState.isPlaying,
+                    isPlaying = displayMode.isPlaying,
                     enabled = navigationEnabled,
                     onPreviousFrame = { viewModel.stepFrames(-1) },
                     onTogglePlayback = viewModel::togglePlayback,
                     onNextFrame = { viewModel.stepFrames(1) },
                     fps = videoFps,
                     onStepFrames = viewModel::stepFrames,
+                    jumpPrecision = !isEncoder,
                     containerTag = "jump-floating-transport",
                     playTag = "jump-floating-play",
                     modifier = Modifier
@@ -1172,10 +1317,10 @@ fun FrameSelectorScreen(
 
         }
     }
-    val analysisControlsPane: @Composable (Boolean) -> Unit = { showFloatingTransport ->
+    val analysisControlsPane: @Composable (Boolean, Boolean) -> Unit = { showFloatingTransport, timelineInVideoDock ->
         // Source metadata lives in the TopAppBar `ℹ` action for jumps; keep the legacy row only
         // for non-jump fallback flows that do not render the TopAppBar info icon.
-        if (hasVideoIndex && videoUri != null && !isTemporalJump && !isHorizontal) {
+        if (hasVideoIndex && videoUri != null && !immersiveJumpHeader && !isHorizontal) {
             Spacer(Modifier.height(Spacing.xs))
             VideoSourceInfoRow(
                 videoUri = videoUri?.toString(),
@@ -1216,17 +1361,25 @@ fun FrameSelectorScreen(
 
         if (!terminalErrorWithoutIndex) {
             // ── Timeline temporal por PTS ───────────────────────────────────────
-            if (frameCount > 1 && timelineMapper != null) {
-                SportsTimeline(
+            if (!timelineInVideoDock && frameCount > 1 && timelineMapper != null) {
+                SelectorTimelineHost(
                     mapper = timelineMapper,
-                    selectedIndex = labelIndex,
-                    selectedTimeLabel = timeLabel(labelIndex),
+                    renderedIndexFlow = renderedIndexFlow,
+                    initialRenderedIndex = remember(viewModel) { viewModel.currentRenderedIndex() },
+                    currentIndexFlow = AppSession.currentFrameIndex,
+                    dragIndex = dragIndex,
+                    timeLabel = ::timeLabel,
                     enabled = navigationEnabled,
                     markers = timelineMarkers,
+                    onMarkerTap = if (isTemporalJump && canEdit) {
+                        { position -> beginEdit(visibleMarks[position].key.type) }
+                    } else null,
                     onPreviewFrame = { dragIndex = it },
                     onScrubStart = viewModel::beginScrubbing,
                     onScrubToFrame = viewModel::scrubToFrame,
                     onScrubEnd = viewModel::endScrubbing,
+                    showDragTooltip = showFloatingTransport && isTemporalJump,
+                    darkSurface = false,
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -1235,17 +1388,20 @@ fun FrameSelectorScreen(
                 Spacer(Modifier.height(Spacing.xs))
 
                 VideoTransportControls(
-                    isPlaying = displayState.isPlaying,
+                    isPlaying = displayMode.isPlaying,
                     enabled = navigationEnabled,
                     onPreviousFrame = { viewModel.stepFrames(-1) },
                     onTogglePlayback = viewModel::togglePlayback,
                     onNextFrame = { viewModel.stepFrames(1) },
                     fps = videoFps,
                     onStepFrames = viewModel::stepFrames,
+                    jumpPrecision = !isEncoder,
+                    playbackSpeed = if (!isEncoder) playbackSpeed else null,
+                    onCyclePlaybackSpeed = if (!isEncoder) viewModel::cyclePlaybackSpeed else null,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(Spacing.sm))
-            } else if (hasVideoIndex) {
+            } else if (hasVideoIndex && !timelineInVideoDock) {
                 Spacer(Modifier.height(Spacing.xs))
             }
 
@@ -1256,10 +1412,21 @@ fun FrameSelectorScreen(
                     events = draft?.events.orEmpty(),
                     completedEvents = completedEvents,
                     labels = localizedEventLabels,
-                    canJump = navigationEnabled,
-                    canReplace = markingEnabled,
-                    onJump = viewModel::jumpTo,
-                    onReplace = viewModel::mark,
+                    editing = editTarget,
+                    canEdit = canEdit,
+                    onEdit = beginEdit,
+                    lastEdited = undoable?.original?.key?.type,
+                    showHeader = !(showFloatingTransport && isTemporalJump),
+                    frameReadout = null,
+                    onUndo = {
+                        if (undoable != null && editingEvent == null && !resultNavigationInFlight &&
+                            AppSession.undoMark(undoable.updated, undoable.original)
+                        ) {
+                            lastEdit = null
+                            viewModel.pausePlayback()
+                            viewModel.jumpTo(undoable.original.key.type)
+                        }
+                    },
                 )
             }
 
@@ -1268,13 +1435,13 @@ fun FrameSelectorScreen(
             }
 
             when {
-            isEncoder && encoderDraft != null -> EncoderControls(
+            isEncoder && encoderDraft != null -> SelectorEncoderControlsHost(
                 draft = requireNotNull(encoderDraft),
                 index = index,
-                renderedFrameIndex = renderedIdx,
+                renderedIndexFlow = renderedIndexFlow,
+                initialRenderedIndex = remember(viewModel) { viewModel.currentRenderedIndex() },
                 state = trackingState,
                 plateState = plateDetectionState,
-                current = currentTrackingResult,
                 onStart = viewModel::startTracking,
                 onSetEndFrame = viewModel::setTrackingEndFrame,
                 onClearEndFrame = viewModel::clearTrackingEndFrame,
@@ -1306,7 +1473,7 @@ fun FrameSelectorScreen(
                 onExport = viewModel::exportTrajectoryVideo,
                 onCancelExport = viewModel::cancelTrajectoryExport,
                 onSaveExport = {
-                    val suggestedName = exportState.file?.name ?: androidContext.getString(R.string.selector_export_filename)
+                    val suggestedName = exportState.file?.name ?: resources.getString(R.string.selector_export_filename)
                     saveExportLauncher.launch(suggestedName)
                 },
                 onShareExport = {
@@ -1363,73 +1530,77 @@ fun FrameSelectorScreen(
             }
             }
 
-            Spacer(Modifier.height(Spacing.md))
+            if (!(showFloatingTransport && isTemporalJump)) {
+                Spacer(Modifier.height(Spacing.md))
+            }
         }
     }
 
     Scaffold(
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            OpenJumpTopAppBar(
-                title = screenTitle,
-                subtitle = screenSubtitle,
-                onNavigationClick = navigateBack,
-                navigationContentDescription = stringResource(R.string.common_back),
-                actions = {
-                    when {
-                        encoderStepPresentation != null -> {
-                            val step = encoderStepPresentation.step
-                            val label = stringResource(
-                                when (step) {
-                                    EncoderProgressStep.CALIBRATE -> R.string.selector_encoder_progress_calibrate
-                                    EncoderProgressStep.TRACK -> R.string.selector_encoder_progress_track
-                                    EncoderProgressStep.REVIEW -> R.string.selector_encoder_progress_review
-                                },
-                            )
-                            val progressText = if (encoderStepPresentation.compact) {
-                                stringResource(
-                                    R.string.selector_encoder_progress_compact,
-                                    step.number,
-                                    ENCODER_STEP_COUNT,
+            if (!immersiveJumpHeader) {
+                OpenJumpTopAppBar(
+                    title = screenTitle,
+                    subtitle = screenSubtitle,
+                    onNavigationClick = { if (editingEvent != null) editingEvent = null else navigateBack() },
+                    navigationContentDescription = stringResource(R.string.common_back),
+                    actions = {
+                        when {
+                            encoderStepPresentation != null -> {
+                                val step = encoderStepPresentation.step
+                                val label = stringResource(
+                                    when (step) {
+                                        EncoderProgressStep.CALIBRATE -> R.string.selector_encoder_progress_calibrate
+                                        EncoderProgressStep.TRACK -> R.string.selector_encoder_progress_track
+                                        EncoderProgressStep.REVIEW -> R.string.selector_encoder_progress_review
+                                    },
                                 )
-                            } else {
-                                stringResource(
-                                    R.string.selector_encoder_progress,
+                                val progressText = if (encoderStepPresentation.compact) {
+                                    stringResource(
+                                        R.string.selector_encoder_progress_compact,
+                                        step.number,
+                                        ENCODER_STEP_COUNT,
+                                    )
+                                } else {
+                                    stringResource(
+                                        R.string.selector_encoder_progress,
+                                        step.number,
+                                        ENCODER_STEP_COUNT,
+                                        label,
+                                    )
+                                }
+                                val progressDescription = stringResource(
+                                    R.string.selector_encoder_progress_accessibility,
                                     step.number,
                                     ENCODER_STEP_COUNT,
                                     label,
                                 )
-                            }
-                            val progressDescription = stringResource(
-                                R.string.selector_encoder_progress_accessibility,
-                                step.number,
-                                ENCODER_STEP_COUNT,
-                                label,
-                            )
-                            Text(
-                                progressText,
-                                modifier = Modifier
-                                    .padding(end = Spacing.sm)
-                                    .semantics {
-                                        contentDescription = progressDescription
-                                        liveRegion = LiveRegionMode.Polite
-                                    },
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                style = MaterialTheme.typography.labelMedium,
-                            )
-                        }
-
-                        isTemporalJump || isHorizontal -> {
-                            if (hasVideoIndex && videoUri != null) {
-                                VideoSourceInfoAction(
-                                    videoUri = videoUri?.toString(),
-                                    index = index,
+                                Text(
+                                    progressText,
+                                    modifier = Modifier
+                                        .padding(end = Spacing.sm)
+                                        .semantics {
+                                            contentDescription = progressDescription
+                                            liveRegion = LiveRegionMode.Polite
+                                        },
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.labelMedium,
                                 )
                             }
+
+                            isHorizontal -> {
+                                if (hasVideoIndex && videoUri != null) {
+                                    VideoSourceInfoAction(
+                                        videoUri = videoUri?.toString(),
+                                        index = index,
+                                    )
+                                }
+                            }
                         }
-                    }
-                },
-            )
+                    },
+                )
+            }
         },
         bottomBar = {
             if (isEncoder && reviewPolicy.visible) {
@@ -1475,6 +1646,23 @@ fun FrameSelectorScreen(
                         }
                     }
                 }
+            } else if (!terminalErrorWithoutIndex && editTarget != null) {
+                val original = draft?.events?.get(EventKey(editTarget))
+                if (original != null) {
+                    SelectorEventEditBarHost(
+                        label = localizedEventLabels.getValue(editTarget),
+                        original = original,
+                        index = index,
+                        renderedIndexFlow = renderedIndexFlow,
+                        initialRenderedIndex = remember(viewModel) { viewModel.currentRenderedIndex() },
+                        currentIndexFlow = AppSession.currentFrameIndex,
+                        dragIndex = dragIndex,
+                        markingEnabled = markingEnabled,
+                        isPlaying = displayMode.isPlaying,
+                        onSave = { markEvent(editTarget, original) },
+                        onCancel = { editingEvent = null },
+                    )
+                }
             } else if (!terminalErrorWithoutIndex) {
                 val unitProfile = LocalUnitSystem.current
                 val locale = currentAppLocale()
@@ -1484,9 +1672,10 @@ fun FrameSelectorScreen(
                 JumpMarkingActionBar(
                     action = effectiveMarkingAction,
                     seriesPresentation = seriesPresentation,
-                    onMark = viewModel::mark,
+                    onMark = { markEvent(it) },
                     onCompute = {
                         if (!resultNavigationInFlight) {
+                            lastEdit = null
                             resultNavigationInFlight = true
                             viewModel.pausePlayback()
                             onCompute()
@@ -1503,10 +1692,51 @@ fun FrameSelectorScreen(
         // orientation). AnalysisPaneLayout holds the exact production
         // portrait/landscape branches; slots stay fresh lambdas above.
         BoxWithConstraints(
-            modifier = Modifier.fillMaxSize().padding(contentPadding),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(contentPadding)
+                .then(if (immersiveJumpHeader) Modifier.statusBarsPadding() else Modifier),
         ) {
             val layoutMode = AnalysisLayout.forDimensions(maxWidth.value, maxHeight.value)
-            val fixedPortraitJump = layoutMode == AnalysisLayoutMode.PORTRAIT && (isTemporalJump || isHorizontal)
+            val showFloatingJumpControls = layoutMode == AnalysisLayoutMode.PORTRAIT && (isTemporalJump || isHorizontal)
+            val fixedPortraitJump = layoutMode == AnalysisLayoutMode.PORTRAIT && isTemporalJump
+            val dockContent: (@Composable () -> Unit)? = if (fixedPortraitJump &&
+                !terminalErrorWithoutIndex && frameCount > 1 && timelineMapper != null
+            ) {
+                {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF101311)),
+                    ) {
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                        SelectorTimelineHost(
+                            mapper = timelineMapper,
+                            renderedIndexFlow = renderedIndexFlow,
+                            initialRenderedIndex = remember(viewModel) { viewModel.currentRenderedIndex() },
+                            currentIndexFlow = AppSession.currentFrameIndex,
+                            dragIndex = dragIndex,
+                            timeLabel = ::timeLabel,
+                            enabled = navigationEnabled,
+                            markers = dockTimelineMarkers,
+                            onMarkerTap = if (canEdit) {
+                                { position -> beginEdit(visibleMarks[position].key.type) }
+                            } else null,
+                            onPreviewFrame = { dragIndex = it },
+                            onScrubStart = viewModel::beginScrubbing,
+                            onScrubToFrame = viewModel::scrubToFrame,
+                            onScrubEnd = viewModel::endScrubbing,
+                            showDragTooltip = true,
+                            darkSurface = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = Spacing.sm),
+                        )
+                    }
+                }
+            } else {
+                null
+            }
             AnalysisPaneLayout(
                 mode = layoutMode,
                 aspectRatio = presentationAspectRatio,
@@ -1514,12 +1744,329 @@ fun FrameSelectorScreen(
                 landscapeControlsScrollState = landscapeControlsScrollState,
                 controlsScrollEnabled = !effectiveIsCropFraming,
                 header = analysisHeaderPane,
-                video = { paneModifier -> analysisVideoPane(paneModifier, fixedPortraitJump) },
-                controls = { analysisControlsPane(fixedPortraitJump) },
+                video = { paneModifier -> analysisVideoPane(paneModifier, showFloatingJumpControls) },
+                controls = { analysisControlsPane(showFloatingJumpControls, fixedPortraitJump) },
                 fixedPortraitVideo = fixedPortraitJump,
+                videoDock = dockContent,
             )
         }
     }
+
+}
+
+internal fun findTrackingAtFrame(
+    results: List<TrackingFrameResult>,
+    frameIndex: Int?,
+): TrackingFrameResult? {
+    if (frameIndex == null || results.isEmpty()) return null
+    var low = 0
+    var high = results.lastIndex
+    var answer = -1
+    while (low <= high) {
+        val mid = (low + high).ushr(1)
+        if (results[mid].frameIndex <= frameIndex) {
+            answer = mid
+            low = mid + 1
+        } else {
+            high = mid - 1
+        }
+    }
+    return if (answer >= 0 && results[answer].frameIndex == frameIndex) results[answer] else null
+}
+
+internal fun recentTrackingUpToFrame(
+    results: List<TrackingFrameResult>,
+    frameIndex: Int?,
+    maxCount: Int = 60,
+): List<TrackingFrameResult> {
+    if (frameIndex == null || results.isEmpty() || maxCount <= 0) return emptyList()
+    var low = 0
+    var high = results.lastIndex
+    var upper = -1
+    while (low <= high) {
+        val mid = (low + high).ushr(1)
+        if (results[mid].frameIndex <= frameIndex) {
+            upper = mid
+            low = mid + 1
+        } else {
+            high = mid - 1
+        }
+    }
+    if (upper < 0) return emptyList()
+    val collected = ArrayList<TrackingFrameResult>(minOf(maxCount, upper + 1))
+    for (i in upper downTo 0) {
+        val item = results[i]
+        if (item.result.sample.point != null) {
+            collected.add(item)
+            if (collected.size >= maxCount) break
+        }
+    }
+    if (collected.isEmpty()) return emptyList()
+    collected.reverse()
+    return collected
+}
+
+@Composable
+private fun SelectorSeekingBadgeHost(
+    currentIndexFlow: StateFlow<Int>,
+    modifier: Modifier = Modifier,
+) {
+    val currentIdx by currentIndexFlow.collectAsStateWithLifecycle()
+    Text(
+        stringResource(R.string.selector_seeking_frame, currentIdx + 1),
+        modifier = modifier
+            .background(Color.Black.copy(alpha = 0.65f))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        color = Color.White,
+        style = MaterialTheme.typography.bodySmall,
+    )
+}
+
+@Composable
+private fun SelectorFrameReadoutChipHost(
+    renderedIndexFlow: Flow<Int?>,
+    initialRenderedIndex: Int?,
+    currentIndexFlow: StateFlow<Int>,
+    dragIndex: Int?,
+    isPlaying: Boolean,
+    isSeeking: Boolean,
+    frameCount: Int,
+    showFloatingTransport: Boolean,
+    timeLabel: (Int) -> String,
+    modifier: Modifier = Modifier,
+) {
+    val renderedIdx by renderedIndexFlow.collectAsStateWithLifecycle(initialValue = initialRenderedIndex)
+    val currentIdx by currentIndexFlow.collectAsStateWithLifecycle()
+    val labelIndex = dragIndex ?: renderedIdx ?: currentIdx
+    val displayIndex = if (frameCount > 0) labelIndex + 1 else 0
+    val frameLabel = when {
+        dragIndex != null -> stringResource(R.string.selector_target_frame, displayIndex, frameCount)
+        isPlaying -> stringResource(R.string.selector_playing_frame, displayIndex, frameCount)
+        isSeeking -> stringResource(R.string.selector_visible_frame, displayIndex, frameCount)
+        else -> stringResource(R.string.selector_frame, displayIndex, frameCount)
+    }
+    VideoInfoChip(
+        text = if (showFloatingTransport) {
+            "F$displayIndex · ${timeLabel(displayIndex - 1)}"
+        } else {
+            "$frameLabel · ${timeLabel(displayIndex - 1)}"
+        },
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun SelectorTimelineHost(
+    mapper: PtsTimelineMapper,
+    renderedIndexFlow: Flow<Int?>,
+    initialRenderedIndex: Int?,
+    currentIndexFlow: StateFlow<Int>,
+    dragIndex: Int?,
+    timeLabel: (Int) -> String,
+    enabled: Boolean,
+    markers: List<TimelineMarker>,
+    onMarkerTap: ((Int) -> Unit)?,
+    onPreviewFrame: (Int?) -> Unit,
+    onScrubStart: () -> Unit,
+    onScrubToFrame: (Int) -> Unit,
+    onScrubEnd: () -> Unit,
+    showDragTooltip: Boolean,
+    darkSurface: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val renderedIdx by renderedIndexFlow.collectAsStateWithLifecycle(initialValue = initialRenderedIndex)
+    val currentIdx by currentIndexFlow.collectAsStateWithLifecycle()
+    val labelIndex = dragIndex ?: renderedIdx ?: currentIdx
+    SportsTimeline(
+        mapper = mapper,
+        selectedIndex = labelIndex,
+        selectedTimeLabel = timeLabel(labelIndex),
+        enabled = enabled,
+        markers = markers,
+        onMarkerTap = onMarkerTap,
+        onPreviewFrame = onPreviewFrame,
+        onScrubStart = onScrubStart,
+        onScrubToFrame = onScrubToFrame,
+        onScrubEnd = onScrubEnd,
+        showDragTooltip = showDragTooltip,
+        darkSurface = darkSurface,
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun SelectorEventEditBarHost(
+    label: String,
+    original: EventMark,
+    index: VideoFrameIndex?,
+    renderedIndexFlow: Flow<Int?>,
+    initialRenderedIndex: Int?,
+    currentIndexFlow: StateFlow<Int>,
+    dragIndex: Int?,
+    markingEnabled: Boolean,
+    isPlaying: Boolean,
+    onSave: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val renderedIdx by renderedIndexFlow.collectAsStateWithLifecycle(initialValue = initialRenderedIndex)
+    val currentIdx by currentIndexFlow.collectAsStateWithLifecycle()
+    val labelIndex = dragIndex ?: renderedIdx ?: currentIdx
+    EventEditBar(
+        label = label,
+        originalUs = original.ptsUs,
+        selectedUs = index?.takeIf { labelIndex in 0 until it.frameCount }?.timeOf(labelIndex),
+        canSave = markingEnabled && !isPlaying && renderedIdx == currentIdx &&
+            currentIdx != original.frameIndex && dragIndex == null,
+        onSave = onSave,
+        onCancel = onCancel,
+    )
+}
+
+@Composable
+private fun SelectorTrackingOverlayHost(
+    renderedIndexFlow: Flow<Int?>,
+    initialRenderedIndex: Int?,
+    results: List<TrackingFrameResult>,
+    mapper: VideoCoordinateMapper,
+    trackingPhase: TrackingPhase,
+    plateDetection: com.openjump.app.encoder.PlateDetection?,
+    canResumeAfterLoss: Boolean,
+    resumeAfterLossActive: Boolean,
+    lostFrameIndex: Int?,
+    markingEnabled: Boolean,
+    navigationEnabled: Boolean,
+    reviewActive: Boolean,
+    reviewVisible: Boolean,
+    assistedPlateTap: Boolean,
+    manualTargetTap: Boolean,
+    onConsumeResumeAfterLoss: () -> Unit,
+    onResumeTrackingAfterLoss: (ImagePoint) -> Unit,
+    onDetectPlateNear: (ImagePoint) -> Unit,
+    onSelectTrackingTarget: (ImagePoint) -> Unit,
+    modifier: Modifier = Modifier,
+    trackedPerspective: com.openjump.app.measurement.PlanePerspectiveModel? = null,
+) {
+    val renderedIdx by renderedIndexFlow.collectAsStateWithLifecycle(initialValue = initialRenderedIndex)
+    val currentTrackingResult = remember(results, renderedIdx) {
+        findTrackingAtFrame(results, renderedIdx)
+    }
+    val recentTrackingResults = remember(results, renderedIdx) {
+        recentTrackingUpToFrame(results, renderedIdx)
+    }
+    val visibleFrame = renderedIdx
+    val canResumeAfterLossHere = resumeAfterLossActive &&
+        canResumeAfterLoss &&
+        visibleFrame != null &&
+        lostFrameIndex != null &&
+        visibleFrame >= lostFrameIndex
+    TrackingOverlay(
+        mapper = mapper,
+        current = currentTrackingResult,
+        recent = recentTrackingResults,
+        trackingPhase = trackingPhase,
+        showStatusLabel = !reviewVisible,
+        plateDetection = plateDetection,
+        selectionEnabled = markingEnabled && navigationEnabled &&
+            (canResumeAfterLossHere ||
+                (!reviewActive && !reviewVisible && (assistedPlateTap || manualTargetTap))),
+        onTargetSelected = when {
+            canResumeAfterLossHere -> { point ->
+                onConsumeResumeAfterLoss()
+                onResumeTrackingAfterLoss(point)
+            }
+            assistedPlateTap -> onDetectPlateNear
+            else -> onSelectTrackingTarget
+        },
+        modifier = modifier,
+        trackedPerspective = trackedPerspective,
+    )
+}
+
+@Composable
+private fun SelectorEncoderControlsHost(
+    draft: EncoderDraft,
+    index: VideoFrameIndex?,
+    renderedIndexFlow: Flow<Int?>,
+    initialRenderedIndex: Int?,
+    state: TrackingUiState,
+    plateState: PlateDetectionUiState,
+    onStart: () -> Unit,
+    onSetEndFrame: () -> Unit,
+    onClearEndFrame: () -> Unit,
+    resumeAfterLossActive: Boolean,
+    onToggleResumeAfterLoss: () -> Unit,
+    onConfirmProposal: () -> Unit,
+    onAdjustDiameter: (Double) -> Unit,
+    onResetTracking: () -> Unit,
+    onPlateDiameterChange: (Double) -> Unit,
+    onConfirmManualCalibration: (Double) -> Unit,
+    onUseManualSelection: () -> Unit,
+    onManualCalibration: () -> Unit,
+    onResetAutomation: () -> Unit,
+    onRequestTargetReselection: () -> Unit,
+    onRequestRecalibration: () -> Unit,
+    accessibleCursor: ImagePoint?,
+    onAccessibleCursorChanged: (ImagePoint?) -> Unit,
+    markingEnabled: Boolean,
+    targetSelectionEnabled: Boolean,
+    panelPolicy: EncoderPanelPolicy,
+    plateProposalVisibleInViewport: Boolean,
+    reviewMapperReady: Boolean,
+    navigationEnabled: Boolean,
+    onAccessibleTarget: (ImagePoint) -> Unit,
+    onAccessiblePlate: (ImagePoint) -> Unit,
+    onUpdateProposal: (ImagePoint, Double) -> Unit,
+    onAccessibleCalibrationPoint: (ImagePoint) -> Boolean,
+    exportState: TrajectoryExportUiState,
+    onExport: () -> Unit,
+    onCancelExport: () -> Unit,
+    onSaveExport: () -> Unit,
+    onShareExport: () -> Unit,
+) {
+    val renderedIdx by renderedIndexFlow.collectAsStateWithLifecycle(initialValue = initialRenderedIndex)
+    val currentTrackingResult = remember(state.results, renderedIdx) {
+        findTrackingAtFrame(state.results, renderedIdx)
+    }
+    EncoderControls(
+        draft = draft,
+        index = index,
+        renderedFrameIndex = renderedIdx,
+        state = state,
+        plateState = plateState,
+        current = currentTrackingResult,
+        onStart = onStart,
+        onSetEndFrame = onSetEndFrame,
+        onClearEndFrame = onClearEndFrame,
+        resumeAfterLossActive = resumeAfterLossActive,
+        onToggleResumeAfterLoss = onToggleResumeAfterLoss,
+        onConfirmProposal = onConfirmProposal,
+        onAdjustDiameter = onAdjustDiameter,
+        onResetTracking = onResetTracking,
+        onPlateDiameterChange = onPlateDiameterChange,
+        onConfirmManualCalibration = onConfirmManualCalibration,
+        onUseManualSelection = onUseManualSelection,
+        onManualCalibration = onManualCalibration,
+        onResetAutomation = onResetAutomation,
+        onRequestTargetReselection = onRequestTargetReselection,
+        onRequestRecalibration = onRequestRecalibration,
+        accessibleCursor = accessibleCursor,
+        onAccessibleCursorChanged = onAccessibleCursorChanged,
+        markingEnabled = markingEnabled,
+        targetSelectionEnabled = targetSelectionEnabled,
+        panelPolicy = panelPolicy,
+        plateProposalVisibleInViewport = plateProposalVisibleInViewport,
+        reviewMapperReady = reviewMapperReady,
+        navigationEnabled = navigationEnabled,
+        onAccessibleTarget = onAccessibleTarget,
+        onAccessiblePlate = onAccessiblePlate,
+        onUpdateProposal = onUpdateProposal,
+        onAccessibleCalibrationPoint = onAccessibleCalibrationPoint,
+        exportState = exportState,
+        onExport = onExport,
+        onCancelExport = onCancelExport,
+        onSaveExport = onSaveExport,
+        onShareExport = onShareExport,
+    )
 }
 
 /**
@@ -1583,6 +2130,37 @@ private fun VideoOverlayButton(
             .semantics { this.contentDescription = contentDescription },
     ) {
         Text(text, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+internal fun ImmersiveBackButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    contentDescriptionText: String? = null,
+) {
+    val backDescription = contentDescriptionText ?: stringResource(R.string.common_back)
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = Color(0xFF141916).copy(alpha = 0.84f),
+        contentColor = Color.White,
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+        modifier = modifier
+            .size(48.dp)
+            .semantics {
+                contentDescription = backDescription
+                role = Role.Button
+            }
+            .testTag("selector-immersive-back"),
+    ) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Icon(
+                painter = painterResource(R.drawable.ic_arrow_back),
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+            )
+        }
     }
 }
 
@@ -1874,6 +2452,7 @@ private fun EncoderControls(
                         onRequestTargetReselection, onRequestRecalibration,
                         resumeAfterLossActive = resumeAfterLossActive,
                         onToggleResumeAfterLoss = onToggleResumeAfterLoss,
+                        sampleStatus = current?.result?.sample?.status,
                     )
                     TechnicalDetailsDisclosure(state, plateState, current)
                 }
@@ -2211,14 +2790,34 @@ internal fun EncoderCompletedActions(
     onRequestRecalibration: () -> Unit,
     resumeAfterLossActive: Boolean = false,
     onToggleResumeAfterLoss: (() -> Unit)? = null,
+    sampleStatus: TrackingStatus? = null,
 ) {
     if (state.phase != TrackingPhase.COMPLETED && state.phase != TrackingPhase.LOST) return
-    Text(
-        state.message.orEmpty(),
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.fillMaxWidth(),
-    )
+    // Keep the frame-specific warning next to the controls, clear of the video and back button.
+    val lost = state.phase == TrackingPhase.LOST || sampleStatus == TrackingStatus.LOST
+    val uncertain = sampleStatus == TrackingStatus.UNCERTAIN
+    val statusColor = when {
+        lost -> MaterialTheme.colorScheme.error
+        uncertain -> OpenJumpTheme.colors.warning
+        else -> OpenJumpTheme.colors.positive
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth().testTag("review-tracking-status"),
+        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(8.dp).background(statusColor, CircleShape))
+        Text(
+            text = when {
+                state.phase == TrackingPhase.LOST -> state.message ?: stringResource(R.string.selector_tracking_status_review)
+                lost -> stringResource(R.string.selector_tracking_status_lost)
+                uncertain -> stringResource(R.string.selector_tracking_status_uncertain)
+                else -> state.message ?: stringResource(R.string.selector_tracking_completed_plain)
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = if (lost || uncertain) statusColor else MaterialTheme.colorScheme.onSurface,
+        )
+    }
     // LOST partial stays always visible above the export disclosure: only the
     // tracked portion is available. Existing review instruction below still
     // requires verifying the SAME chosen zone; no recovery/stitch claim.
@@ -2495,61 +3094,205 @@ internal fun formatJumpPreviewMetric(
 }
 
 @Composable
+internal fun EventEditBar(
+    label: String,
+    originalUs: Long,
+    selectedUs: Long?,
+    canSave: Boolean,
+    onSave: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(color = colors.surface, modifier = Modifier.fillMaxWidth()) {
+        Column {
+            androidx.compose.material3.HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.45f))
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
+                verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            stringResource(R.string.selector_event_editing, label),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (selectedUs != null) {
+                            Text(
+                                "${Formatting.usToClockMs(originalUs)} → ${Formatting.usToClockMs(selectedUs)}",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                color = colors.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    if (selectedUs != null && selectedUs != originalUs) {
+                        val delta = ((selectedUs - originalUs) / 1000.0).roundToInt()
+                        val change = if (delta > 0) "+$delta" else delta.toString()
+                        Surface(shape = ShapeTokens.medium, color = colors.primaryContainer) {
+                            Text(
+                                "$change ms",
+                                modifier = Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs),
+                                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                            )
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                    OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                        Text(stringResource(R.string.common_cancel))
+                    }
+                    Button(
+                        enabled = canSave && selectedUs != null && selectedUs != originalUs,
+                        onClick = onSave,
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.selector_event_save))
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class JumpMarkEdit(val updated: MeasurementDraft, val original: EventMark)
+
+@Composable
 internal fun EventSection(
     markingEvents: List<EventType>,
     events: Map<EventKey, EventMark>,
     completedEvents: Int,
     labels: Map<EventType, String>,
-    canJump: Boolean,
-    canReplace: Boolean,
-    onJump: (EventType) -> Unit,
-    onReplace: (EventType) -> Unit,
+    editing: EventType?,
+    canEdit: Boolean,
+    onEdit: (EventType) -> Unit,
+    lastEdited: EventType? = null,
+    showHeader: Boolean = true,
+    frameReadout: String? = null,
+    frameReadoutActive: Boolean = false,
+    onUndo: () -> Unit = {},
 ) {
+    val showUndo = lastEdited != null && editing == null
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(Spacing.xs),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                stringResource(R.string.selector_events_title),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontWeight = FontWeight.Medium,
-            )
-            Text(
-                stringResource(R.string.selector_events_count, completedEvents, markingEvents.size),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        val scrollable = markingEvents.size > 2
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .then(if (scrollable) Modifier.horizontalScroll(rememberScrollState()) else Modifier),
-            horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
-        ) {
-            markingEvents.forEachIndexed { index, type ->
-                val mark = events[EventKey(type)]
-                val state = when {
-                    mark != null -> EventRowState.MARKED
-                    index == completedEvents -> EventRowState.NEXT
-                    else -> EventRowState.PENDING
+        if (showHeader || showUndo || frameReadout != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 32.dp),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (showHeader) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            stringResource(R.string.selector_events_title),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            stringResource(R.string.selector_events_count, completedEvents, markingEvents.size),
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                            maxLines = 1,
+                        )
+                    }
+                } else {
+                    Spacer(Modifier.weight(1f))
                 }
-                CompactEventPill(
-                    label = labels.getValue(type),
-                    state = state,
-                    timeUs = mark?.ptsUs,
-                    canJump = canJump,
-                    canReplace = canReplace,
-                    onJump = { onJump(type) },
-                    onReplace = { onReplace(type) },
-                    modifier = if (scrollable) Modifier.widthIn(min = 136.dp) else Modifier.weight(1f),
-                )
+                if (lastEdited != null && editing == null) {
+                    val updated = stringResource(R.string.selector_event_updated, labels.getValue(lastEdited))
+                    Row(
+                        modifier = Modifier
+                            .clip(ShapeTokens.medium)
+                            .clickable(enabled = canEdit, role = Role.Button, onClick = onUndo)
+                            .semantics { stateDescription = updated }
+                            .heightIn(min = 32.dp)
+                            .padding(horizontal = Spacing.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_undo),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            stringResource(R.string.selector_event_undo),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (frameReadout != null) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    ) {
+                        Text(
+                            text = frameReadout,
+                            style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (frameReadoutActive) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val minCardWidth = 136.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+            val scrollable = maxWidth < minCardWidth * markingEvents.size + Spacing.xs * (markingEvents.size - 1)
+            val rowScroll = rememberScrollState()
+            LaunchedEffect(completedEvents, scrollable, editing) {
+                if (scrollable && rowScroll.maxValue > 0) {
+                    val target = when {
+                        editing != null -> rowScroll.maxValue * markingEvents.indexOf(editing) / markingEvents.lastIndex.coerceAtLeast(1)
+                        markingEvents.size <= 2 -> return@LaunchedEffect
+                        completedEvents <= 0 -> 0
+                        completedEvents >= markingEvents.lastIndex -> rowScroll.maxValue
+                        else -> (rowScroll.maxValue * completedEvents) / markingEvents.lastIndex
+                    }
+                    rowScroll.animateScrollTo(target)
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (scrollable) Modifier.horizontalScroll(rowScroll) else Modifier),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+            ) {
+                markingEvents.forEachIndexed { index, type ->
+                    val mark = events[EventKey(type)]
+                    val state = when {
+                        mark != null -> EventRowState.MARKED
+                        index == completedEvents -> EventRowState.NEXT
+                        else -> EventRowState.PENDING
+                    }
+                    CompactEventPill(
+                        label = labels.getValue(type),
+                        state = state,
+                        timeUs = mark?.ptsUs,
+                        editing = editing == type,
+                        wasEdited = lastEdited == type,
+                        canEdit = canEdit,
+                        onEdit = { onEdit(type) },
+                        modifier = if (scrollable) Modifier.widthIn(min = minCardWidth) else Modifier.weight(1f),
+                    )
+                }
             }
         }
     }
@@ -2560,85 +3303,65 @@ private fun CompactEventPill(
     label: String,
     state: EventRowState,
     timeUs: Long?,
-    canJump: Boolean,
-    canReplace: Boolean,
-    onJump: () -> Unit,
-    onReplace: () -> Unit,
+    editing: Boolean,
+    wasEdited: Boolean,
+    canEdit: Boolean,
+    onEdit: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val timestamp = timeUs?.let(Formatting::usToClockMs)
-    val rowDescription = timestamp?.let {
-        stringResource(R.string.selector_event_go_description, label, it)
-    }
+    val marked = state == EventRowState.MARKED && timestamp != null
     val editDescription = stringResource(R.string.selector_event_change_description, label)
-    val containerColor = when (state) {
-        EventRowState.MARKED -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
-        EventRowState.NEXT -> MaterialTheme.colorScheme.surfaceContainerHigh
-        EventRowState.PENDING -> MaterialTheme.colorScheme.surfaceContainerLow
+    val colors = MaterialTheme.colorScheme
+    val flash = remember { Animatable(0f) }
+    LaunchedEffect(wasEdited, timeUs) {
+        if (wasEdited) {
+            flash.snapTo(1f)
+            flash.animateTo(0f, tween(400))
+        } else flash.snapTo(0f)
     }
-    val border = when (state) {
-        EventRowState.NEXT -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f))
-        EventRowState.MARKED -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.30f))
-        EventRowState.PENDING -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+    val containerColor = when {
+        editing -> colors.primaryContainer
+        marked -> colors.primaryContainer.copy(alpha = 0.45f + 0.55f * flash.value)
+        state == EventRowState.NEXT -> colors.surfaceContainerHigh
+        else -> colors.surfaceContainerLow
     }
+    val border = when {
+        editing -> BorderStroke(2.dp, colors.primary)
+        state == EventRowState.NEXT -> BorderStroke(1.dp, colors.primary.copy(alpha = 0.65f))
+        else -> null
+    }
+    val action = if (marked) {
+        Modifier.clip(ShapeTokens.medium)
+            .clickable(enabled = canEdit, role = Role.Button, onClickLabel = editDescription, onClick = onEdit)
+            .semantics { selected = editing }
+    } else Modifier
     Surface(
-        modifier = modifier.heightIn(min = 52.dp),
+        modifier = modifier.heightIn(min = 52.dp).then(action),
         color = containerColor,
         shape = ShapeTokens.medium,
         border = border,
     ) {
-        if (state == EventRowState.MARKED && timestamp != null) {
+        if (marked) {
             Row(
-                modifier = Modifier.padding(start = Spacing.sm),
+                modifier = Modifier.padding(horizontal = Spacing.sm, vertical = Spacing.xs),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
             ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp)
-                        .clickable(enabled = canJump, onClick = onJump)
-                        .semantics {
-                            contentDescription = rowDescription.orEmpty()
-                            role = Role.Button
-                        },
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "✓",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            label,
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                Column(Modifier.weight(1f)) {
+                    Text(label, style = MaterialTheme.typography.labelMedium)
                     Text(
-                        timestamp,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
+                        timestamp.orEmpty(),
+                        style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
-                IconButton(
-                    onClick = onReplace,
-                    enabled = canReplace,
-                    modifier = Modifier
-                        .size(48.dp)
-                        .semantics { contentDescription = editDescription },
-                ) {
+                if (canEdit) {
                     Icon(
                         painter = painterResource(R.drawable.ic_edit),
                         contentDescription = null,
-                        modifier = Modifier.size(18.dp),
+                        tint = colors.primary,
+                        modifier = Modifier.size(16.dp),
                     )
                 }
             }
@@ -2672,6 +3395,7 @@ private fun CompactEventPill(
                     },
                     fontWeight = if (state == EventRowState.NEXT) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

@@ -301,6 +301,44 @@ internal fun resolutionLabel(resolution: CameraResolutionPreference): String = w
 }
 
 @Composable
+internal fun CameraAfAeLockButton(
+    locked: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val description = stringResource(
+        if (locked) R.string.camera_af_ae_unlock else R.string.camera_af_ae_lock,
+    )
+    val stateText = stringResource(
+        if (locked) R.string.camera_af_ae_locked_state else R.string.camera_af_ae_unlocked_state,
+    )
+    Surface(
+        modifier = modifier
+            .size(48.dp)
+            .testTag("camera-af-ae-lock-toggle"),
+        shape = ShapeTokens.circle,
+        color = CameraChrome.surface,
+        border = BorderStroke(1.dp, if (locked) CameraChrome.accent else CameraChrome.outline),
+    ) {
+        IconToggleButton(
+            checked = locked,
+            onCheckedChange = { onClick() },
+            modifier = Modifier.semantics {
+                contentDescription = description
+                stateDescription = stateText
+                role = Role.Button
+            },
+        ) {
+            Icon(
+                painter = painterResource(R.drawable.ic_camera_af_ae_lock),
+                contentDescription = null,
+                tint = if (locked) CameraChrome.accent else CameraChrome.content,
+            )
+        }
+    }
+}
+
+@Composable
 internal fun CameraHintButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,

@@ -1,6 +1,5 @@
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.ksp)
@@ -123,6 +122,13 @@ android {
             )
             signingConfig = signingConfigs.findByName("upload")
         }
+        create("benchmark") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".benchmark"
+            versionNameSuffix = "-benchmark"
+            matchingFallbacks += listOf("release")
+            signingConfig = signingConfigs.getByName("debug")
+        }
         // Variante de prueba manual aislada para el flujo de ángulos V2: parte de `debug`, no
         // incluye el código demo, usa otro applicationId (datos privados separados) y es la única
         // variante aislada que compila el gate `ANGLE_MULTI_FRAME_SAVE_UI_ENABLED` como `true`
@@ -158,16 +164,27 @@ android {
                 "META-INF/*.version",
                 "DebugProbesKt.bin",
                 "kotlin-tooling-metadata.json",
+                "kotlin/*.kotlin_builtins",
                 "kotlin/**/*.kotlin_builtins",
+                "META-INF/androidx/**/LICENSE.txt",
             )
         }
     }
 
-    sourceSets.getByName("test").java.srcDir("src/jumpValidationTest/java")
-    sourceSets.getByName("test").resources.srcDir("$rootDir/testdata/jump_video/catalog")
-    sourceSets.getByName("androidTest").java.srcDir("src/jumpValidationTest/java")
-    sourceSets.getByName("androidTest").assets.srcDir("$projectDir/schemas")
-    sourceSets.getByName("androidTest").assets.srcDir("$rootDir/testdata/jump_video/catalog")
+    sourceSets.getByName("test").kotlin.directories.add("src/jumpValidationTest/java")
+    sourceSets.getByName("test").resources.directories.add("$rootDir/testdata/jump_video/catalog")
+    sourceSets.getByName("androidTest").kotlin.directories.add("src/jumpValidationTest/java")
+    sourceSets.getByName("androidTest").assets.directories.add("$projectDir/schemas")
+    sourceSets.getByName("androidTest").assets.directories.add("$rootDir/testdata/jump_video/catalog")
+}
+
+androidComponents {
+    beforeVariants(selector().withBuildType("anglesV2Test")) { variant ->
+        variant.androidTest.enable = false
+    }
+    beforeVariants(selector().withBuildType("benchmark")) { variant ->
+        variant.androidTest.enable = false
+    }
 }
 
 kotlin {
@@ -176,13 +193,29 @@ kotlin {
     }
 }
 
+composeCompiler {
+    stabilityConfigurationFiles.add(layout.projectDirectory.file("compose_stability.conf"))
+    if (providers.gradleProperty("composeCompilerReports").orNull == "true") {
+        val composeReportsDir = layout.buildDirectory.dir("compose_compiler")
+        reportsDestination = composeReportsDir
+        metricsDestination = composeReportsDir
+    }
+}
+
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    inputs.file(layout.projectDirectory.file("compose_stability.conf"))
+        .withPropertyName("composeStabilityConfig")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
+}
+
 ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
 
-// FvpStringsParityTest lee src/main/res/values*/strings.xml directamente; declara esos
+// StringResourcesParityTest lee src/main/res/values*/strings.xml directamente; declara esos
 // ficheros como entrada para que un cambio solo de strings no quede cacheado como UP-TO-DATE.
 tasks.withType<Test>().configureEach {
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
     inputs.files(fileTree("src/main/res") { include("values*/strings.xml") })
         .withPropertyName("stringResources")
         .withPathSensitivity(PathSensitivity.RELATIVE)
@@ -211,11 +244,14 @@ dependencies {
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.video)
     implementation(libs.androidx.camera.view)
+    implementation(libs.androidx.camera.compose)
 
     implementation(libs.androidx.media3.common)
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.inspector)
+    implementation(libs.androidx.media3.inspector.frame)
     implementation(libs.androidx.media3.ui)
+    implementation(libs.androidx.media3.ui.compose)
     implementation(libs.androidx.media3.transformer) {
         // Transformer 1.9.x pulls Lottie only for its optional LottieOverlay.
         exclude(group = "com.airbnb.android", module = "lottie")
@@ -230,9 +266,10 @@ dependencies {
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.test.ext.junit)
     androidTestImplementation(libs.androidx.test.runner)
+    // Older transitive Espresso versions call InputManager.getInstance(), absent on API 37.
+    androidTestImplementation(libs.androidx.test.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
     androidTestImplementation(libs.androidx.room.testing)
-    androidTestImplementation(libs.androidx.datastore.preferences)
 }

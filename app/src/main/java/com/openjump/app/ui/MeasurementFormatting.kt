@@ -154,7 +154,7 @@ object MeasurementFormatting {
         formatValue(canonicalValue, quantity, system.asProfile(), locale, decimals)
 
     fun formatValue(canonicalValue: Double, quantity: MeasurementQuantity, profile: UnitProfile, locale: Locale, decimals: Int = unit(quantity, profile).decimals): String =
-        numberFormat(locale, decimals).format(toDisplay(canonicalValue, quantity, profile))
+        formatSignedZeroSafe(numberFormat(locale, decimals), toDisplay(canonicalValue, quantity, profile), locale)
 
     fun format(canonicalValue: Double, quantity: MeasurementQuantity, system: UnitSystem, locale: Locale, decimals: Int = unit(quantity, system).decimals) =
         format(canonicalValue, quantity, system.asProfile(), locale, decimals)
@@ -178,34 +178,56 @@ object MeasurementFormatting {
         }
     }
 
+    private data class FormatKey(val locale: Locale, val minDecimals: Int, val maxDecimals: Int)
+
+    private val numberFormatCache = ThreadLocal.withInitial { HashMap<FormatKey, NumberFormat>() }
+    private val decimalSeparatorCache = java.util.concurrent.ConcurrentHashMap<Locale, Char>()
+
+    private fun decimalSeparatorFor(locale: Locale): Char =
+        decimalSeparatorCache.getOrPut(locale) {
+            DecimalFormatSymbols.getInstance(locale).decimalSeparator
+        }
+
     private fun exactMassLabel(canonicalValue: Double, profile: UnitProfile, locale: Locale): String {
         val display = BigDecimal.valueOf(toDisplay(canonicalValue, MeasurementQuantity.MASS_KG, profile)).toPlainString()
-        val localized = display.replace('.', DecimalFormatSymbols.getInstance(locale).decimalSeparator)
+        val localized = display.replace('.', decimalSeparatorFor(locale))
         return "$localized ${unit(MeasurementQuantity.MASS_KG, profile).symbol}"
     }
 
     /** Formats an unknown historical value without interpreting or converting its stored unit. */
     fun formatRawStoredValue(value: Double, storedUnit: String, locale: Locale, decimals: Int = 2): String =
-        "${numberFormat(locale, decimals).format(value)} $storedUnit".trim()
+        "${formatSignedZeroSafe(numberFormat(locale, decimals), value, locale)} $storedUnit".trim()
 
     fun formatInputValue(canonicalValue: Double, quantity: MeasurementQuantity, system: UnitSystem, locale: Locale, maximumDecimals: Int = 4) =
         formatInputValue(canonicalValue, quantity, system.asProfile(), locale, maximumDecimals)
 
-    fun formatInputValue(canonicalValue: Double, quantity: MeasurementQuantity, profile: UnitProfile, locale: Locale, maximumDecimals: Int = 4): String = NumberFormat.getNumberInstance(locale).apply {
-        isGroupingUsed = false
-        minimumFractionDigits = 0
-        this.maximumFractionDigits = maximumDecimals
-    }.format(toDisplay(canonicalValue, quantity, profile))
+    fun formatInputValue(canonicalValue: Double, quantity: MeasurementQuantity, profile: UnitProfile, locale: Locale, maximumDecimals: Int = 4): String =
+        formatSignedZeroSafe(
+            cachedNumberFormat(locale, minDecimals = 0, maxDecimals = maximumDecimals),
+            toDisplay(canonicalValue, quantity, profile),
+            locale,
+        )
+
+    private fun formatSignedZeroSafe(format: NumberFormat, value: Double, locale: Locale): String {
+        val safe = if (value == 0.0) 0.0 else value
+        val formatted = format.format(safe)
+        if (safe < 0.0) {
+            val zeroFormatted = format.format(0.0)
+            val minusSign = DecimalFormatSymbols.getInstance(locale).minusSign
+            if (formatted == "$minusSign$zeroFormatted") return zeroFormatted
+        }
+        return formatted
+    }
 
     fun parseNumber(text: String, locale: Locale): Double? {
         val trimmed = text.trim()
         if (trimmed.isEmpty() || trimmed.any(Char::isWhitespace)) return null
         if (trimmed == "+" || trimmed == "-" || trimmed.endsWith('.') || trimmed.endsWith(',')) return null
         if (trimmed.count { it == '.' || it == ',' } > 1) return null
-        val decimalSeparator = (NumberFormat.getNumberInstance(locale) as? java.text.DecimalFormat)?.decimalFormatSymbols?.decimalSeparator ?: '.'
+        val decimalSeparator = decimalSeparatorFor(locale)
         val normalized = trimmed.replace('.', decimalSeparator).replace(',', decimalSeparator)
         val position = ParsePosition(0)
-        val parser = NumberFormat.getNumberInstance(locale).apply { isGroupingUsed = false }
+        val parser = cachedNumberFormat(locale, minDecimals = 0, maxDecimals = 12)
         val parsed = parser.parse(normalized, position)?.toDouble()
         return parsed?.takeIf { position.index == normalized.length && it.isFinite() }
     }
@@ -253,9 +275,17 @@ object MeasurementFormatting {
         EncoderMetricUnit.SECOND -> MeasurementQuantity.DURATION_S
         EncoderMetricUnit.PERCENT -> MeasurementQuantity.PERCENT
     }
-    private fun numberFormat(locale: Locale, decimals: Int): NumberFormat = NumberFormat.getNumberInstance(locale).apply {
-        isGroupingUsed = false
-        minimumFractionDigits = decimals
-        maximumFractionDigits = decimals
+    private fun cachedNumberFormat(locale: Locale, minDecimals: Int, maxDecimals: Int): NumberFormat {
+        val map = numberFormatCache.get()!!
+        return map.getOrPut(FormatKey(locale, minDecimals, maxDecimals)) {
+            NumberFormat.getNumberInstance(locale).apply {
+                isGroupingUsed = false
+                minimumFractionDigits = minDecimals
+                maximumFractionDigits = maxDecimals
+            }
+        }
     }
+
+    private fun numberFormat(locale: Locale, decimals: Int): NumberFormat =
+        cachedNumberFormat(locale, minDecimals = decimals, maxDecimals = decimals)
 }

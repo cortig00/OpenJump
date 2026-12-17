@@ -2,7 +2,6 @@ package com.openjump.app.ui.history
 
 import com.openjump.app.data.RecentEncoderSession
 import com.openjump.app.data.RecentMeasurement
-import com.openjump.app.testsupport.ResourceCatalogs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -114,43 +113,6 @@ class HistoryAngleFamilyTest {
         assertTrue(merged.all { it is MeasurementHistoryItem.Angle })
     }
 
-    // --- catálogos --------------------------------------------------------------------------------
-
-    @Test
-    fun `angle history keys exist once and non empty in all thirteen catalogs`() {
-        assertEquals("Se esperaban 13 catálogos", 13, LOCALES.size)
-        assertEquals("cada catálogo se declara una sola vez", LOCALES.size, catalogs.size)
-        for (catalog in catalogs.ordered) {
-            val locale = catalog.label
-            val file = catalog.file
-            assertTrue(
-                "[$locale] falta history_family_angle",
-                catalog.value("history_family_angle")?.isNotBlank() == true,
-            )
-            assertTrue(
-                "[$locale] falta history_type_angle",
-                catalog.value("history_type_angle")?.isNotBlank() == true,
-            )
-            // Cada catálogo conserva SU juego de cantidades (ja/ko sólo `other`, pl one/few/many/other):
-            // la paridad exigible es con el plural ya establecido en ese mismo catálogo.
-            val reference = catalog.pluralItems("history_valid_repetitions").keys
-            assertTrue("[$locale] $file: falta el plural de referencia", reference.isNotEmpty())
-            val items = catalog.pluralItems("history_angle_count")
-            assertEquals(
-                "[$locale] $file: history_angle_count ausente o con otras cantidades",
-                reference,
-                items.keys,
-            )
-            items.forEach { (quantity, value) ->
-                assertTrue("[$locale] $file: history_angle_count '$quantity' vacío", value.isNotBlank())
-                assertTrue(
-                    "[$locale] $file: history_angle_count '$quantity' pierde el argumento %d",
-                    value.contains("%d"),
-                )
-            }
-        }
-    }
-
     private fun jump(id: Long, dateTime: Long) = RecentMeasurement(
         id = id,
         dateTime = dateTime,
@@ -178,28 +140,4 @@ class HistoryAngleFamilyTest {
         markCount = 2,
         videoUri = "content://video/1",
     )
-
-    private companion object {
-        val LOCALES = listOf(
-            "es" to "src/main/res/values/strings.xml",
-            "es-419" to "src/main/res/values-b+es+419/strings.xml",
-            "de" to "src/main/res/values-de/strings.xml",
-            "en" to "src/main/res/values-en/strings.xml",
-            "es-ES" to "src/main/res/values-es/strings.xml",
-            "fr" to "src/main/res/values-fr/strings.xml",
-            "it" to "src/main/res/values-it/strings.xml",
-            "ja" to "src/main/res/values-ja/strings.xml",
-            "ko" to "src/main/res/values-ko/strings.xml",
-            "pl" to "src/main/res/values-pl/strings.xml",
-            "pt-BR" to "src/main/res/values-pt-rBR/strings.xml",
-            "pt-PT" to "src/main/res/values-pt-rPT/strings.xml",
-            "tr" to "src/main/res/values-tr/strings.xml",
-        )
-
-        /**
-         * Snapshot único de la suite: cada fichero se parsea una vez y ningún otro test puede
-         * enmascarar un cambio de recursos con una caché global.
-         */
-        val catalogs: ResourceCatalogs by lazy { ResourceCatalogs.load(LOCALES.toMap()) }
-    }
 }

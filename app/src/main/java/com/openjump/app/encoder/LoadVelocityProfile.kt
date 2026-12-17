@@ -198,7 +198,9 @@ object LoadVelocityProfileEngine {
                 when {
                     candidate.bestMcv > acc.bestMcv -> candidate
                     candidate.bestMcv < acc.bestMcv -> acc
-                    candidate.dateTime > acc.dateTime -> candidate
+                    candidate.dateTime < acc.dateTime -> candidate
+                    candidate.dateTime > acc.dateTime -> acc
+                    candidate.sessionId < acc.sessionId -> candidate
                     else -> acc
                 }
             }
@@ -270,11 +272,14 @@ object LoadVelocityProfileEngine {
 
         val estimatedTotal1Rm = (effectiveMvt - interceptEffective) / slope
         val estimatedExternal1Rm = (effectiveMvt - interceptExternal) / slope
+        val maxTestedEffective = xs.maxOrNull() ?: 0.0
 
         if (!estimatedTotal1Rm.isFinite() ||
             !estimatedExternal1Rm.isFinite() ||
             estimatedTotal1Rm <= 0.0 ||
-            estimatedTotal1Rm > HARD_MAX_1RM_KG
+            estimatedTotal1Rm > HARD_MAX_1RM_KG ||
+            estimatedTotal1Rm < maxTestedEffective - 1e-6 ||
+            estimatedExternal1Rm < 0.0
         ) {
             return LvpComputationResult.Unavailable(exercise, ordered, LvpFailureReason.UNREALISTIC_ESTIMATE)
         }
@@ -308,7 +313,6 @@ object LoadVelocityProfileEngine {
             warnings += LvpWarning.NARROW_VELOCITY_RANGE
         }
 
-        val maxTestedEffective = xs.maxOrNull() ?: 0.0
         if (maxTestedEffective > 0.0 && estimatedTotal1Rm > maxTestedEffective * MAX_REASONABLE_EXTRAPOLATION_RATIO) {
             warnings += LvpWarning.WIDE_EXTRAPOLATION
         }

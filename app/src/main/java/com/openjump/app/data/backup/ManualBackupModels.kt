@@ -5,6 +5,7 @@ import com.openjump.app.angles.AngleMarkNameContract
 import com.openjump.app.angles.AngleMeasurement
 import com.openjump.app.angles.AnglePoint
 import com.openjump.app.data.*
+import com.openjump.app.data.mobility.MobilityEvaluation
 import com.openjump.app.encoder.EncoderExercise
 import com.openjump.app.encoder.PhysicalTimeline
 import com.openjump.app.encoder.VideoTimingDecision
@@ -30,20 +31,11 @@ import kotlin.math.abs
 const val MANUAL_BACKUP_CONTRACT = "openjump-manual-backup"
 const val MANUAL_BACKUP_FORMAT_VERSION = 1
 
-/**
- * Version de esquema Room que declara un documento escrito hoy. La subida a Room 14 es puramente
- * aditiva (agregado multi-fotograma `angle_analysis_v2_*`, ver
- * [MANUAL_BACKUP_V2_INTRODUCED_ROOM_VERSION]) y NO cambia la forma del formato v1, que sigue sin
- * modelar esas tablas. Por eso la version declarada se eleva a 14 y la compatibilidad se conserva:
- * los documentos legitimamente escritos por las apps Room 13/12/11/10/9 siguen aceptandose (ver
- * [ManualBackupDocument.validate]).
- *
- * Ojo: subir esta constante NO autoriza a restaurar el agregado V2. Mientras exista un solo dato en
- * esas tres tablas, [ManualBackupDao] rechaza `snapshot` y `replaceAll` con
- * [ManualBackupV2BlockedException]: la barrera es TRANSITORIA hasta que exista el formato de backup
- * con imagenes, y este gate no es ese formato.
- */
-const val MANUAL_BACKUP_ROOM_VERSION = 14
+/** Room 17 compresses encoder_samples into encoder_session_traces without altering backups. */
+const val MANUAL_BACKUP_ROOM_VERSION = 17
+const val MOBILITY_INTRODUCED_ROOM_VERSION = 15
+private const val LEGACY_MANUAL_BACKUP_ROOM_VERSION_15 = MOBILITY_INTRODUCED_ROOM_VERSION
+private const val LEGACY_MANUAL_BACKUP_ROOM_VERSION_16 = 16
 
 /**
  * Version de esquema en la que nacen las tablas del agregado multi-fotograma (Room 14):
@@ -151,6 +143,7 @@ data class ManualBackupTables(
     // 9/10/11/12 sin estas claves siga restaurando, sin relajar la validacion de filas presentes.
     val angleAnalyses: List<BackupAngleAnalysis> = emptyList(),
     val angleMarks: List<BackupAngleMark> = emptyList(),
+    val mobilityEvaluations: List<MobilityEvaluation> = emptyList(),
 )
 
 @Serializable
@@ -341,8 +334,8 @@ data class BackupAngleMark(
     val pointCY: Double,
 )
 
-data class ManualBackupSummary(val createdAtEpochMillis: Long, val formatVersion: Int, val athleteCount: Int, val groupCount: Int, val testingSessionCount: Int, val assessmentCount: Int, val encoderSessionCount: Int, val fvpAssessmentCount: Int = 0, val angleAnalysisCount: Int = 0) {
-    companion object { fun from(document: ManualBackupDocument) = with(document.tables) { ManualBackupSummary(document.createdAtEpochMillis, document.formatVersion, athletes.size, athleteGroups.size, testingSessions.size, assessments.size, encoderSessions.size, fvpAssessments.size, angleAnalyses.size) } }
+data class ManualBackupSummary(val createdAtEpochMillis: Long, val formatVersion: Int, val athleteCount: Int, val groupCount: Int, val testingSessionCount: Int, val assessmentCount: Int, val encoderSessionCount: Int, val fvpAssessmentCount: Int = 0, val angleAnalysisCount: Int = 0, val mobilityEvaluationCount: Int = 0) {
+    companion object { fun from(document: ManualBackupDocument) = with(document.tables) { ManualBackupSummary(document.createdAtEpochMillis, document.formatVersion, athletes.size, athleteGroups.size, testingSessions.size, assessments.size, encoderSessions.size, fvpAssessments.size, angleAnalyses.size, mobilityEvaluations.size) } }
 }
 
 /**
@@ -453,6 +446,9 @@ fun ManualBackupDocument.validate(): ManualBackupDocument {
     require(formatVersion == MANUAL_BACKUP_FORMAT_VERSION) { "Unsupported manual backup version" }
     require(
         sourceRoomSchemaVersion == MANUAL_BACKUP_ROOM_VERSION ||
+            sourceRoomSchemaVersion == LEGACY_MANUAL_BACKUP_ROOM_VERSION_16 ||
+            sourceRoomSchemaVersion == LEGACY_MANUAL_BACKUP_ROOM_VERSION_15 ||
+            sourceRoomSchemaVersion == MANUAL_BACKUP_V2_INTRODUCED_ROOM_VERSION ||
             sourceRoomSchemaVersion == LEGACY_MANUAL_BACKUP_ROOM_VERSION_13 ||
             sourceRoomSchemaVersion == MANUAL_BACKUP_FVP_INTRODUCED_ROOM_VERSION ||
             sourceRoomSchemaVersion == LEGACY_MANUAL_BACKUP_ROOM_VERSION_12 ||
@@ -462,6 +458,17 @@ fun ManualBackupDocument.validate(): ManualBackupDocument {
     require(!mediaIncluded && !preferencesIncluded) { "Media or preferences are not supported" }
     val t = tables
     require(t.allLists().any { it.isNotEmpty() }) { "Backup contains no restorable data" }
+    require(sourceRoomSchemaVersion >= MOBILITY_INTRODUCED_ROOM_VERSION || t.mobilityEvaluations.isEmpty()) {
+        "Mobility requires Room 15"
+    }
+    unique(t.mobilityEvaluations.map { it.id }, "mobility evaluation id")
+    val owners = t.athletes.associate { it.id to it.createdAt }
+    t.mobilityEvaluations.forEach { evaluation ->
+        evaluation.validate()
+        require(owners[evaluation.owner.athleteId] == evaluation.owner.athleteCreatedAt) {
+            "Mobility owner does not match the athlete snapshot"
+        }
+    }
     val athleteIds = unique(t.athletes.map { it.id }, "athlete id")
     val groupIds = unique(t.athleteGroups.map { it.id }, "group id")
     val testingIds = unique(t.testingSessions.map { it.id }, "testing session id")
@@ -601,6 +608,8 @@ fun ManualBackupDocument.validate(): ManualBackupDocument {
         require(c.attemptId in attemptIds)
         require(c.frameIndex >= 0)
         listOf(c.pointAX, c.pointAY, c.pointBX, c.pointBY, c.referenceLengthM, c.metersPerPixel).forEach { require(it.isFinite()) }
+        require(c.referenceLengthM > 0.0) { "attempt calibration referenceLengthM must be > 0" }
+        require(c.metersPerPixel > 0.0) { "attempt calibration metersPerPixel must be > 0" }
     }
     t.attemptSpatialMarks.forEach { m ->
         require(m.attemptId in attemptIds && SpatialMarkType.fromStorageKey(m.type) != null)
@@ -685,6 +694,7 @@ fun ManualBackupDocument.validate(): ManualBackupDocument {
         }
         require(s.calibrationFrameIndex >= 0 && s.smoothingWindowSamples > 0)
         finite(s.loadKg, "loadKg")
+        require(s.loadKg >= 0.0) { "encoder session loadKg must be >= 0" }
         finite(s.observedFps, "observedFps")
         finite(s.nominalFps, "nominalFps")
         finite(s.captureFps, "captureFps")
@@ -697,6 +707,8 @@ fun ManualBackupDocument.validate(): ManualBackupDocument {
             require(testing.loadKg != null && abs(testing.loadKg - s.loadKg) < 1e-6)
         }
         listOf(s.calibrationAX,s.calibrationAY,s.calibrationBX,s.calibrationBY,s.referenceLengthM,s.metersPerPixel,s.minimumVelocityMps,s.noiseMultiplier,s.exitRatio,s.minimumPhaseDisplacementM,s.romOutlierFraction,s.minimumMedianConfidence,s.maximumUncertainFraction,s.velocityEnterMps,s.velocityExitMps).forEach { finite(it,"encoder session") }
+        require(s.referenceLengthM > 0.0) { "encoder session referenceLengthM must be > 0" }
+        require(s.metersPerPixel > 0.0) { "encoder session metersPerPixel must be > 0" }
     }
     val samplesBySession = t.encoderSamples.groupBy { it.sessionId }
     t.encoderSamples.groupBy { it.sessionId }.forEach { (id, rows) ->
@@ -812,7 +824,9 @@ fun ManualBackupDocument.validate(): ManualBackupDocument {
         require(a.warningsCsv.length <= MANUAL_BACKUP_MAX_WARNINGS_CSV_CHARS) { "fvp warningsCsv is too long" }
         require(a.conditionCount >= 1) { "fvp conditionCount must be >= 1" }
         finite(a.bodyMassKg, "fvp bodyMassKg")
+        require(a.bodyMassKg > 0.0) { "fvp bodyMassKg must be > 0" }
         finite(a.pushOffM, "fvp pushOffM")
+        require(a.pushOffM > 0.0) { "fvp pushOffM must be > 0" }
         finite(a.pushOffLandmarkHeightCm, "fvp pushOffLandmarkHeightCm")
         finite(a.pushOffCrouchCm, "fvp pushOffCrouchCm")
         finite(a.pushOffExtendedCm, "fvp pushOffExtendedCm")
@@ -846,9 +860,13 @@ fun ManualBackupDocument.validate(): ManualBackupDocument {
         }
         requireFvpTimestamp(c.addedLoadMeasuredAt, "fvp condition ${c.id} addedLoadMeasuredAt")
         finite(c.addedLoadKg, "fvp addedLoadKg")
+        require(c.addedLoadKg >= 0.0) { "fvp addedLoadKg must be >= 0" }
         finite(c.totalMassKg, "fvp totalMassKg")
+        require(c.totalMassKg > 0.0) { "fvp totalMassKg must be > 0" }
         finite(c.pushOffM, "fvp pushOffM")
+        require(c.pushOffM > 0.0) { "fvp pushOffM must be > 0" }
         finite(c.selectedHeightM, "fvp selectedHeightM")
+        require(c.selectedHeightM > 0.0) { "fvp selectedHeightM must be > 0" }
     }
     t.fvpAttempts.forEach { a ->
         require(a.conditionId in fvpConditionIds) { "fvp attempt references an unknown condition" }
@@ -1061,7 +1079,7 @@ private fun requireFvpPtsOrder(
     require(previous == null || event == null || previous < event) { "$label $previousField must be < $eventField" }
     require(next == null || event == null || event < next) { "$label $nextField must be > $eventField" }
 }
-private fun ManualBackupTables.allLists() = listOf(athletes, athleteGroups, athleteGroupCrossRef, testingSessions, testingParticipants, assessments, attempts, attemptEvents, attemptMetrics, attemptCalibrations, attemptSpatialMarks, encoderSessions, encoderSamples, encoderRepetitions, encoderRepMetrics, fvpAssessments, fvpConditions, fvpAttempts, angleAnalyses, angleMarks)
+private fun ManualBackupTables.allLists() = listOf(athletes, athleteGroups, athleteGroupCrossRef, testingSessions, testingParticipants, assessments, attempts, attemptEvents, attemptMetrics, attemptCalibrations, attemptSpatialMarks, encoderSessions, encoderSamples, encoderRepetitions, encoderRepMetrics, fvpAssessments, fvpConditions, fvpAttempts, angleAnalyses, angleMarks, mobilityEvaluations)
 
 /** `true` si la raiz no declara ninguna columna de procedencia (`UNKNOWN`/NULL, como un documento <12). */
 private fun BackupFvpAssessment.provenanceIsUnknown(): Boolean =

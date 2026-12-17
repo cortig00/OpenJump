@@ -2,11 +2,11 @@ package com.openjump.app.tracking
 
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 internal data class FeatureMotion(
     val from: ImagePoint,
@@ -36,6 +36,52 @@ internal object RobustMotionEstimator {
 
     private const val MAX_SPIN_RAD_PER_FRAME = 0.35
 
+    private class EstimatorScratch {
+        var motionDx = DoubleArray(64)
+        var motionDy = DoubleArray(64)
+        var sortScratch = DoubleArray(64)
+        var candDx = DoubleArray(64)
+        var candDy = DoubleArray(64)
+        var coreRes = DoubleArray(64)
+        var residuals = DoubleArray(64)
+        var temp = DoubleArray(64)
+        var inlierIndices = IntArray(64)
+        var inlierDx = DoubleArray(64)
+        var inlierDy = DoubleArray(64)
+        var inlierW = DoubleArray(64)
+        var tx = DoubleArray(64)
+        var ty = DoubleArray(64)
+        var baseWeights = DoubleArray(64)
+        var weights = DoubleArray(64)
+        var madInput = DoubleArray(64)
+        var order = IntArray(64)
+
+        fun ensureCapacity(n: Int) {
+            if (motionDx.size < n) {
+                motionDx = DoubleArray(n)
+                motionDy = DoubleArray(n)
+                sortScratch = DoubleArray(n)
+                candDx = DoubleArray(n)
+                candDy = DoubleArray(n)
+                coreRes = DoubleArray(n)
+                residuals = DoubleArray(n)
+                temp = DoubleArray(n)
+                inlierIndices = IntArray(n)
+                inlierDx = DoubleArray(n)
+                inlierDy = DoubleArray(n)
+                inlierW = DoubleArray(n)
+                tx = DoubleArray(n)
+                ty = DoubleArray(n)
+                baseWeights = DoubleArray(n)
+                weights = DoubleArray(n)
+                madInput = DoubleArray(n)
+                order = IntArray(n)
+            }
+        }
+    }
+
+    private val scratchLocal = ThreadLocal.withInitial { EstimatorScratch() }
+
     fun estimate(
         attemptedFeatures: Int,
         motions: List<FeatureMotion>,
@@ -55,34 +101,52 @@ internal object RobustMotionEstimator {
         val maximumCoherentResidual = maxOf(1.5, min(region.width, region.height) * 0.08)
 
         // 1. Seed initial translation robustly, resisting static background / rack-upright hijack.
+        val nMotions = motions.size
+        val scratch = scratchLocal.get()!!
+        scratch.ensureCapacity(nMotions)
+        val motionDx = scratch.motionDx
+        val motionDy = scratch.motionDy
+        for (i in 0 until nMotions) {
+            val m = motions[i]
+            motionDx[i] = m.to.x - m.from.x
+            motionDy[i] = m.to.y - m.from.y
+        }
+        val sortScratch = scratch.sortScratch
         var seedDx = if (validWeights != null) {
-            weightedMedian(DoubleArray(motions.size) { motions[it].to.x - motions[it].from.x }, validWeights)
+            weightedMedian(motionDx, validWeights, nMotions, scratch.order)
         } else {
-            median(motions.map { it.to.x - it.from.x })
+            medianPrimitive(motionDx, nMotions, sortScratch)
         }
         var seedDy = if (validWeights != null) {
-            weightedMedian(DoubleArray(motions.size) { motions[it].to.y - motions[it].from.y }, validWeights)
+            weightedMedian(motionDy, validWeights, nMotions, scratch.order)
         } else {
-            median(motions.map { it.to.y - it.from.y })
+            medianPrimitive(motionDy, nMotions, sortScratch)
         }
         var antiCaptureCapPx: Double? = null
-        if (hasVelocityPrediction && motions.size >= 5) {
-            val predSpeed = hypot(predictedDx, predictedDy)
-            val medianSpeed = hypot(seedDx, seedDy)
+        if (hasVelocityPrediction && nMotions >= 5) {
+            val predSpeed = norm2(predictedDx, predictedDy)
+            val medianSpeed = norm2(seedDx, seedDy)
             if (predSpeed >= 1.5 && medianSpeed < predSpeed * 0.35) {
                 val clusterTol = max(2.5, predSpeed * 0.55)
-                val movingCandidates = motions.indices.filter { idx ->
-                    val m = motions[idx]
-                    hypot((m.to.x - m.from.x) - predictedDx, (m.to.y - m.from.y) - predictedDy) <= clusterTol
+                val clusterTolSq = clusterTol * clusterTol
+                val candDx = scratch.candDx
+                val candDy = scratch.candDy
+                var candCount = 0
+                var matureMoving = 0
+                val validMature = matureMask?.takeIf { it.size == nMotions }
+                for (idx in 0 until nMotions) {
+                    val ddx = motionDx[idx] - predictedDx
+                    val ddy = motionDy[idx] - predictedDy
+                    if (ddx * ddx + ddy * ddy <= clusterTolSq) {
+                        candDx[candCount] = motionDx[idx]
+                        candDy[candCount] = motionDy[idx]
+                        candCount++
+                        if (validMature == null || validMature[idx]) matureMoving++
+                    }
                 }
-                val matureMoving = if (matureMask != null && matureMask.size == motions.size) {
-                    movingCandidates.count { matureMask[it] }
-                } else {
-                    movingCandidates.size
-                }
-                if (movingCandidates.size >= 4 && matureMoving >= 3) {
-                    seedDx = median(movingCandidates.map { motions[it].to.x - motions[it].from.x })
-                    seedDy = median(movingCandidates.map { motions[it].to.y - motions[it].from.y })
+                if (candCount >= 4 && matureMoving >= 3) {
+                    seedDx = medianPrimitive(candDx, candCount, sortScratch)
+                    seedDy = medianPrimitive(candDy, candCount, sortScratch)
                     // Cap translation inlier radius below the distance to static (0, 0) rack points so
                     // majority static features cannot pull the median back to zero.
                     antiCaptureCapPx = min(maximumCoherentResidual, max(2.0, predSpeed * 0.45))
@@ -93,19 +157,32 @@ internal object RobustMotionEstimator {
         // outer-ring static background features can outvote the moving central garment. If the
         // core features form a tight moving cluster while the global median stays near (0, 0),
         // prefer the coherent core cluster.
-        if (antiCaptureCapPx == null && plateEllipse == null && coreMask != null && coreMask.size == motions.size) {
-            val medianSpeed = hypot(seedDx, seedDy)
+        if (antiCaptureCapPx == null && plateEllipse == null && coreMask != null && coreMask.size == nMotions) {
+            val medianSpeed = norm2(seedDx, seedDy)
             if (medianSpeed < 0.40) {
-                val coreMoving = motions.indices.filter { idx ->
-                    coreMask[idx] && hypot(motions[idx].to.x - motions[idx].from.x, motions[idx].to.y - motions[idx].from.y) >= 0.85
+                val candDx = scratch.candDx
+                val candDy = scratch.candDy
+                var coreCount = 0
+                for (idx in 0 until nMotions) {
+                    if (coreMask[idx]) {
+                        val dx = motionDx[idx]
+                        val dy = motionDy[idx]
+                        if (dx * dx + dy * dy >= 0.85 * 0.85) {
+                            candDx[coreCount] = dx
+                            candDy[coreCount] = dy
+                            coreCount++
+                        }
+                    }
                 }
-                if (coreMoving.size >= 4) {
-                    val coreDx = median(coreMoving.map { motions[it].to.x - motions[it].from.x })
-                    val coreDy = median(coreMoving.map { motions[it].to.y - motions[it].from.y })
-                    val coreSpeed = hypot(coreDx, coreDy)
-                    val coreMad = median(coreMoving.map { idx ->
-                        hypot((motions[idx].to.x - motions[idx].from.x) - coreDx, (motions[idx].to.y - motions[idx].from.y) - coreDy)
-                    })
+                if (coreCount >= 4) {
+                    val coreDx = medianPrimitive(candDx, coreCount, sortScratch)
+                    val coreDy = medianPrimitive(candDy, coreCount, sortScratch)
+                    val coreSpeed = norm2(coreDx, coreDy)
+                    val coreRes = scratch.coreRes
+                    for (i in 0 until coreCount) {
+                        coreRes[i] = norm2(candDx[i] - coreDx, candDy[i] - coreDy)
+                    }
+                    val coreMad = medianPrimitive(coreRes, coreCount, sortScratch)
                     if (coreSpeed >= 0.90 && coreMad <= 1.25) {
                         seedDx = coreDx
                         seedDy = coreDy
@@ -118,6 +195,9 @@ internal object RobustMotionEstimator {
         // 2. Pure translation baseline estimate.
         val translationResult = estimateTranslation(
             motions = motions,
+            motionDx = motionDx,
+            motionDy = motionDy,
+            scratch = scratch,
             seedDx = seedDx,
             seedDy = seedDy,
             maximumCoherentResidual = maximumCoherentResidual,
@@ -126,9 +206,12 @@ internal object RobustMotionEstimator {
         ) ?: return null
 
         // 3. Optional 3-DOF elliptical-spin rigid IRLS around region.center when tracking a plate.
-        val chosen = if (plateEllipse != null && motions.size >= 6) {
+        val chosen = if (plateEllipse != null && nMotions >= 6) {
             val rigid = estimateEllipticalRigid(
                 motions = motions,
+                ux = motionDx,
+                uy = motionDy,
+                scratch = scratch,
                 center = region.center,
                 ellipse = plateEllipse,
                 seedDx = translationResult.dx,
@@ -150,7 +233,7 @@ internal object RobustMotionEstimator {
             translationResult
         }
 
-        val coverage = spatialCoverage(chosen.inliers.map { it.from }, region)
+        val coverage = spatialCoverageFromMotions(chosen.inliers, region)
         val supportScore = (chosen.inliers.size.toDouble() / minimumSupport).coerceIn(0.0, 1.0)
         val survivalScore = (motions.size.toDouble() / attemptedFeatures).coerceIn(0.0, 1.0)
         val inlierScore = (chosen.inliers.size.toDouble() / motions.size).coerceIn(0.0, 1.0)
@@ -160,7 +243,7 @@ internal object RobustMotionEstimator {
         // blend 2D area coverage with 1D linear span so coherent sub-pixel tracks on a narrow
         // object do not collapse confidence to 0.0 and falsely drop to LOST.
         val effectiveCoverage = if (plateEllipse == null) {
-            max(coverage, linearSpanCoverage(chosen.inliers.map { it.from }, region) * 0.22)
+            max(coverage, linearSpanCoverageFromMotions(chosen.inliers, region) * 0.22)
         } else {
             coverage
         }
@@ -195,55 +278,75 @@ internal object RobustMotionEstimator {
 
     private fun estimateTranslation(
         motions: List<FeatureMotion>,
+        motionDx: DoubleArray,
+        motionDy: DoubleArray,
+        scratch: EstimatorScratch,
         seedDx: Double,
         seedDy: Double,
         maximumCoherentResidual: Double,
         antiCaptureCapPx: Double? = null,
         featureWeights: DoubleArray? = null,
     ): CandidateEstimate? {
-        val residuals = motions.map { motion ->
-            hypot((motion.to.x - motion.from.x) - seedDx, (motion.to.y - motion.from.y) - seedDy)
+        val n = motions.size
+        val sortScratch = scratch.sortScratch
+        val residuals = scratch.residuals
+        for (i in 0 until n) {
+            residuals[i] = norm2(motionDx[i] - seedDx, motionDy[i] - seedDy)
         }
+        val temp = scratch.temp
         val inlierThreshold = if (antiCaptureCapPx != null) {
-            val clusterResiduals = residuals.filter { it <= antiCaptureCapPx }
-            if (clusterResiduals.isEmpty()) return null
-            val clusterMed = median(clusterResiduals)
-            val clusterMad = median(clusterResiduals.map { abs(it - clusterMed) })
+            var count = 0
+            for (i in 0 until n) {
+                val r = residuals[i]
+                if (r <= antiCaptureCapPx) temp[count++] = r
+            }
+            if (count == 0) return null
+            val clusterMed = medianPrimitive(temp, count, sortScratch)
+            for (i in 0 until count) temp[i] = abs(temp[i] - clusterMed)
+            val clusterMad = medianPrimitive(temp, count, sortScratch)
             min(antiCaptureCapPx, maxOf(1.5, clusterMed + 2.5 * maxOf(clusterMad, 0.25)))
         } else {
-            val medianResidual = median(residuals)
-            val mad = median(residuals.map { abs(it - medianResidual) })
+            val medianResidual = medianPrimitive(residuals, n, sortScratch)
+            for (i in 0 until n) temp[i] = abs(residuals[i] - medianResidual)
+            val mad = medianPrimitive(temp, n, sortScratch)
             min(
                 maximumCoherentResidual,
                 maxOf(1.5, medianResidual + 2.5 * maxOf(mad, 0.25)),
             )
         }
-        val inlierIndices = motions.indices.filter { residuals[it] <= inlierThreshold }
-        if (inlierIndices.isEmpty()) return null
-        val inliers = inlierIndices.map { motions[it] }
+        val inlierIndices = scratch.inlierIndices
+        var inlierCount = 0
+        for (i in 0 until n) {
+            if (residuals[i] <= inlierThreshold) inlierIndices[inlierCount++] = i
+        }
+        if (inlierCount == 0) return null
+        val inliers = ArrayList<FeatureMotion>(inlierCount)
+        val inlierDx = scratch.inlierDx
+        val inlierDy = scratch.inlierDy
+        for (k in 0 until inlierCount) {
+            val idx = inlierIndices[k]
+            inliers.add(motions[idx])
+            inlierDx[k] = motionDx[idx]
+            inlierDy[k] = motionDy[idx]
+        }
 
-        val robustDx = if (featureWeights != null) {
-            weightedMedian(
-                DoubleArray(inlierIndices.size) { i -> motions[inlierIndices[i]].to.x - motions[inlierIndices[i]].from.x },
-                DoubleArray(inlierIndices.size) { i -> featureWeights[inlierIndices[i]] },
-            )
+        val robustDx: Double
+        val robustDy: Double
+        if (featureWeights != null) {
+            val inlierW = scratch.inlierW
+            for (k in 0 until inlierCount) {
+                inlierW[k] = featureWeights[inlierIndices[k]]
+            }
+            robustDx = weightedMedian(inlierDx, inlierW, inlierCount, scratch.order)
+            robustDy = weightedMedian(inlierDy, inlierW, inlierCount, scratch.order)
         } else {
-            median(inliers.map { it.to.x - it.from.x })
+            robustDx = medianPrimitive(inlierDx, inlierCount, sortScratch)
+            robustDy = medianPrimitive(inlierDy, inlierCount, sortScratch)
         }
-        val robustDy = if (featureWeights != null) {
-            weightedMedian(
-                DoubleArray(inlierIndices.size) { i -> motions[inlierIndices[i]].to.y - motions[inlierIndices[i]].from.y },
-                DoubleArray(inlierIndices.size) { i -> featureWeights[inlierIndices[i]] },
-            )
-        } else {
-            median(inliers.map { it.to.y - it.from.y })
+        for (k in 0 until inlierCount) {
+            temp[k] = norm2(inlierDx[k] - robustDx, inlierDy[k] - robustDy)
         }
-        val inlierResidual = median(inliers.map { motion ->
-            hypot(
-                (motion.to.x - motion.from.x) - robustDx,
-                (motion.to.y - motion.from.y) - robustDy,
-            )
-        })
+        val inlierResidual = medianPrimitive(temp, inlierCount, sortScratch)
         return CandidateEstimate(robustDx, robustDy, 0.0, inliers, inlierResidual)
     }
 
@@ -255,6 +358,9 @@ internal object RobustMotionEstimator {
      */
     private fun estimateEllipticalRigid(
         motions: List<FeatureMotion>,
+        ux: DoubleArray,
+        uy: DoubleArray,
+        scratch: EstimatorScratch,
         center: ImagePoint,
         ellipse: PlateEllipseTarget,
         seedDx: Double,
@@ -263,17 +369,18 @@ internal object RobustMotionEstimator {
         matureMask: BooleanArray?,
     ): CandidateEstimate? {
         val n = motions.size
-        val cosPhi = cos(ellipse.angleRadians)
-        val sinPhi = sin(ellipse.angleRadians)
+        val sortScratch = scratch.sortScratch
+        val cosPhi = ellipse.cosAngle
+        val sinPhi = ellipse.sinAngle
         val ratioAB = ellipse.semiMajorPx / ellipse.semiMinorPx.coerceAtLeast(1e-6)
         val ratioBA = ellipse.semiMinorPx / ellipse.semiMajorPx.coerceAtLeast(1e-6)
 
-        val tx = DoubleArray(n)
-        val ty = DoubleArray(n)
-        val ux = DoubleArray(n)
-        val uy = DoubleArray(n)
-        val baseWeights = DoubleArray(n) { i ->
-            if (matureMask != null && matureMask.size == n && matureMask[i]) 1.5 else 1.0
+        val tx = scratch.tx
+        val ty = scratch.ty
+        val baseWeights = scratch.baseWeights
+        val validMature = matureMask != null && matureMask.size == n
+        for (i in 0 until n) {
+            baseWeights[i] = if (validMature && matureMask[i]) 1.5 else 1.0
         }
 
         for (i in 0 until n) {
@@ -286,17 +393,16 @@ internal object RobustMotionEstimator {
             val tq = ratioBA * p
             tx[i] = tp * cosPhi - tq * sinPhi
             ty[i] = tp * sinPhi + tq * cosPhi
-            ux[i] = m.to.x - m.from.x
-            uy[i] = m.to.y - m.from.y
         }
 
         var dx = seedDx
         var dy = seedDy
         var omega = 0.0
         val tol = min(maximumCoherentResidual, 2.2)
-        val weights = DoubleArray(n) { i ->
-            val r = hypot(ux[i] - dx, uy[i] - dy)
-            when {
+        val weights = scratch.weights
+        for (i in 0 until n) {
+            val r = norm2(ux[i] - dx, uy[i] - dy)
+            weights[i] = when {
                 r <= tol * 1.5 -> baseWeights[i]
                 r <= tol * 3.0 -> baseWeights[i] * (tol * 1.5 / r) * 0.5
                 else -> 0.0
@@ -342,7 +448,7 @@ internal object RobustMotionEstimator {
 
             if (pass < 2) {
                 for (i in 0 until n) {
-                    val res = hypot(ux[i] - (dx + omega * tx[i]), uy[i] - (dy + omega * ty[i]))
+                    val res = norm2(ux[i] - (dx + omega * tx[i]), uy[i] - (dy + omega * ty[i]))
                     weights[i] = when {
                         res <= tol -> baseWeights[i]
                         res <= tol * 2.0 -> baseWeights[i] * (tol / res) * 0.5
@@ -352,65 +458,154 @@ internal object RobustMotionEstimator {
             }
         }
 
-        val residuals = DoubleArray(n) { i ->
-            hypot(ux[i] - (dx + omega * tx[i]), uy[i] - (dy + omega * ty[i]))
+        val residuals = scratch.residuals
+        for (i in 0 until n) {
+            residuals[i] = norm2(ux[i] - (dx + omega * tx[i]), uy[i] - (dy + omega * ty[i]))
         }
-        val med = median(residuals.toList())
-        val mad = median(residuals.map { abs(it - med) })
+        val med = medianPrimitive(residuals, n, sortScratch)
+        val madInput = scratch.madInput
+        for (i in 0 until n) {
+            madInput[i] = abs(residuals[i] - med)
+        }
+        val mad = medianPrimitive(madInput, n, sortScratch)
         val inlierThreshold = min(maximumCoherentResidual, maxOf(1.5, med + 2.5 * maxOf(mad, 0.25)))
-        val inliers = motions.filterIndexed { i, _ -> residuals[i] <= inlierThreshold }
+        val inliers = ArrayList<FeatureMotion>(n)
+        var inlierResCount = 0
+        for (i in 0 until n) {
+            val r = residuals[i]
+            if (r <= inlierThreshold) {
+                inliers.add(motions[i])
+                madInput[inlierResCount++] = r
+            }
+        }
         if (inliers.size < 4) return null
-        val inlierMed = median(
-            motions.indices.filter { residuals[it] <= inlierThreshold }.map { residuals[it] },
-        )
+        val inlierMed = medianPrimitive(madInput, inlierResCount, sortScratch)
         return CandidateEstimate(dx, dy, omega, inliers, inlierMed)
+    }
+
+    private fun spatialCoverageFromMotions(motions: List<FeatureMotion>, region: ImageRegion): Double {
+        if (motions.size < 2) return 0.0
+        var minX = Double.POSITIVE_INFINITY
+        var maxX = Double.NEGATIVE_INFINITY
+        var minY = Double.POSITIVE_INFINITY
+        var maxY = Double.NEGATIVE_INFINITY
+        for (i in motions.indices) {
+            val p = motions[i].from
+            if (p.x < minX) minX = p.x
+            if (p.x > maxX) maxX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.y > maxY) maxY = p.y
+        }
+        val area = (maxX - minX).coerceAtLeast(0.0) * (maxY - minY).coerceAtLeast(0.0)
+        return (area / (region.width * region.height)).coerceIn(0.0, 1.0)
+    }
+
+    private fun linearSpanCoverageFromMotions(motions: List<FeatureMotion>, region: ImageRegion): Double {
+        if (motions.size < 2) return 0.0
+        var minX = Double.POSITIVE_INFINITY
+        var maxX = Double.NEGATIVE_INFINITY
+        var minY = Double.POSITIVE_INFINITY
+        var maxY = Double.NEGATIVE_INFINITY
+        for (i in motions.indices) {
+            val p = motions[i].from
+            if (p.x < minX) minX = p.x
+            if (p.x > maxX) maxX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.y > maxY) maxY = p.y
+        }
+        val spanX = (maxX - minX).coerceAtLeast(0.0)
+        val spanY = (maxY - minY).coerceAtLeast(0.0)
+        val denom = max(region.width, region.height).coerceAtLeast(1.0)
+        return (max(spanX, spanY) / denom).coerceIn(0.0, 1.0)
     }
 
     fun spatialCoverage(points: List<ImagePoint>, region: ImageRegion): Double {
         if (points.size < 2) return 0.0
-        val minX = points.minOf { it.x }
-        val maxX = points.maxOf { it.x }
-        val minY = points.minOf { it.y }
-        val maxY = points.maxOf { it.y }
+        var minX = Double.POSITIVE_INFINITY
+        var maxX = Double.NEGATIVE_INFINITY
+        var minY = Double.POSITIVE_INFINITY
+        var maxY = Double.NEGATIVE_INFINITY
+        for (i in points.indices) {
+            val p = points[i]
+            if (p.x < minX) minX = p.x
+            if (p.x > maxX) maxX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.y > maxY) maxY = p.y
+        }
         val area = (maxX - minX).coerceAtLeast(0.0) * (maxY - minY).coerceAtLeast(0.0)
         return (area / (region.width * region.height)).coerceIn(0.0, 1.0)
     }
 
     internal fun linearSpanCoverage(points: List<ImagePoint>, region: ImageRegion): Double {
         if (points.size < 2) return 0.0
-        val spanX = (points.maxOf { it.x } - points.minOf { it.x }).coerceAtLeast(0.0)
-        val spanY = (points.maxOf { it.y } - points.minOf { it.y }).coerceAtLeast(0.0)
+        var minX = Double.POSITIVE_INFINITY
+        var maxX = Double.NEGATIVE_INFINITY
+        var minY = Double.POSITIVE_INFINITY
+        var maxY = Double.NEGATIVE_INFINITY
+        for (i in points.indices) {
+            val p = points[i]
+            if (p.x < minX) minX = p.x
+            if (p.x > maxX) maxX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.y > maxY) maxY = p.y
+        }
+        val spanX = (maxX - minX).coerceAtLeast(0.0)
+        val spanY = (maxY - minY).coerceAtLeast(0.0)
         val denom = max(region.width, region.height).coerceAtLeast(1.0)
         return (max(spanX, spanY) / denom).coerceIn(0.0, 1.0)
     }
 
-    private fun weightedMedian(values: DoubleArray, weights: DoubleArray): Double {
-        require(values.isNotEmpty() && values.size == weights.size)
-        val order = Array(values.size) { it }
-        order.sortBy { values[it] }
+    private fun weightedMedian(
+        values: DoubleArray,
+        weights: DoubleArray,
+        n: Int,
+        order: IntArray,
+    ): Double {
+        require(n > 0)
+        // Primitive insertion sort on IntArray indices avoids boxed Array<Int> allocation (n <= 48).
+        for (i in 0 until n) order[i] = i
+        for (i in 1 until n) {
+            val keyIdx = order[i]
+            val keyVal = values[keyIdx]
+            var j = i - 1
+            while (j >= 0 && values[order[j]] > keyVal) {
+                order[j + 1] = order[j]
+                j--
+            }
+            order[j + 1] = keyIdx
+        }
         var totalWeight = 0.0
-        for (w in weights) {
+        for (i in 0 until n) {
+            val w = weights[i]
             if (w.isFinite() && w > 0.0) totalWeight += w
         }
-        if (totalWeight <= 0.0) return median(values.toList())
+        if (totalWeight <= 0.0) {
+            val mid = n / 2
+            return if (n % 2 == 1) values[order[mid]] else (values[order[mid - 1]] + values[order[mid]]) * 0.5
+        }
         val half = totalWeight * 0.5
         var cumulative = 0.0
-        for (idx in order) {
-            val w = weights[idx].takeIf { it.isFinite() && it > 0.0 } ?: 0.0
+        for (i in 0 until n) {
+            val idx = order[i]
+            val rawW = weights[idx]
+            val w = if (rawW.isFinite() && rawW > 0.0) rawW else 0.0
             cumulative += w
             if (cumulative >= half) return values[idx]
         }
-        return values[order.last()]
+        return values[order[n - 1]]
     }
 
-    private fun median(values: List<Double>): Double {
-        require(values.isNotEmpty())
-        val sorted = values.sorted()
-        val middle = sorted.size / 2
-        return if (sorted.size % 2 == 1) {
-            sorted[middle]
+    private fun norm2(dx: Double, dy: Double): Double = sqrt(dx * dx + dy * dy)
+
+    private fun medianPrimitive(values: DoubleArray, count: Int, scratch: DoubleArray): Double {
+        require(count > 0)
+        System.arraycopy(values, 0, scratch, 0, count)
+        java.util.Arrays.sort(scratch, 0, count)
+        val middle = count / 2
+        return if (count % 2 == 1) {
+            scratch[middle]
         } else {
-            (sorted[middle - 1] + sorted[middle]) / 2.0
+            (scratch[middle - 1] + scratch[middle]) * 0.5
         }
     }
 }

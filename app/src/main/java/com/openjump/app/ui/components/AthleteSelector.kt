@@ -1,5 +1,6 @@
 package com.openjump.app.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,17 +10,21 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -29,10 +34,17 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
@@ -74,7 +86,7 @@ fun AthleteSelector(
         onClick = { open = true },
         enabled = !loading,
         colors = buttonColors,
-        border = if (softSurface) null else ButtonDefaults.outlinedButtonBorder,
+        border = if (softSurface) null else ButtonDefaults.outlinedButtonBorder(enabled = !loading),
         shape = if (softSurface) ShapeTokens.medium else ButtonDefaults.outlinedShape,
         contentPadding = if (compact) {
             PaddingValues(horizontal = if (softSurface) Spacing.md else Spacing.sm, vertical = Spacing.xs)
@@ -142,6 +154,104 @@ fun AthleteSelector(
             }
         }
     }
+
+    if (open) {
+        AthleteSelectorSheet(
+            athletes = athletes,
+            selectedAthleteId = selectedAthleteId,
+            loading = loading,
+            onDismiss = { open = false },
+            onSelected = {
+                onAthleteSelected(it)
+                open = false
+            },
+        )
+    }
+}
+
+/** Same right-edge anchor for the profile shortcut and the athlete selector. */
+@Composable
+internal fun AthleteHeaderButton(
+    athlete: AthleteEntity?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    loading: Boolean = false,
+    changeAthlete: Boolean = false,
+) {
+    val width = LocalConfiguration.current.screenWidthDp.dp
+    val showName = width >= 340.dp && LocalDensity.current.fontScale <= 1.3f
+    val label = when {
+        loading -> stringResource(R.string.athlete_selector_loading)
+        athlete != null -> athlete.displayName
+        else -> stringResource(R.string.athlete_selector_select)
+    }
+    val description = if (changeAthlete && athlete != null) {
+        "${stringResource(R.string.athlete_selector_label)}: $label, ${stringResource(R.string.athlete_selector_change)}"
+    } else {
+        label
+    }
+    Surface(
+        onClick = onClick,
+        enabled = !loading,
+        modifier = modifier
+            .padding(end = Spacing.md)
+            .widthIn(max = (width * .32f).coerceAtMost(156.dp))
+            .semantics { contentDescription = description },
+        shape = ShapeTokens.full,
+        color = if (athlete == null && !loading) MaterialTheme.colorScheme.secondaryContainer
+            else MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Row(
+            modifier = Modifier.padding(3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+        ) {
+            when {
+                athlete != null -> AthleteAvatar(
+                    athlete.displayName, athlete.avatarKey, size = 30.dp,
+                    modifier = Modifier.clearAndSetSemantics { },
+                )
+                loading -> CircularProgressIndicator(modifier = Modifier.size(30.dp).padding(5.dp), strokeWidth = 2.dp)
+                else -> Icon(
+                    painter = painterResource(R.drawable.ic_people),
+                    contentDescription = null,
+                    modifier = Modifier.size(30.dp).padding(5.dp),
+                )
+            }
+            if (showName) {
+                Text(
+                    text = label,
+                    modifier = Modifier.weight(1f, fill = false).padding(end = Spacing.sm),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+/** Compact top-bar athlete switcher pill sharing [AthleteSelectorSheet]. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AthleteHeaderChip(
+    athletes: List<AthleteEntity>,
+    selectedAthleteId: Long?,
+    onAthleteSelected: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+    loading: Boolean = false,
+) {
+    var open by rememberSaveable { mutableStateOf(false) }
+    val selected = if (loading) null else athletes.firstOrNull { it.id == selectedAthleteId && it.archivedAt == null }
+    AthleteHeaderButton(
+        athlete = selected,
+        modifier = modifier,
+        loading = loading,
+        onClick = { open = true },
+        changeAthlete = true,
+    )
 
     if (open) {
         AthleteSelectorSheet(

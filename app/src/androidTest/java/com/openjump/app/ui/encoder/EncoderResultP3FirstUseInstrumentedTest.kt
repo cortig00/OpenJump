@@ -9,6 +9,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertContentDescriptionEquals
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
@@ -112,9 +113,12 @@ class EncoderResultP3FirstUseInstrumentedTest {
             helpBounds.height >= with(compose.density) { 48.dp.toPx() } &&
                 helpBounds.width >= with(compose.density) { 48.dp.toPx() },
         )
-        compose.onNodeWithText(text(R.string.encoder_help_metrics_intro), substring = true).assertIsDisplayed()
-        compose.onNodeWithTag("encoder-summary-help").performClick()
+        compose.onNodeWithTag("encoder-summary-help")
+            .assertContentDescriptionEquals(text(R.string.encoder_understand_metrics))
+            .performClick()
         assertHelpSheetVisible()
+        compose.onNodeWithText(text(R.string.encoder_help_metrics_intro)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.encoder_guide_example, text(R.string.encoder_metric_mcv))).assertIsDisplayed()
     }
 
     @Test

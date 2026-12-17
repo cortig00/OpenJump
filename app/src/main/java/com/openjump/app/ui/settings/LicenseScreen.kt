@@ -10,7 +10,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -29,7 +32,9 @@ private fun bundledLicenseText(context: android.content.Context): String =
 @Composable
 fun LicenseScreen(onBack: () -> Unit) {
     val context = LocalContext.current
-    val licenseText = remember(context) { bundledLicenseText(context) }
+    val licenseText by produceState<String?>(initialValue = null, key1 = context) {
+        value = withContext(Dispatchers.IO) { bundledLicenseText(context) }
+    }
     Scaffold(
         topBar = {
             OpenJumpTopAppBar(
@@ -63,13 +68,16 @@ fun LicenseScreen(onBack: () -> Unit) {
                 )
             }
             item {
-                androidx.compose.foundation.text.selection.SelectionContainer {
-                    Text(
-                        text = licenseText,
-                        modifier = Modifier.fillMaxWidth(),
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                val loadedText = licenseText
+                if (loadedText != null) {
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Text(
+                            text = loadedText,
+                            modifier = Modifier.fillMaxWidth(),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
                 }
             }
         }

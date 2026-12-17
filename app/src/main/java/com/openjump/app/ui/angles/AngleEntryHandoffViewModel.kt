@@ -9,6 +9,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.openjump.app.OpenJumpApp
 import com.openjump.app.data.AthleteRepository
+import com.openjump.app.data.mobility.MobilityTest
 import com.openjump.app.video.VideoUriGrantReconciler
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -415,14 +416,21 @@ internal class AngleEntryHandoffCoordinator(
     }
 }
 
+/** Exercise placement & mobility context selected in the Angles hub for the launched video session. */
+internal data class AngleEntryExerciseContext(
+    val template: AnglePlacementTemplate = AnglePlacementTemplate.FREE,
+    val mobilityTest: MobilityTest? = null,
+)
+
 /**
- * Thin entry-owned ViewModel. Only the selected athlete id is serialized (a primitive), never a URI,
- * capture or draft: after process death an orphaned external result is ignored and the user starts again.
+ * Thin entry-owned ViewModel. Only the selected athlete id and lightweight exercise context are
+ * serialized (primitives), never a URI, capture or draft: after process death an orphaned external
+ * result is ignored and the user starts again.
  */
 internal class AngleEntryHandoffViewModel(
     grants: VideoUriGrantReconciler,
     athleteValidator: AngleEntryAthleteValidator,
-    savedStateHandle: SavedStateHandle,
+    private val savedStateHandle: SavedStateHandle,
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     requestReconciliation: () -> Unit = {},
 ) : ViewModel() {
@@ -464,6 +472,22 @@ internal class AngleEntryHandoffViewModel(
 
     fun cancel(originToken: String? = null) = coordinator.cancel(originToken)
 
+    fun setExerciseContext(template: AnglePlacementTemplate, mobilityTest: MobilityTest?) {
+        savedStateHandle[KEY_EXERCISE_TEMPLATE] = template.key
+        if (mobilityTest == null) {
+            savedStateHandle.remove<String>(KEY_EXERCISE_MOBILITY)
+        } else {
+            savedStateHandle[KEY_EXERCISE_MOBILITY] = mobilityTest.name
+        }
+    }
+
+    fun currentExerciseContext(): AngleEntryExerciseContext {
+        val template = AnglePlacementTemplate.fromKey(savedStateHandle.get<String>(KEY_EXERCISE_TEMPLATE))
+        val mobilityTest = savedStateHandle.get<String>(KEY_EXERCISE_MOBILITY)
+            ?.let { raw -> MobilityTest.entries.firstOrNull { it.name == raw } }
+        return AngleEntryExerciseContext(template = template, mobilityTest = mobilityTest)
+    }
+
     override fun onCleared() {
         // A popped entry is an intentional abandon; a configuration change retains the ViewModel.
         coordinator.close()
@@ -472,6 +496,8 @@ internal class AngleEntryHandoffViewModel(
 
     companion object {
         internal const val KEY_SELECTED_ATHLETE_ID = "angles_intro_selected_athlete_id"
+        internal const val KEY_EXERCISE_TEMPLATE = "angles_entry_exercise_template"
+        internal const val KEY_EXERCISE_MOBILITY = "angles_entry_exercise_mobility"
 
         val Factory: ViewModelProvider.Factory = viewModelFactory {
             initializer {

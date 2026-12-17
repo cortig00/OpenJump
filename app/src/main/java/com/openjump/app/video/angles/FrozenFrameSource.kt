@@ -188,7 +188,7 @@ data class FrozenFrameSourceLimits(
         const val MAX_ALLOWED_SNAPSHOT_BYTES = 16L * 1024L * 1024L * 1024L
         const val DEFAULT_FREE_SPACE_RESERVE_BYTES = 64L * 1024L * 1024L
         const val MAX_ALLOWED_FREE_SPACE = 1024L * 1024L * 1024L
-        const val DEFAULT_COPY_BUFFER_BYTES = 64 * 1024
+        const val DEFAULT_COPY_BUFFER_BYTES = 256 * 1024
     }
 }
 
@@ -451,12 +451,10 @@ internal object SourceSnapshotCopier {
                         )
                     }
                 }
-                try {
-                    output.fd.sync()
-                } catch (_: IOException) {
-                    // La durabilidad física no es un requisito del contrato: el snapshot se usa en
-                    // esta sesión; si el proceso muere se descarta y se vuelve a abrir la fuente.
-                }
+                // No fsync(): physical durability is not part of the contract because this snapshot
+                // is transient cache for the current session; flushing to the OS page cache suffices
+                // and avoids 300ms-1.5s eMMC stalls on budget Android devices.
+                output.flush()
             }
             if (declaredLengthBytes != UNKNOWN_LENGTH && total != declaredLengthBytes) {
                 return SnapshotSealResult.Failed(

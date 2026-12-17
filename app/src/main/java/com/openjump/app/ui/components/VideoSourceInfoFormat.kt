@@ -95,17 +95,20 @@ object VideoSourceInfoFormat {
 
     fun hasGaps(gapCount: Int): Boolean = gapCount > 0
 
+    private val formatCache = ThreadLocal.withInitial { HashMap<Pair<Locale, Int>, NumberFormat>() }
+
+    private fun cachedFormat(locale: Locale, decimals: Int): NumberFormat =
+        formatCache.get()!!.getOrPut(locale to decimals) {
+            NumberFormat.getNumberInstance(locale).apply {
+                isGroupingUsed = false
+                minimumFractionDigits = decimals
+                maximumFractionDigits = decimals
+            }
+        }
+
     private fun oneDecimal(locale: Locale, value: Double): String =
-        NumberFormat.getNumberInstance(locale).apply {
-            isGroupingUsed = false
-            minimumFractionDigits = 1
-            maximumFractionDigits = 1
-        }.format(value)
+        cachedFormat(locale, 1).format(value)
 
     private fun integer(locale: Locale, value: Long): String =
-        NumberFormat.getNumberInstance(locale).apply {
-            isGroupingUsed = false
-            minimumFractionDigits = 0
-            maximumFractionDigits = 0
-        }.format(value)
+        cachedFormat(locale, 0).format(value)
 }

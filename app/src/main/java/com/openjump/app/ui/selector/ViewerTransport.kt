@@ -2,14 +2,16 @@ package com.openjump.app.ui.selector
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.OptIn
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import com.openjump.app.BuildConfig
 import com.openjump.app.R
@@ -18,8 +20,10 @@ import com.openjump.app.video.VideoFrameIndexer
 import com.openjump.app.video.ViewerFrameAlignment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -74,6 +78,9 @@ class ViewerTransport(
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
+    private val _playbackSpeed = MutableStateFlow(1.0f)
+    val playbackSpeed: StateFlow<Float> = _playbackSpeed.asStateFlow()
+
     private val frameAlignment = ViewerFrameAlignment()
     private var scrubbingActive = false
     @Volatile
@@ -82,6 +89,18 @@ class ViewerTransport(
 
     private var viewerSuspendedForExport = false
     private var viewerSuspendedForResult = false
+
+    @Volatile
+    private var latestPlayingPtsUs: Long = C.TIME_UNSET
+    @Volatile
+    private var lastPlayingUiPublishMs: Long = 0L
+    @Volatile
+    private var earlyFirstFramePtsUs: Long = C.TIME_UNSET
+
+    private fun resetPlayingThrottle() {
+        latestPlayingPtsUs = C.TIME_UNSET
+        lastPlayingUiPublishMs = 0L
+    }
 
     private val frameMetadataListener = VideoFrameMetadataListener { presentationTimeUs, _, _, _ ->
         onFrameAboutToBeRendered(presentationTimeUs)
@@ -140,7 +159,29 @@ class ViewerTransport(
         }
     }
 
+    private fun buildExoPlayer(uri: Uri, seekPositionMs: Long): ExoPlayer {
+        return AnalysisExoPlayerFactory.create(context, disableAudio = true).apply {
+            addListener(playerListener)
+            setVideoFrameMetadataListener(frameMetadataListener)
+            playWhenReady = false
+            playbackParameters = PlaybackParameters(_playbackSpeed.value)
+            setMediaItem(MediaItem.fromUri(uri))
+            if (seekPositionMs > 0L) seekTo(seekPositionMs)
+            prepare()
+        }
+    }
+
+    private fun releasePlayerInstance(exoPlayer: ExoPlayer?) {
+        if (exoPlayer == null) return
+        if (_player.value === exoPlayer) _player.value = null
+        exoPlayer.clearVideoFrameMetadataListener(frameMetadataListener)
+        exoPlayer.removeListener(playerListener)
+        exoPlayer.release()
+    }
+
     private suspend fun openVideo() {
+        var earlyPlayer: ExoPlayer? = null
+        var indexDeferred: Deferred<VideoFrameIndex>? = null
         try {
             val uri = session.videoUri
             if (uri == null) {
@@ -149,37 +190,56 @@ class ViewerTransport(
                 return
             }
 
-            val index = session.frameIndex ?: withContext(Dispatchers.IO) {
-                val indexingContext = coroutineContext
-                VideoFrameIndexer.indexFromUri(context, uri) { indexingContext.ensureActive() }
-            }.also { session.setVideo(uri, it) }
-
-            require(index.frameCount > 0) { "El vídeo no contiene frames analizables." }
-
-            val initialIndex = session.currentFrameIndex.coerceIn(0, index.frameCount - 1)
-            frameAlignment.rebase(initialIndex)
-            _displayState.value = FrameDisplayState(
-                requestedIndex = initialIndex,
-                mode = ViewerTransportMode.SEEKING,
-            )
-
-            val exoPlayer = ExoPlayer.Builder(context)
-                .setSeekParameters(SeekParameters.EXACT)
-                .build()
-                .apply {
-                    addListener(playerListener)
-                    setVideoFrameMetadataListener(frameMetadataListener)
-                    volume = 0f
-                    playWhenReady = false
-                    setMediaItem(MediaItem.fromUri(uri))
-                    seekTo(index.timeOf(initialIndex) / 1_000L)
-                    prepare()
+            val cachedIndex = session.frameIndex
+            if (cachedIndex == null && session.currentFrameIndex == 0) {
+                earlyFirstFramePtsUs = C.TIME_UNSET
+                indexDeferred = scope.async(Dispatchers.IO) {
+                    val indexingContext = coroutineContext
+                    VideoFrameIndexer.indexFromUri(context, uri) { indexingContext.ensureActive() }
                 }
+                earlyPlayer = buildExoPlayer(uri, seekPositionMs = 0L)
+                _player.value = earlyPlayer
+                val index = indexDeferred.await()
+                require(index.frameCount > 0) { "El vídeo no contiene frames analizables." }
+                frameAlignment.rebase(0)
+                val earlyPts = earlyFirstFramePtsUs
+                earlyFirstFramePtsUs = C.TIME_UNSET
+                session.setVideo(uri, index)
+                val baseDisplay = FrameDisplayState(
+                    requestedIndex = 0,
+                    mode = ViewerTransportMode.SEEKING,
+                )
+                if (earlyPts != C.TIME_UNSET) {
+                    val aligned = frameAlignment.align(index, earlyPts)
+                    _displayState.value = baseDisplay.rendered(aligned.renderedIndex, aligned.canonicalPtsUs)
+                    _loading.value = false
+                } else {
+                    _displayState.value = baseDisplay
+                }
+            } else {
+                val index = cachedIndex ?: withContext(Dispatchers.IO) {
+                    val indexingContext = coroutineContext
+                    VideoFrameIndexer.indexFromUri(context, uri) { indexingContext.ensureActive() }
+                }.also { session.setVideo(uri, it) }
 
-            _player.value = exoPlayer
+                require(index.frameCount > 0) { "El vídeo no contiene frames analizables." }
+
+                val initialIndex = session.currentFrameIndex.coerceIn(0, index.frameCount - 1)
+                frameAlignment.rebase(initialIndex)
+                _displayState.value = FrameDisplayState(
+                    requestedIndex = initialIndex,
+                    mode = ViewerTransportMode.SEEKING,
+                )
+
+                _player.value = buildExoPlayer(uri, index.timeOf(initialIndex) / 1_000L)
+            }
         } catch (cancelled: CancellationException) {
+            indexDeferred?.cancel()
+            releasePlayerInstance(earlyPlayer)
             throw cancelled
         } catch (e: Exception) {
+            indexDeferred?.cancel()
+            releasePlayerInstance(earlyPlayer)
             Log.w(TAG, "Failed to open or index video uri=${session.videoUri}", e)
             _error.value = formatAnalyzeError(
                 baseMessage = context.getString(R.string.selector_error_analyze_video),
@@ -206,6 +266,7 @@ class ViewerTransport(
         val index = session.frameIndex ?: return
         val clamped = requestedIndex.coerceIn(0, index.frameCount - 1)
         onFrameRequested()
+        resetPlayingThrottle()
         _player.value?.pause()
         _displayState.update { it.request(clamped, mode) }
         _loading.value = viewerLoadingAfterRequest(_displayState.value)
@@ -226,8 +287,23 @@ class ViewerTransport(
      * desde este callback es imposible sin cambiar de hilo y especulativo sobre el estado.
      */
     private fun onFrameAboutToBeRendered(playerPtsUs: Long) {
-        val index: VideoFrameIndex = session.frameIndex ?: return
+        val index: VideoFrameIndex? = session.frameIndex
+        if (index == null) {
+            earlyFirstFramePtsUs = playerPtsUs
+            return
+        }
         if (index.frameCount == 0) return
+
+        if (_displayState.value.mode == ViewerTransportMode.PLAYING) {
+            latestPlayingPtsUs = playerPtsUs
+            val nowMs = SystemClock.elapsedRealtime()
+            if (!shouldPublishPlayingFrameUi(nowMs, lastPlayingUiPublishMs, PLAYING_UI_UPDATE_INTERVAL_MS)) {
+                return
+            }
+            lastPlayingUiPublishMs = nowMs
+        } else {
+            resetPlayingThrottle()
+        }
 
         // Ver ViewerFrameAlignment: el desfase se fija con la primera salida, que se
         // asume correspondiente al seek inicial exacto, y se reutiliza después.
@@ -246,6 +322,7 @@ class ViewerTransport(
         val exoPlayer = _player.value ?: return
         scrubReleaseJob?.cancel()
         scrubEndRequested = false
+        resetPlayingThrottle()
         exoPlayer.pause()
         if (!scrubbingActive) {
             exoPlayer.setScrubbingModeEnabled(true)
@@ -309,6 +386,7 @@ class ViewerTransport(
         scrubReleaseJob?.cancel()
         scrubReleaseJob = null
         finishScrubbing()
+        resetPlayingThrottle()
         if (exoPlayer.playbackState == Player.STATE_ENDED) {
             exoPlayer.seekToDefaultPosition()
             _displayState.update { it.request(0, ViewerTransportMode.PLAYING) }
@@ -326,9 +404,22 @@ class ViewerTransport(
         scrubReleaseJob = null
         if (scrubbingActive) finishScrubbing()
         exoPlayer.pause()
+        val pendingPtsUs = latestPlayingPtsUs
+        resetPlayingThrottle()
+        val index = session.frameIndex
+        if (pendingPtsUs != C.TIME_UNSET && index != null && index.frameCount > 0) {
+            val aligned = frameAlignment.align(index, pendingPtsUs)
+            _displayState.update { it.rendered(aligned.renderedIndex, aligned.canonicalPtsUs) }
+        }
         val paused = _displayState.value.pauseAtRendered()
         _displayState.value = paused
         paused.renderedIndex?.let(session::setFrameIndex)
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val safe = speed.takeIf { it.isFinite() && it > 0f } ?: 1.0f
+        _playbackSpeed.value = safe
+        _player.value?.playbackParameters = PlaybackParameters(safe)
     }
 
     /**
@@ -344,6 +435,8 @@ class ViewerTransport(
         val exoPlayer = _player.value ?: return
 
         if (_displayState.value.isPlaying) return
+        if (_displayState.value.renderedIndex == null && exoPlayer.playbackState == Player.STATE_BUFFERING) return
+        resetPlayingThrottle()
         _displayState.update { it.request(requested, ViewerTransportMode.SEEKING) }
         _loading.value = viewerLoadingAfterRequest(_displayState.value)
 
@@ -386,6 +479,7 @@ class ViewerTransport(
         if (exoPlayer == null) return
 
         onFrameRequested()
+        resetPlayingThrottle()
         exoPlayer.pause()
         _displayState.update { it.request(clamped, ViewerTransportMode.SEEKING) }
         _loading.value = viewerLoadingAfterRequest(_displayState.value)
@@ -433,12 +527,7 @@ class ViewerTransport(
 
     /** Suelta el player en el mismo punto y orden que el onCleared original. */
     fun release() {
-        _player.value?.let { exoPlayer ->
-            exoPlayer.clearVideoFrameMetadataListener(frameMetadataListener)
-            exoPlayer.removeListener(playerListener)
-            exoPlayer.release()
-        }
-        _player.value = null
+        releasePlayerInstance(_player.value)
     }
 
     private fun formatAnalyzeError(
@@ -484,5 +573,12 @@ class ViewerTransport(
     companion object {
         private const val TAG = "ViewerTransport"
         internal const val STEP_SCRUB_RELEASE_MS = 300L
+        private const val PLAYING_UI_UPDATE_INTERVAL_MS = 33L
     }
 }
+
+internal fun shouldPublishPlayingFrameUi(
+    nowElapsedMs: Long,
+    lastPublishMs: Long,
+    intervalMs: Long = 33L,
+): Boolean = lastPublishMs == 0L || nowElapsedMs - lastPublishMs >= intervalMs

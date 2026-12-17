@@ -26,7 +26,7 @@ class ExperienceModeStore(context: Context) {
         val stored = preferences.getString(KEY, null)
         if (stored == LEGACY_BOTH) {
             // Both used the same team hub as Coach. Preserve that screen after upgrading.
-            preferences.edit().putString(KEY, ExperienceMode.COACH.name).commit()
+            preferences.edit().putString(KEY, ExperienceMode.COACH.name).apply()
         }
         return decode(stored)
     }

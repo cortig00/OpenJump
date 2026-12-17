@@ -682,9 +682,9 @@ class AngleWorkspaceRootGestureInstrumentedTest {
         }
         rule.waitForIdle()
         assertEquals("el preview no muta el dominio", before, host.frame(frameA).editor)
-        // Todas las rutas de Guardar deben estar inhibidas mientras el preview está activo.
+        // Todas las rutas de Guardar y menús deben estar inhibidas mientras el preview está activo.
         rule.onNodeWithTag(ANGLE_WORKSPACE_SAVE_TAG).assertIsNotEnabled()
-        rule.onNodeWithTag(ANGLE_WORKSPACE_PRECISION_TAG).assertIsNotEnabled()
+        rule.onNodeWithTag(ANGLE_WORKSPACE_OVERFLOW_TAG).assertIsNotEnabled()
         // Tras soltar, el commit es exactamente uno y no hay escrituras V2/PNG por el gesto.
         arena.performTouchInput { up(0) }
         rule.waitUntil(timeoutMillis = 20_000) { host.frame(frameA).editor != before }

@@ -110,6 +110,7 @@ internal fun EncoderDefaultLoadsSheet(
                 LazyColumn(Modifier.weight(1f, fill = false).testTag("default-loads-list")) {
                     items(EncoderExercise.entries, key = { it.name }) { exercise ->
                         ListItem(
+                            leadingContent = { ExerciseIcon(exercise) },
                             headlineContent = { Text(loadExerciseTitle(exercise)) },
                             trailingContent = {
                                 Text(

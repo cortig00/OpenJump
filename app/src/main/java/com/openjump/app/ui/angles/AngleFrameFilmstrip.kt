@@ -9,15 +9,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -33,10 +36,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.openjump.app.R
 import com.openjump.app.angles.AngleFrameId
@@ -98,6 +103,7 @@ internal fun AngleFrameFilmstrip(
     onSelectVideo: () -> Unit,
     onSelectFrame: (AngleFrameId) -> Unit,
     modifier: Modifier = Modifier,
+    angleSummary: ((AngleMultiFrameItem) -> String?)? = null,
 ) {
     val frames = session?.frames.orEmpty()
     // Época de la sesión que se está pintando: el mismo id de fotograma puede reaparecer en otra
@@ -105,35 +111,59 @@ internal fun AngleFrameFilmstrip(
     // fuente y generación, no solo por id.
     val sourceIdentity = session?.sourceIdentity
     val generation = session?.generation
-    LazyRow(
-        modifier = modifier.testTag(ANGLE_WORKSPACE_FILMSTRIP_TAG),
-        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-        contentPadding = PaddingValues(
-            horizontal = Spacing.screenHorizontal,
-            vertical = Spacing.xs,
-        ),
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag(ANGLE_WORKSPACE_FILMSTRIP_TAG),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        item(key = "video", contentType = "video") {
+        Box(
+            modifier = Modifier.padding(
+                start = Spacing.screenHorizontal,
+                top = 4.dp,
+                bottom = 4.dp,
+                end = Spacing.xs,
+            ),
+        ) {
             FilmstripVideoTile(
                 selected = activeFrameId == null,
                 enabled = enabled,
                 onClick = onSelectVideo,
             )
         }
-        items(items = frames, key = { it.frameId.value }, contentType = { "frame" }) { frame ->
-            FilmstripThumbnail(
-                frameId = frame.frameId,
-                sourceIdentity = sourceIdentity,
-                generation = generation,
-                ordinal = frame.anchor.frameIndex + 1,
-                sourcePtsUs = frame.anchor.sourcePtsUs,
-                capture = frame.capture,
-                hasCompleteMeasurement = frame.hasCompleteMeasurement,
-                selected = frame.frameId == activeFrameId,
-                enabled = enabled,
-                viewModel = viewModel,
-                onClick = { onSelectFrame(frame.frameId) },
-            )
+        LazyRow(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+            contentPadding = PaddingValues(
+                end = Spacing.screenHorizontal,
+                top = 4.dp,
+                bottom = 4.dp,
+            ),
+        ) {
+            items(items = frames, key = { it.frameId.value }, contentType = { "frame" }) { frame ->
+                FilmstripThumbnail(
+                    frameId = frame.frameId,
+                    sourceIdentity = sourceIdentity,
+                    generation = generation,
+                    ordinal = frame.anchor.frameIndex + 1,
+                    sourcePtsUs = frame.anchor.sourcePtsUs,
+                    capture = frame.capture,
+                    hasCompleteMeasurement = frame.hasCompleteMeasurement,
+                    measuredLabel = angleSummary?.invoke(frame),
+                    selected = frame.frameId == activeFrameId,
+                    enabled = enabled,
+                    viewModel = viewModel,
+                    onClick = { onSelectFrame(frame.frameId) },
+                )
+            }
+            if (activeFrameId != null) {
+                item(key = "add-frame-shortcut", contentType = { "add-frame" }) {
+                    FilmstripAddFramePill(
+                        enabled = enabled,
+                        onClick = onSelectVideo,
+                    )
+                }
+            }
         }
     }
 }
@@ -152,38 +182,92 @@ private fun FilmstripVideoTile(
     }
     Box(
         modifier = Modifier
-            .width(76.dp)
-            .height(66.dp)
-            .clip(ShapeTokens.small)
-            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .height(48.dp)
+            .widthIn(min = 72.dp)
+            .clip(ShapeTokens.medium)
+            .background(
+                if (selected) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+            )
             .then(
                 if (selected) {
                     Modifier.border(
                         BorderStroke(2.dp, MaterialTheme.colorScheme.primary),
-                        ShapeTokens.small,
+                        ShapeTokens.medium,
                     )
                 } else {
-                    Modifier
+                    Modifier.border(
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                        ShapeTokens.medium,
+                    )
                 },
             )
             .clickable(enabled = enabled, onClick = onClick)
             .semantics { contentDescription = description }
-            .testTag(ANGLE_WORKSPACE_VIDEO_TILE_TAG),
+            .testTag(ANGLE_WORKSPACE_VIDEO_TILE_TAG)
+            .padding(horizontal = Spacing.sm),
         contentAlignment = Alignment.Center,
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
-            Text(
-                text = "▶",
-                style = MaterialTheme.typography.labelMedium,
-                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            Icon(
+                painter = painterResource(R.drawable.ic_videocam),
+                contentDescription = null,
+                tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
             )
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@Composable
+private fun FilmstripAddFramePill(
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val captureDesc = stringResource(R.string.angle_workspace_capture)
+    Box(
+        modifier = Modifier
+            .height(48.dp)
+            .widthIn(min = 48.dp)
+            .clip(ShapeTokens.medium)
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .border(
+                BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                ShapeTokens.medium,
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .semantics { contentDescription = captureDesc }
+            .padding(horizontal = Spacing.sm),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Text(
+                text = "+",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Icon(
+                painter = painterResource(R.drawable.ic_videocam),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(15.dp),
             )
         }
     }
@@ -198,6 +282,7 @@ private fun FilmstripThumbnail(
     sourcePtsUs: Long,
     capture: AngleDraftCapturePhase,
     hasCompleteMeasurement: Boolean,
+    measuredLabel: String?,
     selected: Boolean,
     enabled: Boolean,
     viewModel: AngleEditorViewModel,
@@ -245,67 +330,95 @@ private fun FilmstripThumbnail(
     }
     val lease = thumbLease?.takeIf { it.isOpen }
     val timestamp = angleFrameTimestampLabel(sourcePtsUs)
-    Box(
+    Row(
         modifier = Modifier
-            .width(88.dp)
-            .aspectRatio(4f / 3f)
-            .clip(ShapeTokens.small)
+            .height(48.dp)
+            .clip(ShapeTokens.medium)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .then(
                 if (selected) {
                     Modifier.border(
                         BorderStroke(2.dp, MaterialTheme.colorScheme.primary),
-                        ShapeTokens.small,
+                        ShapeTokens.medium,
                     )
                 } else {
-                    Modifier
+                    Modifier.border(
+                        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                        ShapeTokens.medium,
+                    )
                 },
             )
             .clickable(enabled = enabled, onClick = onClick)
             .semantics { contentDescription = description }
             .testTag(angleWorkspaceThumbTag(frameId)),
-        contentAlignment = Alignment.Center,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (lease != null) {
-            // Píxeles exactos del lease: sin copia, sin escalado a disco y sin caché.
-            Image(
-                bitmap = lease.bitmap.asImageBitmap(),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.padding(Spacing.xs),
-            ) {
-                Text(text = status, style = MaterialTheme.typography.labelSmall)
+        Box(
+            modifier = Modifier
+                .width(68.dp)
+                .fillMaxHeight()
+                .background(Color.Black),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (lease != null) {
+                // Píxeles exactos del lease: sin copia, sin escalado a disco y sin caché.
+                val imageBitmap = remember(lease.bitmap) { lease.bitmap.asImageBitmap() }
+                Image(
+                    bitmap = imageBitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text(
+                    text = "#$ordinal",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White.copy(alpha = 0.7f),
+                )
             }
         }
-        Text(
-            text = timestamp,
-            style = MaterialTheme.typography.labelSmall,
-            color = Color.White,
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .background(Color.Black.copy(alpha = 0.55f))
-                .padding(horizontal = 2.dp),
-        )
-        if (hasCompleteMeasurement) {
-            // Marca de medición completa con píldora de contraste legible sobre cualquier vídeo.
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(4.dp)
-                    .size(18.dp)
-                    .background(MaterialTheme.colorScheme.primary, CircleShape),
-                contentAlignment = Alignment.Center,
-            ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp),
+            verticalArrangement = Arrangement.Center,
+        ) {
+            if (measuredLabel != null) {
                 Text(
-                    text = "✓",
-                    style = MaterialTheme.typography.labelSmall,
+                    text = measuredLabel,
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                     fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onPrimary,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Text(
+                        text = "#$ordinal",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (hasCompleteMeasurement) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_check),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(11.dp),
+                        )
+                    }
+                }
+            } else {
+                Text(
+                    text = "#$ordinal",
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = timestamp,
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
                 )
             }
         }

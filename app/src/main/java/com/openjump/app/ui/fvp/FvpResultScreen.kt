@@ -24,7 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
@@ -638,7 +638,7 @@ private fun FvpResultSectionTabs(
     currentPage: Int,
     onSectionSelected: (FvpResultSection) -> Unit,
 ) {
-    ScrollableTabRow(
+    PrimaryScrollableTabRow(
         selectedTabIndex = currentPage.coerceIn(FvpResultSection.entries.indices),
         modifier = Modifier.fillMaxWidth().testTag("fvp-sections-tabs"),
         edgePadding = Spacing.screenHorizontal,

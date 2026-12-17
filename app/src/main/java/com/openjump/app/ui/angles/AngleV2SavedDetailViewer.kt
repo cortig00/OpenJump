@@ -11,7 +11,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -24,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyListState
@@ -55,6 +58,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import com.openjump.app.angles.AngleClinicalMath
+import com.openjump.app.angles.AngleMarkers
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -552,26 +557,29 @@ private fun FrameImageViewport(
                     modifier = Modifier.padding(Spacing.sm),
                 )
 
-                is AngleV2SavedImage.Available -> Image(
-                    bitmap = image.bitmap.asImageBitmap(),
-                    contentDescription = stringResource(
-                        R.string.angle_multi_frame_frame_label,
-                        frame.displayFrameNumber,
-                    ),
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .testTag(ANGLE_V2_SAVED_CARD_IMAGE_TAG)
-                        // La imagen también abre la ampliación, pero el botón explícito de al lado es la
-                        // vía garantizada: el gesto nunca es la única forma de ampliar.
-                        .clickable(
-                            onClickLabel = stringResource(
-                                R.string.angle_detail_expand_frame,
-                                frame.displayFrameNumber,
-                            ),
-                            onClick = onOpen,
+                is AngleV2SavedImage.Available -> {
+                    val imageBitmap = remember(image.bitmap) { image.bitmap.asImageBitmap() }
+                    Image(
+                        bitmap = imageBitmap,
+                        contentDescription = stringResource(
+                            R.string.angle_multi_frame_frame_label,
+                            frame.displayFrameNumber,
                         ),
-                )
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag(ANGLE_V2_SAVED_CARD_IMAGE_TAG)
+                            // La imagen también abre la ampliación, pero el botón explícito de al lado es la
+                            // vía garantizada: el gesto nunca es la única forma de ampliar.
+                            .clickable(
+                                onClickLabel = stringResource(
+                                    R.string.angle_detail_expand_frame,
+                                    frame.displayFrameNumber,
+                                ),
+                                onClick = onOpen,
+                            ),
+                    )
+                }
             }
         }
     }
@@ -681,16 +689,32 @@ private fun MarksSection(frame: AngleV2SavedDetailFrame) {
     }
 }
 
-/** Grados reales de la marca, o su motivo de no medible: nunca un 0° falso. */
+/** Grados clínicos de la marca según la plantilla usada, o motivo de no medible. */
 @Composable
 private fun MarkDegrees(mark: AngleSavedDetailMark, locale: Locale, degreesFormat: String) {
-    val degrees = mark.degrees
+    val rawDegrees = mark.degrees
+    if (rawDegrees == null) {
+        Text(
+            stringResource(R.string.angle_saved_value_invalid),
+            style = MaterialTheme.typography.bodyLarge,
+        )
+        return
+    }
+    val titles = rememberAngleTemplateTitles(locale)
+    val template = resolveTemplateForMarkName(mark.name, titles) ?: AnglePlacementTemplate.FREE
+    val numberFormat = remember(locale) {
+        NumberFormat.getNumberInstance(locale).apply {
+            minimumFractionDigits = 1
+            maximumFractionDigits = 1
+        }
+    }
+    val reading = AngleClinicalMath.evaluate(
+        AngleMarkers(mark.pointA, mark.pointB, mark.pointC),
+        rawDegrees,
+        template.readingFormula,
+    )
     Text(
-        if (degrees != null) {
-            degreesFormat.format(formatAngleSavedDegrees(degrees, locale))
-        } else {
-            stringResource(R.string.angle_saved_value_invalid)
-        },
+        formatClinicalDegrees(reading, template.readingFormula, numberFormat, degreesFormat),
         style = MaterialTheme.typography.bodyLarge,
     )
 }
@@ -836,10 +860,10 @@ internal fun AngleV2AnalysisImagePanel(
         // Fallos de verificación y diferencias de extracción SIEMPRE visibles junto a la imagen: son
         // lo que cambia cómo se lee el resultado y no se esconden en Información.
         ExtractionNotice(frame)
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(Spacing.xs),
         ) {
             if (available != null) {
                 TextButton(onClick = { expanded = true }, modifier = Modifier.heightIn(min = 48.dp)) {
@@ -881,6 +905,13 @@ internal fun AngleV2AnalysisImagePanel(
 internal fun AngleV2AlignedMarkRows(frame: AngleV2SavedDetailFrame) {
     val locale = currentAppLocale()
     val degreesFormat = stringResource(R.string.angle_degrees_value)
+    val templateTitles = rememberAngleTemplateTitles(locale)
+    val numberFormat = remember(locale) {
+        NumberFormat.getNumberInstance(locale).apply {
+            minimumFractionDigits = 1
+            maximumFractionDigits = 1
+        }
+    }
     Text(
         stringResource(
             R.string.angle_saved_marks_title,
@@ -899,12 +930,22 @@ internal fun AngleV2AlignedMarkRows(frame: AngleV2SavedDetailFrame) {
         return
     }
     frame.marks.forEachIndexed { index, mark ->
-        if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
         Row(
             modifier = Modifier.fillMaxWidth().padding(vertical = Spacing.sm),
             horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            mark.colorArgb?.let { argb ->
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .background(
+                            Color(argb).copy(alpha = if (mark.visible) 1f else 0.35f),
+                            CircleShape,
+                        ),
+                )
+            }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
                 Text(mark.name, style = MaterialTheme.typography.bodyLarge)
                 if (!mark.visible) {
@@ -916,13 +957,21 @@ internal fun AngleV2AlignedMarkRows(frame: AngleV2SavedDetailFrame) {
                 }
             }
             val degrees = mark.degrees
+            val formattedValue = if (degrees != null) {
+                val template = resolveTemplateForMarkName(mark.name, templateTitles) ?: AnglePlacementTemplate.FREE
+                val reading = AngleClinicalMath.evaluate(
+                    AngleMarkers(mark.pointA, mark.pointB, mark.pointC),
+                    degrees,
+                    template.readingFormula,
+                )
+                formatClinicalDegrees(reading, template.readingFormula, numberFormat, degreesFormat)
+            } else {
+                stringResource(R.string.angle_saved_value_invalid)
+            }
             Text(
-                text = if (degrees != null) {
-                    degreesFormat.format(formatAngleSavedDegrees(degrees, locale))
-                } else {
-                    stringResource(R.string.angle_saved_value_invalid)
-                },
-                style = MaterialTheme.typography.titleMedium,
+                text = formattedValue,
+                style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                fontWeight = FontWeight.SemiBold,
                 textAlign = TextAlign.End,
             )
         }
@@ -1167,18 +1216,17 @@ internal fun AngleV2GalleryImageBox(
                 modifier = Modifier.padding(Spacing.sm),
             )
 
-            is AngleV2SavedImage.Available -> Image(
-                bitmap = image.bitmap.asImageBitmap(),
-                contentDescription = stringResource(
-                    R.string.angle_multi_frame_frame_label,
-                    frame.displayFrameNumber,
-                ),
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag(ANGLE_V2_SAVED_GALLERY_IMAGE_TAG)
-                    .clickable(onClickLabel = openLabel, onClick = onSelect),
-            )
+            is AngleV2SavedImage.Available -> {
+                val imageBitmap = remember(image.bitmap) { image.bitmap.asImageBitmap() }
+                Image(
+                    bitmap = imageBitmap,
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag(ANGLE_V2_SAVED_GALLERY_IMAGE_TAG),
+                )
+            }
         }
     }
     if (selected) {
@@ -1362,20 +1410,23 @@ private fun AngleDetailImageDialog(
             // integridad declarada) y NUNCA con el tamaño del contenedor: abrir/cerrar el panel de
             // desplazamiento o un cambio de alto disponible no vuelve a 1×.
             val viewportState = remember(request) { mutableStateOf(AngleDetailViewport()) }
-            var viewport by viewportState
+            val currentZoom by remember(viewportState) {
+                androidx.compose.runtime.derivedStateOf { viewportState.value.zoom }
+            }
             var container by containerState
             // Al cambiar el área disponible se REAJUSTA, no se reinicia: se conserva el zoom y sólo
             // se vuelve a acotar el desplazamiento a los límites nuevos.
             LaunchedEffect(container, frame.imageWidth, frame.imageHeight) {
                 if (container.width <= 0 || container.height <= 0) return@LaunchedEffect
+                val current = viewportState.value
                 val reclamped = angleDetailClampViewport(
-                    viewport = viewport,
+                    viewport = current,
                     containerWidth = container.width.toFloat(),
                     containerHeight = container.height.toFloat(),
                     imageWidth = frame.imageWidth,
                     imageHeight = frame.imageHeight,
                 )
-                if (reclamped != viewport) viewport = reclamped
+                if (reclamped != current) viewportState.value = reclamped
             }
             val widthPx = container.width.toFloat()
             val heightPx = container.height.toFloat()
@@ -1423,6 +1474,32 @@ private fun AngleDetailImageDialog(
                         // El handler se recrea con la PETICIÓN COMPLETA (no con el id de fotograma):
                         // cambia de raíz, de clave o de integridad declarada y no arrastra estado.
                         .pointerInput(request) {
+                            detectTapGestures(
+                                onDoubleTap = { tapOffset ->
+                                    val size = containerState.value
+                                    if (size.width <= 0 || size.height <= 0) return@detectTapGestures
+                                    val current = viewportState.value
+                                    val next = if (current.zoom > ANGLE_DETAIL_MIN_ZOOM + 0.05f) {
+                                        AngleDetailViewport()
+                                    } else {
+                                        angleDetailTransformGesture(
+                                            viewport = current,
+                                            zoomChange = 2.5f,
+                                            panX = 0f,
+                                            panY = 0f,
+                                            centroidX = tapOffset.x,
+                                            centroidY = tapOffset.y,
+                                            containerWidth = size.width.toFloat(),
+                                            containerHeight = size.height.toFloat(),
+                                            imageWidth = frame.imageWidth,
+                                            imageHeight = frame.imageHeight,
+                                        )
+                                    }
+                                    if (next != current) viewportState.value = next
+                                },
+                            )
+                        }
+                        .pointerInput(request) {
                             detectTransformGestures(panZoomLock = true) { centroid, pan, zoomChange, _ ->
                                 val size = containerState.value
                                 if (size.width <= 0 || size.height <= 0) return@detectTransformGestures
@@ -1444,8 +1521,9 @@ private fun AngleDetailImageDialog(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
+                    val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
                     Image(
-                        bitmap = bitmap.asImageBitmap(),
+                        bitmap = imageBitmap,
                         contentDescription = stringResource(
                             R.string.angle_multi_frame_frame_label,
                             frame.displayFrameNumber,
@@ -1455,17 +1533,18 @@ private fun AngleDetailImageDialog(
                             .fillMaxSize()
                             .testTag(ANGLE_V2_SAVED_DIALOG_IMAGE_TAG)
                             // Estado de vista realmente aplicado al bitmap (zoom/pan acotados).
-                            .semantics { angleDetailViewport = viewport }
+                            .semantics { angleDetailViewport = viewportState.value }
                             .graphicsLayer {
-                                scaleX = viewport.zoom
-                                scaleY = viewport.zoom
-                                translationX = viewport.panX
-                                translationY = viewport.panY
+                                val vp = viewportState.value
+                                scaleX = vp.zoom
+                                scaleY = vp.zoom
+                                translationX = vp.panX
+                                translationY = vp.panY
                             },
                     )
                 }
                 ViewportControls(
-                    zoom = viewport.zoom,
+                    zoom = currentZoom,
                     onZoomIn = {
                         updateFromControls { current, w, h ->
                             angleDetailZoomBy(
@@ -1601,7 +1680,7 @@ private fun ViewportControls(
                 onClick = onZoomIn,
             )
             ViewerIconButton(
-                iconRes = R.drawable.ic_angle_collapse,
+                iconRes = R.drawable.ic_refresh,
                 label = stringResource(R.string.angle_polish_control_fit),
                 onClick = onReset,
             )
@@ -1695,7 +1774,7 @@ private fun ViewerIconButton(
 ) {
     val tint = when {
         !enabled -> Color.White.copy(alpha = 0.35f)
-        selected -> com.openjump.app.ui.theme.DarkPrimary
+        selected -> MaterialTheme.colorScheme.primary
         else -> Color.White.copy(alpha = 0.9f)
     }
     IconButton(

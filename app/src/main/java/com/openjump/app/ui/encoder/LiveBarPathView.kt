@@ -182,6 +182,9 @@ internal fun LiveBarPathCard(
                 )
             }
 
+            val dash = androidx.compose.runtime.remember {
+                PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+            }
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -190,10 +193,21 @@ internal fun LiveBarPathCard(
                 val pts = snapshot.points
                 if (pts.size < 2) return@Canvas
 
-                val minY = pts.minOf { it.yMeters }
-                val maxY = pts.maxOf { it.yMeters }
-                val minX = pts.minOf { it.xMeters }
-                val maxX = pts.maxOf { it.xMeters }
+                var minY = Double.POSITIVE_INFINITY
+                var maxY = Double.NEGATIVE_INFINITY
+                var minX = Double.POSITIVE_INFINITY
+                var maxX = Double.NEGATIVE_INFINITY
+                var rawMaxConcV = Double.NEGATIVE_INFINITY
+                for (i in pts.indices) {
+                    val p = pts[i]
+                    if (p.yMeters < minY) minY = p.yMeters
+                    if (p.yMeters > maxY) maxY = p.yMeters
+                    if (p.xMeters < minX) minX = p.xMeters
+                    if (p.xMeters > maxX) maxX = p.xMeters
+                    if (p.phase == LiveMovementPhase.CONCENTRIC && p.velocityYMps > rawMaxConcV) {
+                        rawMaxConcV = p.velocityYMps
+                    }
+                }
                 val ySpan = (maxY - minY).coerceAtLeast(0.12)
                 val xHalfSpan = max(max(abs(minX), abs(maxX)), ySpan * 0.45).coerceAtLeast(0.08)
 
@@ -214,7 +228,6 @@ internal fun LiveBarPathCard(
                 )
 
                 // Vertical plumb line at X = 0
-                val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
                 drawLine(
                     color = if (darkHudStyle) Color.White.copy(alpha = 0.28f) else Color.Gray.copy(alpha = 0.4f),
                     start = Offset(centerX, padY),
@@ -223,11 +236,7 @@ internal fun LiveBarPathCard(
                     pathEffect = dash,
                 )
 
-                val maxConcV = pts
-                    .filter { it.phase == LiveMovementPhase.CONCENTRIC }
-                    .maxOfOrNull { it.velocityYMps }
-                    ?.coerceAtLeast(0.35)
-                    ?: 0.80
+                val maxConcV = if (rawMaxConcV.isFinite()) rawMaxConcV.coerceAtLeast(0.35) else 0.80
 
                 val strokePx = if (darkHudStyle) 2.5.dp.toPx() else 3.dp.toPx()
                 for (i in 1 until pts.size) {

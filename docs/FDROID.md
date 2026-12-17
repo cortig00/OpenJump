@@ -2,10 +2,11 @@
 
 OpenJump uses a **single application and release variant**, not an `fdroid` flavor.
 Its identity stays `com.openjump.app`. Initial F-Droid inclusion is the historical
-**1.0 / versionCode 7** build (MR !51299, merged into `fdroiddata` master); the
-current release is **1.2.2 / versionCode 10**, detected automatically from the
-annotated `v1.2.2` tag. The Google Play AAB and upload key are not modified or
-rebuilt by this work. See the measured [validation results](FDROID_VALIDATION.md)
+**1.0 / versionCode 7** build (MR !51299, merged into `fdroiddata` master). OpenJump **1.6.0 / versionCode 15** uses the annotated
+`v1.6.0` tag. The [official recipe](https://gitlab.com/fdroid/fdroiddata/-/blob/master/metadata/com.openjump.app.yml)
+reads stable versions from `version.properties`. F-Droid builds and signs each
+update independently. The following audit describes the original submission.
+See the measured [validation results](FDROID_VALIDATION.md)
 and [submission package](FDROID_SUBMISSION.md).
 
 ## Current official status (2026-10-25)
@@ -179,7 +180,7 @@ planning; independent signing is a deliberate first-release decision.
    source commit (`8cd1fea`) and `v1.0` when advancing the public branch; do not
    squash or orphan the inclusion commit.
 2. Increase `VERSION_CODE` monotonically, update `VERSION_NAME` and add
-   `changelogs/<new-code>.txt` in all eight locales. Stable names after 1.0 currently
+   `changelogs/<new-code>.txt` in all supported locales. Stable names after 1.0 currently
    follow the existing MAJOR.MINOR.PATCH validation. Choose a name/tag not already
    used in any release repository, including historical development tags.
 3. Run metadata checks, normal build/lint/tests and the F-Droid scanner. Commit the

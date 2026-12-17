@@ -69,12 +69,39 @@ class AngleEditorWorkspaceInstrumentedTest {
     }
 
     @Test
+    fun horizontalReferenceCompletesOnlyActiveFrameAndComparisonIsReadOnly() {
+        harness.openMultiFrameSession()
+        val first = harness.captureFrame(3)
+        harness.markAngle(first)
+        val second = harness.captureFrame(9)
+        val points = AngleMultiFrameFlowHarness.SECOND_ANGLE.take(2)
+        points.forEach { harness.viewModel.placeMultiFramePoint(second, it) }
+        rule.setContent {
+            OpenJumpTheme {
+                AngleEditorWorkspace(viewModel = harness.viewModel, onCloseRequest = {})
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithTag("angle-ref-horizontal").assertIsEnabled().performClick()
+        rule.waitUntil(timeoutMillis = 20_000) { harness.frame(second).editor.angles.size == 1 }
+        val markers = harness.frame(second).editor.angles.single().markers
+        assertEquals(points[1].y, markers.c.y, 0.00001)
+        assertTrue(markers.c.x < points[1].x)
+        rule.onNodeWithTag(ANGLE_WORKSPACE_OVERFLOW_TAG).performClick()
+        rule.onNodeWithTag("angle-compare-action").performClick()
+        rule.onNodeWithTag("angle-comparison").assertExists()
+        assertEquals(markers, harness.frame(second).editor.angles.single().markers)
+        assertEquals(1, harness.frame(first).editor.angles.size)
+        assertEquals(0L, harness.v2RootCount())
+    }
+
+    @Test
     fun workspacePreparaCapturaTernaYGuardaUnaRaizConUnSoloGuardar() {
         // Preapertura: ni fotogramas ni sesión preparada antes de componer.
         assertEquals(0, angleMultiFrameFrameCount(harness.viewModel.multiFrameState.value))
         assertTrue(harness.viewModel.multiFrameState.value is AngleMultiFrameState.NotOpened)
-        assertFalse(
-            "El gate de producto compilado debe seguir apagado aunque la prueba monte la rama.",
+        assertTrue(
+            "El flujo multi-fotograma de ángulos está habilitado en producto.",
             ANGLE_MULTI_FRAME_SAVE_UI_ENABLED,
         )
         var closeRequests = 0

@@ -2,10 +2,10 @@ package com.openjump.app.ui.history
 
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
@@ -52,10 +52,12 @@ class HistoryFilterRecreationInstrumentedTest {
     fun encoderDraftRestoresCoherentlyAcrossActivityRecreationAndAppliesCanonicalSpeed() {
         val context = composeRule.activity
         setFilterContent()
-        composeRule.onNodeWithText(context.getString(R.string.history_family_jump)).assertIsSelected()
+        composeRule.onNodeWithText(context.getString(R.string.history_family_jump)).assertExists()
+        composeRule.onNodeWithTag("filter-FAMILY").performClick()
         composeRule.onNodeWithText(context.getString(R.string.history_family_encoder)).performClick()
-        composeRule.onNodeWithContentDescription(context.getString(R.string.history_protocol_exercise)).performClick()
+        composeRule.onNodeWithTag("filter-SERIES").performClick()
         composeRule.onNodeWithText(context.getString(R.string.exercise_bench_press)).performClick()
+        composeRule.onNodeWithTag("filter-RANGE").performScrollTo().performClick()
         composeRule.onAllNodes(hasSetTextAction()).get(0).performTextInput("2.5")
         composeRule.waitForIdle()
 
@@ -63,11 +65,12 @@ class HistoryFilterRecreationInstrumentedTest {
         setFilterContent()
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithText(context.getString(R.string.history_family_encoder)).assertIsSelected()
-        composeRule.onNodeWithText(context.getString(R.string.exercise_bench_press)).assertExists()
         composeRule.onNodeWithText(context.getString(R.string.history_metric_min) + " (m/s)").assertExists()
         composeRule.onNodeWithText("2.5").assertExists()
-        composeRule.onNodeWithText(context.getString(R.string.history_show_results)).performClick()
+        composeRule.onNodeWithTag("history-apply").performClick()
+        composeRule.onNodeWithText(context.getString(R.string.history_family_encoder)).assertExists()
+        composeRule.onNodeWithText(context.getString(R.string.exercise_bench_press)).assertExists()
+        composeRule.onNodeWithTag("history-apply").performClick()
         composeRule.runOnIdle {
             val filters = requireNotNull(applied)
             assertEquals(HistoryFamily.ENCODER, filters.family)

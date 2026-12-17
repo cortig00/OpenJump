@@ -99,10 +99,22 @@ data class HorizontalJumpDraft(
         val frameIndex = calibrationFrameIndex ?: return this
         return if (isPointA) {
             if (calibrationPointA == null) return this
-            copy(calibrationPointA = point, calibrationFrameIndex = frameIndex, calibration = null)
+            copy(
+                calibrationPointA = point,
+                calibrationFrameIndex = frameIndex,
+                calibration = null,
+                startPoint = null,
+                landingHeel = null,
+            )
         } else {
             if (calibrationPointB == null) return this
-            copy(calibrationPointB = point, calibrationFrameIndex = frameIndex, calibration = null)
+            copy(
+                calibrationPointB = point,
+                calibrationFrameIndex = frameIndex,
+                calibration = null,
+                startPoint = null,
+                landingHeel = null,
+            )
         }
     }
 

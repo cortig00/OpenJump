@@ -41,30 +41,71 @@ interface DataExportDao {
         "(:afterIdText IS NULL OR CAST(id AS TEXT) > :afterIdText) ORDER BY CAST(id AS TEXT) LIMIT :limit")
     suspend fun athletePage(afterIdText: String?, limit: Int): List<ExportAthleteRow>
 
-    /** One keyset over both families; separate limited queries can drop tie rows. */
-    @Query("SELECT * FROM (" +
-        "SELECT a.id AS id, a.dateTime AS dateTime, CAST(a.id AS TEXT) AS idText, a.athleteId AS athleteId, a.testingSessionId AS testingSessionId, " +
+    @Query("SELECT a.id AS id, a.dateTime AS dateTime, CAST(a.id AS TEXT) AS idText, a.athleteId AS athleteId, a.testingSessionId AS testingSessionId, " +
         "ath.displayName AS athleteName, ath.birthDate AS athleteBirthDate, ath.sex AS athleteSex, ts.groupNameSnapshot AS groupNameSnapshot, 'jump' AS kind, " +
         "a.protocolId AS protocolId, CAST(NULL AS TEXT) AS exercise, CAST(NULL AS REAL) AS loadKg, CAST(NULL AS INTEGER) AS analysisVersion, " +
         "a.primaryMetricKey AS primaryMetricKey, a.primaryMetricValue AS primaryMetricValue, a.primaryMetricUnit AS primaryMetricUnit, a.notes AS notes, " +
-        "(SELECT at.id FROM attempts at LEFT JOIN attempt_metrics pm ON pm.attemptId = at.id WHERE at.assessmentId = a.id AND pm.ordinal = 0 AND pm.key = a.primaryMetricKey AND pm.unit = a.primaryMetricUnit AND pm.value = a.primaryMetricValue ORDER BY at.ordinal, at.id LIMIT 1) AS primaryAttemptId, " +
-        "(SELECT at.side FROM attempts at LEFT JOIN attempt_metrics pm ON pm.attemptId = at.id WHERE at.assessmentId = a.id AND pm.ordinal = 0 AND pm.key = a.primaryMetricKey AND pm.unit = a.primaryMetricUnit AND pm.value = a.primaryMetricValue ORDER BY at.ordinal, at.id LIMIT 1) AS primarySide, " +
-        "(SELECT at.ordinal FROM attempts at LEFT JOIN attempt_metrics pm ON pm.attemptId = at.id WHERE at.assessmentId = a.id AND pm.ordinal = 0 AND pm.key = a.primaryMetricKey AND pm.unit = a.primaryMetricUnit AND pm.value = a.primaryMetricValue ORDER BY at.ordinal, at.id LIMIT 1) AS primaryOrdinal, " +
-        "(SELECT at.dropHeightCm FROM attempts at LEFT JOIN attempt_metrics pm ON pm.attemptId = at.id WHERE at.assessmentId = a.id AND pm.ordinal = 0 AND pm.key = a.primaryMetricKey AND pm.unit = a.primaryMetricUnit AND pm.value = a.primaryMetricValue ORDER BY at.ordinal, at.id LIMIT 1) AS primaryDropHeightCm, " +
-        "(SELECT at.distanceCm FROM attempts at LEFT JOIN attempt_metrics pm ON pm.attemptId = at.id WHERE at.assessmentId = a.id AND pm.ordinal = 0 AND pm.key = a.primaryMetricKey AND pm.unit = a.primaryMetricUnit AND pm.value = a.primaryMetricValue ORDER BY at.ordinal, at.id LIMIT 1) AS primaryDistanceCm, " +
+        "CAST(NULL AS INTEGER) AS primaryAttemptId, CAST(NULL AS TEXT) AS primarySide, CAST(NULL AS INTEGER) AS primaryOrdinal, " +
+        "CAST(NULL AS REAL) AS primaryDropHeightCm, CAST(NULL AS REAL) AS primaryDistanceCm, " +
         "CAST(NULL AS INTEGER) AS totalRepetitions, CAST(NULL AS INTEGER) AS validRepetitions, CAST(NULL AS REAL) AS bestMcv, CAST(NULL AS REAL) AS setVelocityLoss " +
         "FROM assessments a LEFT JOIN athletes ath ON ath.id = a.athleteId LEFT JOIN testing_sessions ts ON ts.id = a.testingSessionId " +
-        "UNION ALL " +
-        "SELECT s.id AS id, s.dateTime AS dateTime, CAST(s.id AS TEXT) AS idText, s.athleteId AS athleteId, s.testingSessionId AS testingSessionId, " +
+        "WHERE (:afterDate IS NULL OR a.dateTime > :afterDate OR (a.dateTime = :afterDate AND (:afterKind < 'jump' OR (:afterKind = 'jump' AND CAST(a.id AS TEXT) > :afterIdText)))) " +
+        "ORDER BY a.dateTime, CAST(a.id AS TEXT) LIMIT :limit")
+    suspend fun jumpMeasurementRootsPage(afterDate: Long?, afterKind: String, afterIdText: String, limit: Int): List<ExportMeasurementRow>
+
+    @Query("SELECT s.id AS id, s.dateTime AS dateTime, CAST(s.id AS TEXT) AS idText, s.athleteId AS athleteId, s.testingSessionId AS testingSessionId, " +
         "ath.displayName AS athleteName, ath.birthDate AS athleteBirthDate, ath.sex AS athleteSex, ts.groupNameSnapshot AS groupNameSnapshot, 'encoder' AS kind, " +
         "CAST(NULL AS TEXT) AS protocolId, s.exercise AS exercise, s.loadKg AS loadKg, s.analysisVersion AS analysisVersion, " +
         "CAST(NULL AS TEXT) AS primaryMetricKey, CAST(NULL AS REAL) AS primaryMetricValue, CAST(NULL AS TEXT) AS primaryMetricUnit, s.notes AS notes, " +
         "CAST(NULL AS INTEGER) AS primaryAttemptId, CAST(NULL AS TEXT) AS primarySide, CAST(NULL AS INTEGER) AS primaryOrdinal, CAST(NULL AS REAL) AS primaryDropHeightCm, CAST(NULL AS REAL) AS primaryDistanceCm, " +
         "s.totalRepetitions AS totalRepetitions, s.validRepetitions AS validRepetitions, s.bestMcv AS bestMcv, s.setVelocityLoss AS setVelocityLoss " +
-        "FROM encoder_sessions s LEFT JOIN athletes ath ON ath.id = s.athleteId LEFT JOIN testing_sessions ts ON ts.id = s.testingSessionId" +
-        ") WHERE (:afterDate IS NULL OR dateTime > :afterDate OR (dateTime = :afterDate AND (kind > :afterKind OR (kind = :afterKind AND idText > :afterIdText)))) " +
-        "ORDER BY dateTime, kind, idText LIMIT :limit")
-    suspend fun measurementPage(afterDate: Long?, afterKind: String, afterIdText: String, limit: Int): List<ExportMeasurementRow>
+        "FROM encoder_sessions s LEFT JOIN athletes ath ON ath.id = s.athleteId LEFT JOIN testing_sessions ts ON ts.id = s.testingSessionId " +
+        "WHERE (:afterDate IS NULL OR s.dateTime > :afterDate OR (s.dateTime = :afterDate AND (:afterKind < 'encoder' OR (:afterKind = 'encoder' AND CAST(s.id AS TEXT) > :afterIdText)))) " +
+        "ORDER BY s.dateTime, CAST(s.id AS TEXT) LIMIT :limit")
+    suspend fun encoderMeasurementRootsPage(afterDate: Long?, afterKind: String, afterIdText: String, limit: Int): List<ExportMeasurementRow>
+
+    @Query("SELECT a.id AS assessmentId, at.id AS attemptId, at.side AS side, at.ordinal AS ordinal, " +
+        "at.dropHeightCm AS dropHeightCm, at.distanceCm AS distanceCm " +
+        "FROM assessments a JOIN attempts at ON at.assessmentId = a.id " +
+        "JOIN attempt_metrics pm ON pm.attemptId = at.id " +
+        "WHERE a.id IN (:assessmentIds) AND pm.ordinal = 0 AND pm.`key` = a.primaryMetricKey " +
+        "AND pm.unit = a.primaryMetricUnit AND pm.value = a.primaryMetricValue " +
+        "ORDER BY a.id, at.ordinal, at.id")
+    suspend fun primaryAttemptRowsForAssessments(assessmentIds: List<Long>): List<ExportPrimaryAttemptRow>
+
+    /** One keyset over both families with per-branch pushdown and batched primary-attempt lookup. */
+    @Transaction
+    suspend fun measurementPage(afterDate: Long?, afterKind: String, afterIdText: String, limit: Int): List<ExportMeasurementRow> {
+        if (limit <= 0) return emptyList()
+        val jumps = jumpMeasurementRootsPage(afterDate, afterKind, afterIdText, limit)
+        val encoders = encoderMeasurementRootsPage(afterDate, afterKind, afterIdText, limit)
+        val merged = (jumps + encoders).sortedWith(
+            compareBy<ExportMeasurementRow>({ it.dateTime }, { it.kind.orEmpty() }, { it.idText }),
+        ).take(limit)
+        val jumpIds = merged.filter { it.kind == "jump" }.map { it.id }
+        if (jumpIds.isEmpty()) return merged
+        val primaryByAssessment = HashMap<Long, ExportPrimaryAttemptRow>(jumpIds.size)
+        jumpIds.chunked(500).forEach { chunk ->
+            primaryAttemptRowsForAssessments(chunk).forEach { row ->
+                primaryByAssessment.putIfAbsent(row.assessmentId, row)
+            }
+        }
+        return merged.map { row ->
+            if (row.kind != "jump") {
+                row
+            } else {
+                val primary = primaryByAssessment[row.id]
+                if (primary == null) row
+                else row.copy(
+                    primaryAttemptId = primary.attemptId,
+                    primarySide = primary.side,
+                    primaryOrdinal = primary.ordinal,
+                    primaryDropHeightCm = primary.dropHeightCm,
+                    primaryDistanceCm = primary.distanceCm,
+                )
+            }
+        }
+    }
 
     @Query("SELECT a.dateTime AS parentDateTime, a.id AS assessmentId, CAST(a.id AS TEXT) AS parentIdText, " +
         "at.id AS attemptId, at.ordinal AS attemptOrdinal, at.side, at.dropHeightCm, at.distanceCm, " +
@@ -398,6 +439,15 @@ data class ExportMeasurementRow(
     val notes: String? = null,
     /** Internal SQL tie-breaker; never serialized. */
     val kind: String? = null,
+)
+
+data class ExportPrimaryAttemptRow(
+    val assessmentId: Long,
+    val attemptId: Long,
+    val side: String?,
+    val ordinal: Int,
+    val dropHeightCm: Double?,
+    val distanceCm: Double?,
 )
 
 data class ExportJumpDetailRow(

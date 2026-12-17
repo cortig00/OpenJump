@@ -191,8 +191,8 @@ fun fit(
         if (it.pushOffM <= MIN_PUSH_OFF_M || it.pushOffM > MAX_PUSH_OFF_M) {
             throw FvpInputError("pushOffM must be in ($MIN_PUSH_OFF_M, $MAX_PUSH_OFF_M] (${it.conditionId})")
         }
-        if (it.forceN < 0.0 || it.velocityMps < 0.0) {
-            throw FvpInputError("force/velocity must be >= 0 (${it.conditionId})")
+        if (it.forceN <= 0.0 || it.velocityMps <= 0.0 || it.powerW <= 0.0) {
+            throw FvpInputError("force, velocity and power must be > 0 (${it.conditionId})")
         }
     }
     sourceFps?.let {
@@ -210,16 +210,27 @@ fun fit(
         sxx += dv * dv
         sxy += dv * (it.forceN - meanF)
     }
-    if (sxx == 0.0) {
-        throw FvpInputError("all measured velocities are identical: slope undefined")
+    if (!sxx.isFinite() || sxx == 0.0 || !sxy.isFinite() || !meanV.isFinite() || !meanF.isFinite()) {
+        throw FvpInputError("all measured velocities are identical or regression overflowed: slope undefined")
     }
     val slope = sxy / sxx // dF/dV; fisica: negativa.
     val sfv = -slope
     val f0 = meanF + sfv * meanV // == meanF - slope*meanV (intercepto V=0).
+    val f0Rel = f0 / bodyMassKg
+    if (!slope.isFinite() || !sfv.isFinite() || !f0.isFinite() || !f0Rel.isFinite()) {
+        throw FvpInputError("regression parameters overflowed to non-finite values")
+    }
 
-    val physical = sfv > 0.0 && f0 > 0.0
-    val v0 = if (physical) f0 / sfv else Double.NaN
-    val pmax = if (physical) f0 * v0 / 4.0 else Double.NaN
+    val rawV0 = if (sfv > 0.0 && f0 > 0.0) f0 / sfv else Double.NaN
+    val rawPmax = if (rawV0.isFinite() && rawV0 > 0.0) f0 * rawV0 / 4.0 else Double.NaN
+    val rawPmaxRel = if (rawPmax.isFinite() && rawPmax > 0.0) rawPmax / bodyMassKg else Double.NaN
+    val physical = sfv > 0.0 && f0 > 0.0 &&
+        rawV0.isFinite() && rawV0 > 0.0 &&
+        rawPmax.isFinite() && rawPmax > 0.0 &&
+        rawPmaxRel.isFinite() && rawPmaxRel > 0.0
+    val v0 = if (physical) rawV0 else Double.NaN
+    val pmax = if (physical) rawPmax else Double.NaN
+    val pmaxRel = if (physical) rawPmaxRel else Double.NaN
 
     var sse = 0.0
     var sst = 0.0
@@ -230,7 +241,7 @@ fun fit(
         val dev = it.forceN - meanF
         sst += dev * dev
     }
-    val r2 = if (sst == 0.0) Double.NaN else 1.0 - sse / sst
+    val r2 = if (!sst.isFinite() || sst == 0.0 || !sse.isFinite()) Double.NaN else (1.0 - sse / sst).coerceIn(0.0, 1.0)
 
     val vMin = points.minOf { it.velocityMps }
     val vMax = points.maxOf { it.velocityMps }
@@ -241,8 +252,8 @@ fun fit(
     if (n < RECOMMENDED_MIN_CONDITIONS) warnings += FvpWarning.FEW_POINTS
     if (vMax - vMin < MIN_VELOCITY_RANGE_MPS) warnings += FvpWarning.NARROW_VELOCITY_RANGE
     if (r2.isFinite() && r2 < MIN_R2) warnings += FvpWarning.LOW_R2
-    if (!physical || v0.isNaN() || v0 <= 0.0) warnings += FvpWarning.NON_PHYSICAL
-    if (physical && v0.isFinite() && f0.isFinite() && vMax > 0.0 && fMax > 0.0 &&
+    if (!physical) warnings += FvpWarning.NON_PHYSICAL
+    if (physical && vMax > 0.0 && fMax > 0.0 &&
         (v0 / vMax > MAX_EXTRAPOLATION_FACTOR || f0 / fMax > MAX_EXTRAPOLATION_FACTOR)
     ) {
         warnings += FvpWarning.HIGH_EXTRAPOLATION
@@ -261,8 +272,8 @@ fun fit(
         vMaxMps = vMax,
         fMinN = fMin,
         fMaxN = fMax,
-        f0RelNPerKg = f0 / bodyMassKg,
-        pmaxRelWPerKg = pmax / bodyMassKg,
+        f0RelNPerKg = f0Rel,
+        pmaxRelWPerKg = pmaxRel,
         warnings = warnings,
     )
 }

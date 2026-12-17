@@ -96,10 +96,10 @@ class SavedBilateralResultViewModel(private val id: Long, private val repository
         }
     }
 
-    fun retryNote() {
+    fun retryNote(onSuccess: () -> Unit = {}) {
         when (_noteState.value.pendingAction) {
-            ResultNotesAction.SAVE -> saveNote()
-            ResultNotesAction.DELETE -> deleteNote()
+            ResultNotesAction.SAVE -> saveNote(onSuccess)
+            ResultNotesAction.DELETE -> deleteNote(onSuccess)
             null -> Unit
         }
     }

@@ -1,7 +1,5 @@
 plugins {
-    // Sin version: el plugin Kotlin (2.1.20) ya esta en el classpath via el catalogo raiz
-    // (libs.plugins.kotlin-android); declarar version aqui conflicta con ese classpath.
-    kotlin("jvm")
+    alias(libs.plugins.kotlin.jvm)
 }
 
 kotlin {

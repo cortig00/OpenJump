@@ -41,8 +41,8 @@ internal data class AngleWorkspaceLayoutPlan(
     val minTargetDp: Int = 48,
 )
 
-/** Alto real de la tira de miniaturas (56dp) más su padding vertical: se reserva aparte. */
-private const val PORTRAIT_FILMSTRIP_RESERVE_DP = 64
+/** Alto real de la tira compacta de fotogramas (48dp) más su padding vertical (8dp). */
+private const val PORTRAIT_FILMSTRIP_RESERVE_DP = 56
 
 /** Orientación de presentación a partir de los constraints: más ancho que alto es apaisado. */
 internal fun angleWorkspacePresentationOrientation(

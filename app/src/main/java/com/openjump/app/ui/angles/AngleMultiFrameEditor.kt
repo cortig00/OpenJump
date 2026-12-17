@@ -451,6 +451,9 @@ internal fun AngleMultiFrameEditorScreen(
         multiFrame = multiFrame,
         saveState = saveState,
     ),
+    /** Guía de colocación activa (solo texto de orientación). No participa en la colocación. */
+    placementTemplate: AnglePlacementTemplate = AnglePlacementTemplate.DEFAULT,
+    onPlacementTemplateChange: (AnglePlacementTemplate) -> Unit = {},
 ) {
     val backDescription = stringResource(R.string.angle_multi_frame_back)
     // En vuelo: ni salir ni cerrar. El guardado está leyendo la geometría y los leases de las
@@ -497,6 +500,10 @@ internal fun AngleMultiFrameEditorScreen(
                 onNavigationClick = requestBackToViewer,
                 navigationContentDescription = backDescription,
                 actions = {
+                    AnglePlacementTemplateAction(
+                        template = placementTemplate,
+                        onTemplateChange = onPlacementTemplateChange,
+                    )
                     TextButton(
                         onClick = onClose,
                         enabled = !saving,
@@ -621,6 +628,7 @@ internal fun AngleMultiFrameEditorScreen(
                     saving = saving,
                     viewportExpanded = viewportExpanded,
                     onViewportExpandedChange = { viewportExpanded = it },
+                    placementTemplate = placementTemplate,
                 )
             }
         }
@@ -714,6 +722,7 @@ private fun ReadyContent(
     /** Visor ampliado: solo presentación; no reorienta, no recrea superficie ni toca la sesión. */
     viewportExpanded: Boolean = false,
     onViewportExpandedChange: (Boolean) -> Unit = {},
+    placementTemplate: AnglePlacementTemplate = AnglePlacementTemplate.DEFAULT,
 ) {
     val locale = currentAppLocale()
     val numberFormat = remember(locale) {
@@ -1138,6 +1147,7 @@ private fun ReadyContent(
                         draftPointCount = draftPoints.size,
                         selectedAngle = selectedAngle,
                         onModeChange = { mode = it },
+                        placementTemplate = placementTemplate,
                         onAddAngle = { mode = AngleOverlayMode.PLACEMENT },
                         onCancelDraft = {
                             activeFrameId?.let { report(actions.onCancelDraft(it)) }
@@ -1401,6 +1411,7 @@ private fun modeControls(
     onModeChange: (AngleOverlayMode) -> Unit,
     onAddAngle: () -> Unit,
     onCancelDraft: () -> Unit,
+    placementTemplate: AnglePlacementTemplate = AnglePlacementTemplate.DEFAULT,
 ) {
     Column(
         modifier = Modifier
@@ -1453,11 +1464,8 @@ private fun modeControls(
         }
         Text(
             text = when {
-                mode == AngleOverlayMode.PLACEMENT -> stringResource(
-                    R.string.angle_placement_hint,
-                    markerName(draftPointCount),
-                    (draftPointCount + 1).coerceAtMost(3),
-                )
+                mode == AngleOverlayMode.PLACEMENT ->
+                    anglePlacementHintText(placementTemplate, draftPointCount)
 
                 mode == AngleOverlayMode.FRAMING -> stringResource(R.string.angle_framing_hint)
 

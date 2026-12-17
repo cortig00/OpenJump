@@ -12,7 +12,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -149,6 +152,8 @@ class RecordingModeSettingsInstrumentedTest {
 
         compose.onNodeWithTag("settings-fps-jumps-120").assertIsSelected()
         compose.onNodeWithTag("settings-fps-encoder-60").assertIsSelected()
+        compose.onNodeWithText(strings.getString(R.string.settings_frame_interval, 1000.0 / 120)).assertExists()
+        compose.onNodeWithText(strings.getString(R.string.settings_frame_interval, 1000.0 / 60)).assertExists()
         dismissPicker()
 
         // Fresh render with a fresh CameraSettings instance persists both selections.
@@ -171,10 +176,21 @@ class RecordingModeSettingsInstrumentedTest {
             .assertIsDisplayed()
             .assertTextEquals(strings.getString(R.string.settings_camera_fps_title))
         compose.onNodeWithTag("settings-fps-jumps").assertIsDisplayed()
-        compose.onNodeWithTag("settings-fps-encoder").assertIsDisplayed()
-        compose.onNodeWithTag("settings-fps-jumps-120").assertIsDisplayed()
-        compose.onNodeWithTag("settings-fps-encoder-60").assertIsDisplayed()
+        compose.onNodeWithTag("settings-fps-jumps-120").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("settings-fps-encoder-60").performScrollTo().assertIsDisplayed()
         dismissPicker()
+    }
+
+    @Test
+    fun unsupportedRatesAreDisabledWithoutReplacingTheStoredPreference() {
+        compose.setContent {
+            OpenJumpTheme {
+                FrameRateCard("Test", "fps", 240, setOf(30, 60)) { error("No automatic replacement") }
+            }
+        }
+        compose.onNodeWithTag("fps-120").assertIsNotEnabled()
+        compose.onNodeWithTag("fps-240").assertIsSelected().assertIsNotEnabled()
+        compose.onNodeWithTag("fps-60").assertIsDisplayed()
     }
 
     private companion object {

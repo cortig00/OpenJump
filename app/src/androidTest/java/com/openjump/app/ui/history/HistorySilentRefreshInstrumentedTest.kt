@@ -14,6 +14,9 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.swipeUp
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.initializer
@@ -31,6 +34,7 @@ import com.openjump.app.data.HistoryQuery
 import com.openjump.app.data.angles.AngleHistoryObservation
 import com.openjump.app.ui.angles.AngleNavigationSandbox
 import com.openjump.app.ui.theme.OpenJumpTheme
+import java.time.LocalDate
 import java.util.Collections
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
@@ -141,6 +145,67 @@ class HistorySilentRefreshInstrumentedTest {
     fun tearDown() {
         viewModelStore.clear()
         if (::sandbox.isInitialized) sandbox.closeDatabases()
+    }
+
+    @Test
+    fun localMidnightSeparatesDaysWithoutRepeatingHeaders() {
+        mountGraph()
+        val midnight = startOfDay(LocalDate.now())
+        val rows = v2Rows(1L..3L).mapIndexed { index, row ->
+            row.copy(dateTime = midnight + 1 - index)
+        }
+        runBlocking { pages.send(observation(rows)) }
+        rule.waitUntil(timeoutMillis = TIMEOUT) { viewModel.state.value.items.size == 3 }
+        rule.onAllNodesWithText(context.getString(R.string.history_today)).assertCountEquals(1)
+        rule.onAllNodesWithText(context.getString(R.string.history_yesterday)).assertCountEquals(1)
+    }
+
+    @Test
+    fun fiveRowsRemainStableAfterSlowFastAndReverseScrolls() {
+        mountGraph()
+        rule.waitUntil(timeoutMillis = TIMEOUT) { requests.size == 1 }
+        runBlocking { pages.send(observation(v2Rows(1L..5L))) }
+        rule.waitUntil(timeoutMillis = TIMEOUT) { viewModel.state.value.items.size == 5 }
+
+        val list = rule.onNodeWithTag("history-list")
+        val filters = rule.onNodeWithTag("history-filters")
+        val viewport = list.fetchSemanticsNode().boundsInRoot
+        val filterBounds = filters.fetchSemanticsNode().boundsInRoot
+        val firstTop = anchorTop(1L)
+        fun checkViewport() {
+            assertEquals(viewport, list.fetchSemanticsNode().boundsInRoot)
+            assertEquals(filterBounds, filters.assertIsDisplayed().fetchSemanticsNode().boundsInRoot)
+        }
+        list.performTouchInput { swipeUp(durationMillis = 900) }
+        checkViewport()
+        list.performTouchInput { swipeUp(durationMillis = 120) }
+        checkViewport()
+        rule.onNodeWithTag(rowTag(5L)).assertIsDisplayed()
+        list.performTouchInput { swipeDown(durationMillis = 650) }
+        checkViewport()
+        list.performTouchInput { swipeDown(durationMillis = 140) }
+        checkViewport()
+        rule.onNodeWithTag("history-search").assertIsDisplayed()
+        assertEquals(firstTop, anchorTop(1L), 0.5f)
+    }
+
+    @Test
+    fun changingQueryRestartsAtControlsAndShortResultsKeepTheSameViewport() {
+        mountGraph()
+        val list = rule.onNodeWithTag("history-list")
+        val viewport = list.fetchSemanticsNode().boundsInRoot
+        for (size in listOf(30, 3, 0, 1, 6, 10)) {
+            if (size != 30) rule.runOnIdle { viewModel.setFilters(HistoryFilters(search = "test-$size")) }
+            runBlocking { pages.send(observation(v2Rows(1L..size.toLong()))) }
+            rule.waitUntil(timeoutMillis = TIMEOUT) {
+                val state = viewModel.state.value
+                !state.loading && !state.error && state.items.size == size
+            }
+            rule.onNodeWithTag("history-search").assertIsDisplayed()
+            list.performTouchInput { swipeUp(durationMillis = 200) }
+            assertEquals(viewport, list.fetchSemanticsNode().boundsInRoot)
+            rule.onNodeWithTag("history-filters").assertIsDisplayed()
+        }
     }
 
     @Test

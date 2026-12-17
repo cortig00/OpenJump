@@ -1,5 +1,9 @@
 package com.openjump.app.data.backup
 
+import com.openjump.app.data.mobility.MobilityEvaluation
+import com.openjump.app.data.mobility.MobilityOwner
+import com.openjump.app.data.mobility.MobilityReading
+import com.openjump.app.data.mobility.MobilityTest
 import java.io.ByteArrayInputStream
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -18,6 +22,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ManualBackupCodecTest {
+    @Test fun mobilityRequiresExactOwnerUniqueIdAndKnownProtocol() {
+        val base = sample()
+        val entry = MobilityEvaluation(
+            "cb4dca3f-d451-4fc6-9c2c-cdabb1234a11", MobilityOwner(4_000_000_000L, 1), 300,
+            listOf(MobilityReading(MobilityTest.ANKLE_LUNGE, null, 0.0), MobilityReading(MobilityTest.HIP_FLEXION)),
+            "Después de calentar",
+        )
+        fun withRows(vararg rows: MobilityEvaluation) =
+            base.copy(tables = base.tables.copy(mobilityEvaluations = rows.toList()))
+        val valid = withRows(entry)
+        assertEquals(1, ManualBackupSummary.from(valid).mobilityEvaluationCount)
+        assertEquals(0, ManualBackupSummary.from(base).mobilityEvaluationCount)
+        val decoded = ManualBackupCodec.decode(ManualBackupCodec.encode(valid))
+        assertEquals(listOf(entry), decoded.tables.mobilityEvaluations)
+        assertTrue(ManualBackupCodec.encode(valid).contentEquals(ManualBackupCodec.encode(decoded)))
+        for (invalid in listOf(
+            withRows(entry, entry),
+            withRows(entry.copy(owner = entry.owner.copy(athleteCreatedAt = 2))),
+            withRows(entry.copy(protocolVersion = 2)),
+            withRows(entry.copy(readings = listOf(MobilityReading(MobilityTest.ANKLE_LUNGE, 51.0)))),
+            valid.copy(sourceRoomSchemaVersion = 14),
+        )) {
+            assertThrows(IllegalArgumentException::class.java) { ManualBackupCodec.encode(invalid) }
+        }
+    }
+
     @Test fun roundTripIsUtf8DeterministicAndOmitsUris() {
         val document = sample()
         val first = ManualBackupCodec.encode(document)
@@ -422,7 +452,7 @@ class ManualBackupCodecTest {
         assertEquals(document.tables.fvpAssessments, decoded.tables.fvpAssessments)
         assertEquals(document.tables.fvpConditions, decoded.tables.fvpConditions)
         assertEquals(document.tables.fvpAttempts, decoded.tables.fvpAttempts)
-        assertEquals(14, decoded.sourceRoomSchemaVersion)
+        assertEquals(17, decoded.sourceRoomSchemaVersion)
         assertEquals(MANUAL_BACKUP_ROOM_VERSION, decoded.sourceRoomSchemaVersion)
         assertEquals(1, ManualBackupSummary.from(decoded).fvpAssessmentCount)
         assertEquals(2, decoded.tables.fvpConditions.size)
@@ -756,9 +786,9 @@ class ManualBackupCodecTest {
     }
 
     @Test fun rejectsUnsupportedFutureRoomSchemaVersions() {
-        // 14 es la version actual (la barrera V2 vive en el DAO, no en el formato): solo se rechaza
+        // 17 es la version actual (la barrera V2 vive en el DAO, no en el formato): solo se rechaza
         // lo que no es ni actual ni un linaje legacy explicito.
-        listOf(15, 8, 0, -1).forEach { room ->
+        listOf(MANUAL_BACKUP_ROOM_VERSION + 1, 8, 0, -1).forEach { room ->
             val error = assertThrows(IllegalArgumentException::class.java) {
                 ManualBackupCodec.encode(sample().copy(sourceRoomSchemaVersion = room))
             }
@@ -815,15 +845,15 @@ class ManualBackupCodecTest {
         ManualBackupCodec.encode(unknownProvenanceSample())
     }
 
-    @Test fun encodedRoom14DocumentsDeclareTheSchemaAndCarryTheProvenanceKeys() {
-        assertEquals(14, MANUAL_BACKUP_ROOM_VERSION)
+    @Test fun encodedRoom17DocumentsDeclareTheSchemaAndCarryTheProvenanceKeys() {
+        assertEquals(17, MANUAL_BACKUP_ROOM_VERSION)
         assertEquals(11, MANUAL_BACKUP_FVP_INTRODUCED_ROOM_VERSION)
         assertEquals(12, MANUAL_BACKUP_PROVENANCE_INTRODUCED_ROOM_VERSION)
         assertEquals(13, MANUAL_BACKUP_ANGLE_INTRODUCED_ROOM_VERSION)
         // Las tablas V2 nacen en Room 14, pero el formato v1 no las modela: la barrera es del DAO.
         assertEquals(14, MANUAL_BACKUP_V2_INTRODUCED_ROOM_VERSION)
         val json = String(ManualBackupCodec.encode(fvpSample()), Charsets.UTF_8)
-        assertTrue(json.contains("\"sourceRoomSchemaVersion\":14"))
+        assertTrue(json.contains("\"sourceRoomSchemaVersion\":$MANUAL_BACKUP_ROOM_VERSION"))
         assertTrue(json.contains("\"acquisitionContextKind\":\"SAME_ACQUISITION\""))
         assertTrue(json.contains("\"addedLoadSource\":\"WEIGHED\""))
         assertTrue(json.contains("\"timeMappingEvidenceKey\":\"evidence-1\""))
@@ -857,7 +887,7 @@ class ManualBackupCodecTest {
     @Test fun angleOnlyDocumentRoundTripsWithGeometryAndMarks() {
         val document = angleSample()
         val json = String(ManualBackupCodec.encode(document), Charsets.UTF_8)
-        assertTrue(json.contains("\"sourceRoomSchemaVersion\":14"))
+        assertTrue(json.contains("\"sourceRoomSchemaVersion\":$MANUAL_BACKUP_ROOM_VERSION"))
         assertTrue(json.contains("\"angleAnalyses\""))
         assertTrue(json.contains("\"angleMarks\""))
         assertFalse("la URI privada no viaja en el backup", json.contains("videoUri"))
@@ -915,7 +945,7 @@ class ManualBackupCodecTest {
      */
     @Test fun room12DocumentWithFvpProvenanceStillDecodesAfterTheRoom14Bump() {
         val json = String(ManualBackupCodec.encode(fvpSample()), Charsets.UTF_8)
-            .replace("\"sourceRoomSchemaVersion\":14", "\"sourceRoomSchemaVersion\":12")
+            .replace("\"sourceRoomSchemaVersion\":$MANUAL_BACKUP_ROOM_VERSION", "\"sourceRoomSchemaVersion\":12")
         val decoded = ManualBackupCodec.decode(json)
         assertEquals(12, decoded.sourceRoomSchemaVersion)
         assertEquals("SAME_ACQUISITION", decoded.tables.fvpAssessments.single().acquisitionContextKind)
@@ -949,7 +979,7 @@ class ManualBackupCodecTest {
     @Test fun legacyRoom13JsonStillDecodesAndRewritesAsRoom13() {
         // Con filas de angulos legacy (lo que ya escribia Room 13).
         val room13AnglesJson = String(ManualBackupCodec.encode(angleSample()), Charsets.UTF_8)
-            .replace("\"sourceRoomSchemaVersion\":14", "\"sourceRoomSchemaVersion\":13")
+            .replace("\"sourceRoomSchemaVersion\":$MANUAL_BACKUP_ROOM_VERSION", "\"sourceRoomSchemaVersion\":13")
         val angleDocument = ManualBackupCodec.decode(room13AnglesJson)
         assertEquals(13, angleDocument.sourceRoomSchemaVersion)
         assertEquals(angleSample().tables.angleAnalyses, angleDocument.tables.angleAnalyses)
@@ -961,12 +991,25 @@ class ManualBackupCodecTest {
 
         // Un 13 con filas F-V-P y su procedencia (nacida en 12) tambien es un documento legitimo.
         val room13FvpJson = String(ManualBackupCodec.encode(fvpSample()), Charsets.UTF_8)
-            .replace("\"sourceRoomSchemaVersion\":14", "\"sourceRoomSchemaVersion\":13")
+            .replace("\"sourceRoomSchemaVersion\":$MANUAL_BACKUP_ROOM_VERSION", "\"sourceRoomSchemaVersion\":13")
         val fvpDocument = ManualBackupCodec.decode(room13FvpJson)
         assertEquals(13, fvpDocument.sourceRoomSchemaVersion)
         assertEquals(fvpSample().tables.fvpAssessments, fvpDocument.tables.fvpAssessments)
         assertEquals(fvpSample().tables.fvpAttempts, fvpDocument.tables.fvpAttempts)
         assertEquals(13, ManualBackupCodec.decode(ManualBackupCodec.encode(fvpDocument)).sourceRoomSchemaVersion)
+    }
+
+    @Test fun legacyRoom15And16JsonStillDecodesAndRewritesWithOriginalVersion() {
+        listOf(15, 16).forEach { legacyVersion ->
+            val legacyJson = String(ManualBackupCodec.encode(sample()), Charsets.UTF_8)
+                .replace("\"sourceRoomSchemaVersion\":$MANUAL_BACKUP_ROOM_VERSION", "\"sourceRoomSchemaVersion\":$legacyVersion")
+            val decoded = ManualBackupCodec.decode(legacyJson)
+            assertEquals(legacyVersion, decoded.sourceRoomSchemaVersion)
+            assertEquals(ManualBackupSummary.from(sample()), ManualBackupSummary.from(decoded))
+            val rewritten = ManualBackupCodec.decode(ManualBackupCodec.encode(decoded))
+            assertEquals(legacyVersion, rewritten.sourceRoomSchemaVersion)
+            assertEquals(decoded.tables, rewritten.tables)
+        }
     }
 
     /**
@@ -983,8 +1026,8 @@ class ManualBackupCodecTest {
         assertTrue(elementNames.containsAll(listOf("angleAnalyses", "angleMarks")))
         assertTrue("el formato v1 no declara ninguna tabla V2", elementNames.none { it.startsWith("angleAnalysisV2") })
 
-        listOf(13, 14).forEach { room ->
-            val declared = currentJson.replace("\"sourceRoomSchemaVersion\":14", "\"sourceRoomSchemaVersion\":$room")
+        listOf(13, 14, 15, 16).forEach { room ->
+            val declared = currentJson.replace("\"sourceRoomSchemaVersion\":$MANUAL_BACKUP_ROOM_VERSION", "\"sourceRoomSchemaVersion\":$room")
             // Una raiz V2 colada en el objeto `tables` se rechaza en el decode (clave desconocida).
             val withV2Root = declared.replaceFirst(
                 "\"tables\":{",

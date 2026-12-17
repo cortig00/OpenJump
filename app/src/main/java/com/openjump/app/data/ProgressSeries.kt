@@ -19,6 +19,13 @@ data class ProgressSeries(
 
 const val PROGRESS_POINT_LIMIT = 50
 
+/**
+ * Variability of exactly the plotted points: the latest `min(total, PROGRESS_POINT_LIMIT)` ones.
+ * It is deliberately not the all-time history, and it never touches the all-time personal best.
+ */
+fun progressVariability(points: List<ProgressPoint>): SeriesVariability? =
+    seriesVariability(points.map { it.value })
+
 /** Normalize elapsed time to [0, 1] without overflowing Long subtraction. */
 fun progressXPositions(times: List<Long>): List<Float> {
     if (times.isEmpty()) return emptyList()
@@ -28,25 +35,65 @@ fun progressXPositions(times: List<Long>): List<Float> {
     else times.map { ((it.toDouble() - first) / span).toFloat().coerceIn(0f, 1f) }
 }
 
-/** The same eligibility, grouping and chronological tie-break as Personal Records. */
+/** The same eligibility, grouping and chronological tie-break as Personal Records (single-pass). */
 fun buildProgressSeries(
     candidates: List<PersonalRecordCandidate>,
     pointLimit: Int = PROGRESS_POINT_LIMIT,
 ): List<ProgressSeries> {
     require(pointLimit > 0)
-    val grouped = candidates.mapNotNull { candidate ->
-        personalRecordSeries(candidate)?.let { it to candidate }
-    }.groupBy({ it.first }, { it.second })
-    return calculatePersonalRecords(candidates).mapNotNull { best ->
-        val chronological = grouped[best.series]?.sortedWith(
+    if (candidates.isEmpty()) return emptyList()
+    // Skip O(N log N) copy/sort when candidates arrive already sorted by Room.
+    var alreadySorted = true
+    for (i in 1 until candidates.size) {
+        val prev = candidates[i - 1]
+        val curr = candidates[i]
+        val cmp = when {
+            prev.dateTime != curr.dateTime -> prev.dateTime.compareTo(curr.dateTime)
+            prev.assessmentId != curr.assessmentId -> prev.assessmentId.compareTo(curr.assessmentId)
+            else -> prev.attemptOrdinal.compareTo(curr.attemptOrdinal)
+        }
+        if (cmp > 0) {
+            alreadySorted = false
+            break
+        }
+    }
+    val ordered = if (alreadySorted) {
+        candidates
+    } else {
+        candidates.sortedWith(
             compareBy<PersonalRecordCandidate> { it.dateTime }
                 .thenBy { it.assessmentId }.thenBy { it.attemptOrdinal },
-        ) ?: return@mapNotNull null
+        )
+    }
+    val grouped = linkedMapOf<PersonalRecordSeries, MutableList<PersonalRecordCandidate>>()
+    val winners = linkedMapOf<PersonalRecordSeries, PersonalRecord>()
+    for (candidate in ordered) {
+        val series = personalRecordSeries(candidate) ?: continue
+        grouped.getOrPut(series) { ArrayList() }.add(candidate)
+        val previous = winners[series]
+        if (previous == null || candidate.value > previous.value) {
+            winners[series] = PersonalRecord(
+                series, candidate.value, candidate.dateTime, candidate.assessmentId,
+                candidate.attemptOrdinal, candidate.fromBilateral, previous?.value,
+            )
+        }
+    }
+    val sortedWinners = winners.values.sortedWith(
+        compareBy<PersonalRecord> { it.series.protocolId.ordinal }
+            .thenBy { it.series.side?.ordinal ?: -1 }
+            .thenBy { it.series.dropHeightCm ?: 0.0 },
+    )
+    return sortedWinners.mapNotNull { best ->
+        val chronological = grouped[best.series] ?: return@mapNotNull null
+        val startIdx = (chronological.size - pointLimit).coerceAtLeast(0)
+        val plotted = ArrayList<ProgressPoint>(chronological.size - startIdx)
+        for (i in startIdx until chronological.size) {
+            val it = chronological[i]
+            plotted.add(ProgressPoint(it.assessmentId, it.attemptOrdinal, it.dateTime, it.value, it.fromBilateral))
+        }
         ProgressSeries(
             condition = best.series,
-            points = chronological.takeLast(pointLimit).map {
-                ProgressPoint(it.assessmentId, it.attemptOrdinal, it.dateTime, it.value, it.fromBilateral)
-            },
+            points = plotted,
             totalCount = chronological.size,
             personalBest = best,
         )

@@ -171,6 +171,57 @@ class RobustMotionEstimatorTest {
         )
     }
 
+    @Test
+    fun `reused scratch buffers isolate consecutive calls across sizes and weighted plate inputs`() {
+        val region = ImageRegion(ImagePoint(100.0, 100.0), 80.0, 80.0)
+        // Call 1: large set (> default 64 scratch capacity) with weighted free points
+        val largeMotions = List(96) { i ->
+            motion(70.0 + (i % 12) * 5.0, 70.0 + (i / 12) * 5.0, 1.8, -3.4)
+        }
+        val weights = DoubleArray(largeMotions.size) { i -> 0.5 + (i % 4) * 0.25 }
+        val firstLarge = requireNotNull(
+            RobustMotionEstimator.estimate(
+                attemptedFeatures = largeMotions.size,
+                motions = largeMotions,
+                region = region,
+                minimumSupport = 8,
+                featureWeights = weights,
+            ),
+        )
+
+        // Call 2: small set with plate ellipse
+        val ellipse = PlateEllipseTarget(semiMajorPx = 36.0, semiMinorPx = 30.0, angleRadians = 0.2)
+        val smallMotions = List(8) { i ->
+            motion(82.0 + i * 5.0, 92.0 + (i % 2) * 14.0, -0.4, 2.5)
+        }
+        val secondSmall = requireNotNull(
+            RobustMotionEstimator.estimate(
+                attemptedFeatures = 8,
+                motions = smallMotions,
+                region = region,
+                minimumSupport = 4,
+                plateEllipse = ellipse,
+            ),
+        )
+        assertEquals(-0.4, secondSmall.dx, 0.1)
+        assertEquals(2.5, secondSmall.dy, 0.1)
+
+        // Call 3: repeat large call and verify bit-identical numerical output
+        val repeatLarge = requireNotNull(
+            RobustMotionEstimator.estimate(
+                attemptedFeatures = largeMotions.size,
+                motions = largeMotions,
+                region = region,
+                minimumSupport = 8,
+                featureWeights = weights,
+            ),
+        )
+        assertEquals(firstLarge.dx, repeatLarge.dx, 0.0)
+        assertEquals(firstLarge.dy, repeatLarge.dy, 0.0)
+        assertEquals(firstLarge.confidence, repeatLarge.confidence, 0.0)
+        assertEquals(firstLarge.inliers.size, repeatLarge.inliers.size)
+    }
+
     private fun motion(x: Double, y: Double, dx: Double, dy: Double) = FeatureMotion(
         from = ImagePoint(x, y),
         to = ImagePoint(x + dx, y + dy),

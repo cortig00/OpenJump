@@ -3,29 +3,31 @@ package com.openjump.app.video
 import android.content.Context
 import android.net.Uri
 import com.openjump.app.R
+import com.openjump.app.encoder.EncoderExercise
+import com.openjump.app.encoder.EncoderSetup
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-/**
- * Provides cached local copies of the bundled open-source sample clips (CMJ jump and Back Squat
- * barbell encoder) so new users can test both measurement workflows immediately without recording
- * a video first.
- */
+/** Offline examples for the same import and measurement pipelines as user videos. */
 object DemoSampleVideo {
-
+    // Change the cache key when replacing a clip. Existing saved sessions may still refer to the old URI.
     private const val DEMO_DIR = "demo"
-    private const val DEMO_JUMP_FILE = "demo_cmj_sample.mp4"
-    private const val DEMO_ENCODER_FILE = "demo_encoder_squat_sample.mp4"
+    private const val DEMO_JUMP_FILE = "demo_cmj_sample_v2.mp4"
 
-    const val ENCODER_DEMO_LOAD_KG = 80.0
     const val ENCODER_DEMO_PLATE_DIAMETER_CM = 45.0
+    const val BELT_PIN_DISTANCE_CM = 25.0
+
+    enum class EncoderExample(val setup: EncoderSetup, val rawRes: Int, val fileName: String) {
+        SQUAT(EncoderSetup(EncoderExercise.SQUAT, 80.0), R.raw.demo_encoder_squat_sample, "demo_encoder_squat_sample_v2.mp4"),
+        PULL_UP(EncoderSetup(EncoderExercise.PULL_UP, 10.0), R.raw.demo_encoder_pullup_sample, "demo_encoder_pullup_sample.mp4"),
+    }
 
     suspend fun ensureCachedUri(context: Context): Uri =
         ensureResourceCachedUri(context, R.raw.demo_cmj_sample, DEMO_JUMP_FILE)
 
-    suspend fun ensureEncoderCachedUri(context: Context): Uri =
-        ensureResourceCachedUri(context, R.raw.demo_encoder_squat_sample, DEMO_ENCODER_FILE)
+    suspend fun ensureEncoderCachedUri(context: Context, example: EncoderExample): Uri =
+        ensureResourceCachedUri(context, example.rawRes, example.fileName)
 
     private suspend fun ensureResourceCachedUri(
         context: Context,

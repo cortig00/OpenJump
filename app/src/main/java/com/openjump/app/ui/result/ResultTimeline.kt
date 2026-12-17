@@ -83,12 +83,12 @@ fun ResultTimeline(timeline: TimelineUiModel, modifier: Modifier = Modifier) {
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     stringResource(R.string.result_timeline_title),
-                    modifier = Modifier.semantics { heading() },
+                    modifier = Modifier.weight(1f).semantics { heading() },
                     style = OpenJumpTypes.SectionTitle,
                     fontWeight = FontWeight.SemiBold,
                 )

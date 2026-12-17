@@ -22,13 +22,20 @@ data class BilateralResultUiModel(
     val mean: BilateralSummary,
     val attempts: List<ResultUiModel>,
     val note: String? = null,
+    val athleteName: String? = null,
+    val dateTime: Long? = null,
 )
 
 object BilateralResultPresenter {
     class InvalidResultData(message: String) : IllegalArgumentException(message)
 
-    fun presentLive(comparison: BilateralComparison): BilateralResultUiModel = BilateralResultUiModel(
+    fun presentLive(
+        comparison: BilateralComparison,
+        athleteName: String? = null,
+    ): BilateralResultUiModel = BilateralResultUiModel(
         note = comparison.notes,
+        athleteName = athleteName,
+        dateTime = null,
         best = BilateralComparisonCalculator.best(comparison),
         mean = BilateralComparisonCalculator.mean(comparison),
         attempts = comparison.attempts.map { snapshot ->
@@ -94,6 +101,13 @@ object BilateralResultPresenter {
             )
             ResultPresenter.presentStored(detail, includeTemporalSensitivity = false)
         }
-        return BilateralResultUiModel(bestSummary, summary(BilateralAggregation.MEAN), detailModels, measurement.notes)
+        return BilateralResultUiModel(
+            best = bestSummary,
+            mean = summary(BilateralAggregation.MEAN),
+            attempts = detailModels,
+            note = measurement.notes,
+            athleteName = measurement.athleteName,
+            dateTime = measurement.dateTime,
+        )
     }
 }

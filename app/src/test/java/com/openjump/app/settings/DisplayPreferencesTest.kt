@@ -1,11 +1,38 @@
 package com.openjump.app.settings
 
+import com.openjump.app.data.mobility.MobilityRegion
+import com.openjump.app.protocol.ProtocolId
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DisplayPreferencesTest {
+    @Test fun `guide model defaults to mixed and falls back to mixed for missing or unknown values`() {
+        assertEquals(GuideAthleteModel.MIXED, DisplayPreferences().guideAthleteModel)
+        assertEquals(GuideAthleteModel.MIXED, GuideAthleteModel.decode(null))
+        assertEquals(GuideAthleteModel.MIXED, GuideAthleteModel.decode("unknown"))
+        for (model in GuideAthleteModel.entries) assertEquals(model, GuideAthleteModel.decode(model.name))
+    }
+
+    @Test fun `mixed guide model resolves deterministically and balances models across sections`() {
+        val jumpResolved = ProtocolId.entries.map { GuideAthleteModel.MIXED.resolve(it.storageKey) }
+        assertTrue(jumpResolved.all { it == GuideAthleteModel.MALE || it == GuideAthleteModel.FEMALE })
+        assertTrue(GuideAthleteModel.MALE in jumpResolved && GuideAthleteModel.FEMALE in jumpResolved)
+        assertEquals(jumpResolved, ProtocolId.entries.map { GuideAthleteModel.MIXED.resolve(it.storageKey) })
+
+        for (region in MobilityRegion.entries) {
+            val resolved = region.tests().map { GuideAthleteModel.MIXED.resolve(it.name) }
+            assertTrue("Region $region should include MALE", GuideAthleteModel.MALE in resolved)
+            assertTrue("Region $region should include FEMALE", GuideAthleteModel.FEMALE in resolved)
+            assertEquals(resolved, region.tests().map { GuideAthleteModel.MIXED.resolve(it.name) })
+        }
+
+        assertEquals(GuideAthleteModel.FEMALE, GuideAthleteModel.MIXED.resolve("PLATE"))
+        assertEquals(GuideAthleteModel.MALE, GuideAthleteModel.MIXED.resolve("DISTANCE"))
+        assertEquals(GuideAthleteModel.FEMALE, GuideAthleteModel.MIXED.resolve("angle-squat"))
+    }
+
     private fun snapshot(vararg pairs: Pair<String, String?>) =
         DisplayPreferencesCodec.Snapshot(pairs.toMap())
 

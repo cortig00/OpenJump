@@ -48,6 +48,7 @@ data class AngleHistoryPage(
     val athleteName: String?,
     val markCount: Int,
     val videoUri: String?,
+    val firstMarkName: String? = null,
 )
 
 /**
@@ -67,6 +68,8 @@ data class AngleV2HistoryPage(
     val athleteId: Long?,
     val athleteName: String?,
     val markCount: Int,
+    val firstMarkName: String? = null,
+    val sessionKey: String? = null,
 )
 
 @Dao
@@ -79,6 +82,9 @@ interface JumpDao {
     suspend fun insertAttempt(attempt: AttemptEntity): Long
 
     @Insert
+    suspend fun insertAttempts(attempts: List<AttemptEntity>): List<Long>
+
+    @Insert
     suspend fun insertEvents(events: List<AttemptEventEntity>)
 
     @Insert
@@ -88,10 +94,16 @@ interface JumpDao {
     suspend fun insertCalibration(calibration: AttemptCalibrationEntity)
 
     @Insert
+    suspend fun insertCalibrations(calibrations: List<AttemptCalibrationEntity>)
+
+    @Insert
     suspend fun insertSpatialMarks(marks: List<AttemptSpatialMarkEntity>)
 
     @Query("SELECT id FROM assessments WHERE sessionKey = :sessionKey LIMIT 1")
     suspend fun assessmentIdForSession(sessionKey: String): Long?
+
+    @Query("SELECT protocolId FROM assessments WHERE id = :assessmentId LIMIT 1")
+    suspend fun protocolIdForAssessment(assessmentId: Long): String?
 
     @Query("UPDATE assessments SET notes = :notes WHERE id = :assessmentId")
     suspend fun updateNotes(assessmentId: Long, notes: String?): Int
@@ -210,15 +222,22 @@ interface JumpDao {
         }
         val assessmentId = insertAssessment(record.assessment)
         check(assessmentId != -1L) { "The assessment could not be inserted." }
-        children.forEach { child ->
-            val attemptId = insertAttempt(child.attempt.copy(assessmentId = assessmentId))
-            insertEvents(child.events.map { it.copy(attemptId = attemptId) })
-            insertMetrics(child.metrics.map { it.copy(attemptId = attemptId) })
-            child.calibration?.let { insertCalibration(it.copy(attemptId = attemptId)) }
-            if (child.spatialMarks.isNotEmpty()) {
-                insertSpatialMarks(child.spatialMarks.map { it.copy(attemptId = attemptId) })
-            }
+        val attemptIds = insertAttempts(children.map { it.attempt.copy(assessmentId = assessmentId) })
+        val allEvents = ArrayList<AttemptEventEntity>()
+        val allMetrics = ArrayList<AttemptMetricEntity>()
+        val allCalibrations = ArrayList<AttemptCalibrationEntity>()
+        val allSpatialMarks = ArrayList<AttemptSpatialMarkEntity>()
+        children.forEachIndexed { index, child ->
+            val attemptId = attemptIds[index]
+            child.events.forEach { allEvents.add(it.copy(attemptId = attemptId)) }
+            child.metrics.forEach { allMetrics.add(it.copy(attemptId = attemptId)) }
+            child.calibration?.let { allCalibrations.add(it.copy(attemptId = attemptId)) }
+            child.spatialMarks.forEach { allSpatialMarks.add(it.copy(attemptId = attemptId)) }
         }
+        if (allEvents.isNotEmpty()) insertEvents(allEvents)
+        if (allMetrics.isNotEmpty()) insertMetrics(allMetrics)
+        if (allCalibrations.isNotEmpty()) insertCalibrations(allCalibrations)
+        if (allSpatialMarks.isNotEmpty()) insertSpatialMarks(allSpatialMarks)
         record.assessment.testingSessionId?.let { testingId -> autoCompleteTestingSession(testingId) }
         return assessmentId
     }
@@ -259,16 +278,19 @@ interface JumpDao {
         return deleted
     }
 
+    @Query("SELECT EXISTS(SELECT 1 FROM assessments)")
+    fun hasAnyMeasurements(): Flow<Boolean>
+
     @Query(
         """
         SELECT a.id, a.dateTime, a.athleteId, ath.displayName AS athleteName,
                a.protocolId, a.primaryMetricKey, a.primaryMetricValue,
                a.primaryMetricUnit, CASE WHEN a.protocolId = 'ASYMMETRY' THEN NULL ELSE t.side END AS side,
-               a.notes IS NOT NULL AS hasNotes
+               a.notes IS NOT NULL AS hasNotes, COALESCE(TRIM(t.videoUri), '') <> '' AS hasVideo
         FROM assessments AS a
         LEFT JOIN athletes AS ath ON ath.id = a.athleteId
         LEFT JOIN attempts AS t ON t.assessmentId = a.id AND t.ordinal = 0
-        ORDER BY a.dateTime DESC
+        ORDER BY a.dateTime DESC, a.id DESC
         LIMIT 5
         """,
     )
@@ -280,12 +302,12 @@ interface JumpDao {
         SELECT a.id, a.dateTime, a.athleteId, ath.displayName AS athleteName,
                a.protocolId, a.primaryMetricKey, a.primaryMetricValue,
                a.primaryMetricUnit, CASE WHEN a.protocolId = 'ASYMMETRY' THEN NULL ELSE t.side END AS side,
-               a.notes IS NOT NULL AS hasNotes
+               a.notes IS NOT NULL AS hasNotes, COALESCE(TRIM(t.videoUri), '') <> '' AS hasVideo
         FROM assessments AS a
         LEFT JOIN athletes AS ath ON ath.id = a.athleteId
         LEFT JOIN attempts AS t ON t.assessmentId = a.id AND t.ordinal = 0
         WHERE a.athleteId = :athleteId
-        ORDER BY a.dateTime DESC
+        ORDER BY a.dateTime DESC, a.id DESC
         LIMIT 5
         """,
     )
@@ -295,11 +317,12 @@ interface JumpDao {
         """
         SELECT a.id, a.dateTime, a.athleteId, ath.displayName AS athleteName,
                a.protocolId, a.primaryMetricKey, a.primaryMetricValue,
-               a.primaryMetricUnit, t.side, a.notes IS NOT NULL AS hasNotes
+               a.primaryMetricUnit, CASE WHEN a.protocolId = 'ASYMMETRY' THEN NULL ELSE t.side END AS side,
+               a.notes IS NOT NULL AS hasNotes, COALESCE(TRIM(t.videoUri), '') <> '' AS hasVideo
         FROM assessments AS a
         LEFT JOIN athletes AS ath ON ath.id = a.athleteId
         LEFT JOIN attempts AS t ON t.assessmentId = a.id AND t.ordinal = 0
-        ORDER BY a.dateTime DESC
+        ORDER BY a.dateTime DESC, a.id DESC
         """,
     )
     fun history(): Flow<List<RecentMeasurement>>
@@ -311,7 +334,7 @@ interface JumpDao {
                ath.displayName AS athleteName, a.protocolId, CASE WHEN a.protocolId = 'ASYMMETRY' THEN NULL ELSE t.side END AS side,
                a.primaryMetricKey, a.primaryMetricValue, a.primaryMetricUnit,
                NULL AS exercise, NULL AS loadKg, NULL AS validRepetitions,
-               NULL AS bestMcv, a.notes IS NOT NULL AS hasNotes
+               NULL AS bestMcv, a.notes IS NOT NULL AS hasNotes, COALESCE(TRIM(t.videoUri), '') <> '' AS hasVideo
         FROM assessments AS a
         LEFT JOIN athletes AS ath ON ath.id = a.athleteId
         LEFT JOIN attempts AS t ON t.assessmentId = a.id AND t.ordinal = 0
@@ -322,16 +345,9 @@ interface JumpDao {
               WHERE membership.athleteId = a.athleteId AND membership.groupId = :groupId
           ))
           AND (:search IS NULL OR
-               REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                 REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ath.displayName,
-                   'á', 'a'), 'Á', 'a'), 'é', 'e'), 'É', 'e'), 'í', 'i'), 'Í', 'i'),
-                   'ó', 'o'), 'Ó', 'o'), 'ú', 'u'), 'Ú', 'u'), 'ü', 'u'), 'Ü', 'u'),
-                   'ñ', 'n'), 'Ñ', 'n') LIKE '%' || :search || '%' COLLATE NOCASE
-               OR REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                 REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(a.protocolId,
-                   'á', 'a'), 'Á', 'a'), 'é', 'e'), 'É', 'e'), 'í', 'i'), 'Í', 'i'),
-                   'ó', 'o'), 'Ó', 'o'), 'ú', 'u'), 'Ú', 'u'), 'ü', 'u'), 'Ü', 'u'),
-                   'ñ', 'n'), 'Ñ', 'n') LIKE '%' || :search || '%' COLLATE NOCASE)
+               ath.normalizedDisplayName LIKE '%' || :search || '%' ESCAPE '\' COLLATE NOCASE
+               OR a.protocolId IN (:matchingSeries)
+               OR a.protocolId LIKE '%' || :search || '%' ESCAPE '\' COLLATE NOCASE)
           AND (:protocolOrExercise IS NULL OR a.protocolId = :protocolOrExercise)
           AND (:dateFrom IS NULL OR a.dateTime >= :dateFrom)
           AND (:dateTo IS NULL OR a.dateTime <= :dateTo)
@@ -347,7 +363,7 @@ interface JumpDao {
     suspend fun historyPage(
         search: String?, athleteId: Long?, unassignedOnly: Boolean, groupId: Long?, protocolOrExercise: String?,
         dateFrom: Long?, dateTo: Long?, metricMin: Double?, metricMax: Double?,
-        cursorDateTime: Long?, cursorId: Long, cursorKind: String, limit: Int,
+        cursorDateTime: Long?, cursorId: Long, cursorKind: String, limit: Int, matchingSeries: List<String> = emptyList(),
     ): List<AthleteHistoryPage>
 
     /**
@@ -374,7 +390,10 @@ interface JumpDao {
         SELECT an.id AS id, an.createdAt AS dateTime, an.athleteId AS athleteId,
                ath.displayName AS athleteName,
                (SELECT COUNT(*) FROM angle_marks AS mark WHERE mark.analysisId = an.id) AS markCount,
-               an.videoUri AS videoUri
+               an.videoUri AS videoUri,
+               (SELECT mark.name FROM angle_marks AS mark
+                  WHERE mark.analysisId = an.id
+                  ORDER BY mark.ordinal ASC, mark.id ASC LIMIT 1) AS firstMarkName
         FROM angle_analyses AS an
         LEFT JOIN athletes AS ath ON ath.id = an.athleteId
         WHERE ((:unassignedOnly = 1 AND an.athleteId IS NULL)
@@ -383,12 +402,7 @@ interface JumpDao {
               SELECT 1 FROM athlete_group_cross_ref AS membership
               WHERE membership.athleteId = an.athleteId AND membership.groupId = :groupId
           ))
-          AND (:search IS NULL OR
-               REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                 REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ath.displayName,
-                   'á', 'a'), 'Á', 'a'), 'é', 'e'), 'É', 'e'), 'í', 'i'), 'Í', 'i'),
-                   'ó', 'o'), 'Ó', 'o'), 'ú', 'u'), 'Ú', 'u'), 'ü', 'u'), 'Ü', 'u'),
-                   'ñ', 'n'), 'Ñ', 'n') LIKE '%' || :search || '%' COLLATE NOCASE)
+          AND (:search IS NULL OR ath.normalizedDisplayName LIKE '%' || :search || '%' ESCAPE '\' COLLATE NOCASE)
           AND (:dateFrom IS NULL OR an.createdAt >= :dateFrom)
           AND (:dateTo IS NULL OR an.createdAt <= :dateTo)
           AND (:cursorDateTime IS NULL OR an.createdAt < :cursorDateTime
@@ -417,12 +431,8 @@ interface JumpDao {
      * (`MeasurementHistory.AngleHistorySource.MULTI_FRAME`), y esa fuente es la que hace única la
      * clave de lista y el `kind` del cursor.
      *
-     * **Frontera del cursor.** En el orden global `(dateTime DESC, id DESC)` esta familia va la
-     * ÚLTIMA (`ENCODER`, `JUMP`, `ANGLE`, `ANGLE_V2`). Con `cursorKind = 'ANGLE_V2'` la frontera es
-     * estricta (`id < :cursorId`) porque esa fila ya se emitió; con cualquier otra familia todavía
-     * hay que emitir la fila de igual `(createdAt, id)`, porque las familias anteriores a ella sí se
-     * leyeron antes. Los literales `'ANGLE_V2'` de aquí y `'ENCODER'`/`'JUMP'` de [historyPage] y
-     * [angleHistoryPage] son el contrato con `MeasurementHistory.kindKey()`: se cambian juntos.
+     * Los empates se ordenan ENCODER, JUMP, ANGLE, ANGLE_V2 y MOBILITY.
+     * Solo se incluye el id del cursor cuando este pertenece a una fuente anterior.
      *
      * **Formato.** Sólo se listan raíces de un formato que este lector sepa interpretar
      * ([analysisFormat], hoy `ANGLE_ANALYSIS_V2_FORMAT`): una raíz de un formato futuro no se
@@ -434,11 +444,15 @@ interface JumpDao {
      */
     @Query(
         """
-        SELECT root.id AS id, root.createdAt AS dateTime, root.athleteId AS athleteId,
+        SELECT root.id AS id, root.createdAt AS dateTime, root.athleteId AS athleteId, root.sessionKey AS sessionKey,
                ath.displayName AS athleteName,
                (SELECT COUNT(*) FROM angle_analysis_v2_frames AS frame
                   JOIN angle_analysis_v2_marks AS mark ON mark.frameId = frame.id
-                 WHERE frame.rootId = root.id) AS markCount
+                 WHERE frame.rootId = root.id) AS markCount,
+               (SELECT mark.name FROM angle_analysis_v2_frames AS frame
+                  JOIN angle_analysis_v2_marks AS mark ON mark.frameId = frame.id
+                 WHERE frame.rootId = root.id
+                 ORDER BY frame.ordinal ASC, frame.id ASC, mark.ordinal ASC, mark.id ASC LIMIT 1) AS firstMarkName
         FROM angle_analysis_v2_roots AS root
         LEFT JOIN athletes AS ath ON ath.id = root.athleteId
         WHERE root.analysisFormat = :analysisFormat
@@ -448,17 +462,12 @@ interface JumpDao {
               SELECT 1 FROM athlete_group_cross_ref AS membership
               WHERE membership.athleteId = root.athleteId AND membership.groupId = :groupId
           ))
-          AND (:search IS NULL OR
-               REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-                 REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ath.displayName,
-                   'á', 'a'), 'Á', 'a'), 'é', 'e'), 'É', 'e'), 'í', 'i'), 'Í', 'i'),
-                   'ó', 'o'), 'Ó', 'o'), 'ú', 'u'), 'Ú', 'u'), 'ü', 'u'), 'Ü', 'u'),
-                   'ñ', 'n'), 'Ñ', 'n') LIKE '%' || :search || '%' COLLATE NOCASE)
+          AND (:search IS NULL OR ath.normalizedDisplayName LIKE '%' || :search || '%' ESCAPE '\' COLLATE NOCASE)
           AND (:dateFrom IS NULL OR root.createdAt >= :dateFrom)
           AND (:dateTo IS NULL OR root.createdAt <= :dateTo)
           AND (:cursorDateTime IS NULL OR root.createdAt < :cursorDateTime
             OR (root.createdAt = :cursorDateTime AND
-                (root.id < :cursorId OR (:cursorKind <> 'ANGLE_V2' AND root.id = :cursorId))))
+                (root.id < :cursorId OR (:cursorKind IN ('ENCODER', 'JUMP', 'ANGLE') AND root.id = :cursorId))))
         ORDER BY root.createdAt DESC, root.id DESC
         LIMIT :limit
         """,
@@ -491,70 +500,80 @@ interface JumpDao {
     )
     fun personalRecordCandidates(athleteId: Long): Flow<List<PersonalRecordCandidate>>
 
+    /** Protocol-scoped PR candidates (hitting `(athleteId, protocolId, dateTime, id)`). */
+    @Query(
+        """
+        SELECT a.id AS assessmentId, t.ordinal AS attemptOrdinal, a.dateTime,
+               a.protocolId, t.side, t.dropHeightCm, a.primaryMetricKey AS metricKey,
+               a.primaryMetricValue AS value, a.primaryMetricUnit AS unit, 0 AS fromBilateral
+        FROM assessments a JOIN attempts t ON t.assessmentId = a.id AND t.ordinal = 0
+        WHERE a.athleteId = :athleteId
+          AND (a.protocolId = :protocolId OR (:protocolId = 'ASYMMETRY' AND a.protocolId = 'UNILATERAL'))
+          AND a.protocolId IN ('CMJ', 'SJ', 'ABALAKOV', 'UNILATERAL', 'DROP_JUMP', 'HORIZONTAL')
+        UNION ALL
+        SELECT a.id AS assessmentId, t.ordinal AS attemptOrdinal, a.dateTime,
+               'UNILATERAL' AS protocolId, t.side, t.dropHeightCm,
+               m.`key` AS metricKey, m.value, m.unit, 1 AS fromBilateral
+        FROM assessments a JOIN attempts t ON t.assessmentId = a.id
+             JOIN attempt_metrics m ON m.attemptId = t.id AND m.`key` = 'HEIGHT_CM' AND m.ordinal = 0
+        WHERE :protocolId IN ('UNILATERAL', 'ASYMMETRY')
+          AND a.athleteId = :athleteId AND a.protocolId = 'ASYMMETRY'
+        ORDER BY dateTime, assessmentId, attemptOrdinal
+        """,
+    )
+    suspend fun personalRecordCandidatesForProtocol(
+        athleteId: Long,
+        protocolId: String,
+    ): List<PersonalRecordCandidate>
+
     @Query("SELECT COUNT(*) AS total, MAX(dateTime) AS lastDateTime FROM assessments WHERE athleteId = :athleteId")
     fun athleteSummary(athleteId: Long): Flow<AthleteJumpSummary>
 
     @Query("SELECT protocolId, COUNT(*) AS count FROM assessments WHERE athleteId = :athleteId GROUP BY protocolId ORDER BY protocolId")
     fun athleteProtocolCounts(athleteId: Long): Flow<List<AthleteProtocolCount>>
 
-    /** One deterministic maximum per protocol and side; LEFT and RIGHT are never combined. */
+    /** Linear scan projection reduced in O(N) Kotlin instead of an O(N^2) NOT EXISTS anti-join. */
     @Query(
         """
         SELECT a.id AS assessmentId, a.protocolId, t.side, a.primaryMetricValue AS value,
-               a.primaryMetricUnit AS unit, a.dateTime
+               a.primaryMetricUnit AS unit, a.dateTime, t.dropHeightCm
         FROM assessments AS a
         JOIN attempts AS t ON t.assessmentId = a.id AND t.ordinal = 0
         WHERE a.athleteId = :athleteId
           AND a.protocolId != 'ASYMMETRY'
-          AND NOT EXISTS (
-            SELECT 1
-            FROM assessments AS better
-            JOIN attempts AS betterAttempt
-              ON betterAttempt.assessmentId = better.id AND betterAttempt.ordinal = 0
-            WHERE better.athleteId = a.athleteId
-              AND better.protocolId = a.protocolId
-              AND (betterAttempt.side = t.side OR (betterAttempt.side IS NULL AND t.side IS NULL))
-              AND (
-                better.primaryMetricValue > a.primaryMetricValue
-                OR (better.primaryMetricValue = a.primaryMetricValue AND better.dateTime < a.dateTime)
-                OR (better.primaryMetricValue = a.primaryMetricValue AND better.dateTime = a.dateTime AND better.id < a.id)
-              )
-          )
-        ORDER BY a.protocolId, t.side, a.dateTime, a.id
         """,
     )
-    fun athleteJumpRecords(athleteId: Long): Flow<List<AthleteJumpRecord>>
+    fun athleteJumpRecordCandidates(athleteId: Long): Flow<List<AthleteJumpRecord>>
 
-    /** Full-history aggregate; recent is selected by dateTime and id, not by a bounded evolution page. */
+    /** One deterministic maximum per protocol, side, and (for DROP_JUMP) dropHeightCm. */
+    fun athleteJumpRecords(athleteId: Long): Flow<List<AthleteJumpRecord>> =
+        athleteJumpRecordCandidates(athleteId).let { candidatesFlow ->
+            kotlinx.coroutines.flow.flow {
+                candidatesFlow.collect { candidates ->
+                    val bestByKey = LinkedHashMap<Triple<String, String?, Double?>, AthleteJumpRecord>()
+                    for (candidate in candidates) {
+                        if (!candidate.value.isFinite() || candidate.value <= 0.0) continue
+                        val dropHeight = if (candidate.protocolId == "DROP_JUMP") candidate.dropHeightCm else null
+                        val key = Triple(candidate.protocolId, candidate.side, dropHeight)
+                        val current = bestByKey[key]
+                        if (current == null || isBetterJumpRecord(candidate, current)) {
+                            bestByKey[key] = candidate
+                        }
+                    }
+                    emit(
+                        bestByKey.values.sortedWith(
+                            compareBy<AthleteJumpRecord>({ it.protocolId }, { it.side }, { it.dropHeightCm }, { it.dateTime }, { it.assessmentId }),
+                        ),
+                    )
+                }
+            }
+        }
+
     @Query(
         """
         SELECT COUNT(*) AS count,
                AVG(a.primaryMetricValue) AS average,
-               MAX(a.primaryMetricValue) AS best,
-               (SELECT latest.primaryMetricValue
-                FROM assessments AS latest
-                JOIN attempts AS latestAttempt
-                  ON latestAttempt.assessmentId = latest.id AND latestAttempt.ordinal = 0
-                WHERE latest.athleteId = :athleteId AND latest.protocolId = :protocolId
-                  AND latest.primaryMetricUnit = :unit
-                  AND (latestAttempt.side = :side OR (latestAttempt.side IS NULL AND :side IS NULL))
-                ORDER BY latest.dateTime DESC, latest.id DESC LIMIT 1) AS recent,
-               (SELECT latest.dateTime
-                FROM assessments AS latest
-                JOIN attempts AS latestAttempt
-                  ON latestAttempt.assessmentId = latest.id AND latestAttempt.ordinal = 0
-                WHERE latest.athleteId = :athleteId AND latest.protocolId = :protocolId
-                  AND latest.primaryMetricUnit = :unit
-                  AND (latestAttempt.side = :side OR (latestAttempt.side IS NULL AND :side IS NULL))
-                ORDER BY latest.dateTime DESC, latest.id DESC LIMIT 1) AS recentDateTime,
-               (SELECT latest.id
-                FROM assessments AS latest
-                JOIN attempts AS latestAttempt
-                  ON latestAttempt.assessmentId = latest.id AND latestAttempt.ordinal = 0
-                WHERE latest.athleteId = :athleteId AND latest.protocolId = :protocolId
-                  AND latest.primaryMetricUnit = :unit
-                  AND (latestAttempt.side = :side OR (latestAttempt.side IS NULL AND :side IS NULL))
-                ORDER BY latest.dateTime DESC, latest.id DESC LIMIT 1) AS recentId
+               MAX(a.primaryMetricValue) AS best
         FROM assessments AS a
         JOIN attempts AS t ON t.assessmentId = a.id AND t.ordinal = 0
         WHERE a.athleteId = :athleteId AND a.protocolId = :protocolId
@@ -563,12 +582,59 @@ interface JumpDao {
           AND (t.side = :side OR (t.side IS NULL AND :side IS NULL))
         """,
     )
+    suspend fun athleteJumpStatsAggregate(
+        athleteId: Long,
+        protocolId: String,
+        side: String?,
+        unit: String,
+    ): AthleteSeriesAggregateRow
+
+    @Query(
+        """
+        SELECT latest.primaryMetricValue AS recent,
+               latest.dateTime AS recentDateTime,
+               latest.id AS recentId
+        FROM assessments AS latest
+        JOIN attempts AS latestAttempt
+          ON latestAttempt.assessmentId = latest.id AND latestAttempt.ordinal = 0
+        WHERE latest.athleteId = :athleteId AND latest.protocolId = :protocolId
+          AND latest.protocolId != 'ASYMMETRY'
+          AND latest.primaryMetricUnit = :unit
+          AND (latestAttempt.side = :side OR (latestAttempt.side IS NULL AND :side IS NULL))
+        ORDER BY latest.dateTime DESC, latest.id DESC
+        LIMIT 1
+        """,
+    )
+    suspend fun athleteJumpStatsRecent(
+        athleteId: Long,
+        protocolId: String,
+        side: String?,
+        unit: String,
+    ): AthleteSeriesRecentRow?
+
+    /** Full-history aggregate; recent is selected by dateTime and id, not by a bounded evolution page. */
+    @Transaction
     suspend fun athleteJumpStats(
         athleteId: Long,
         protocolId: String,
         side: String?,
         unit: String,
-    ): AthleteSeriesStats
+    ): AthleteSeriesStats {
+        val aggregate = athleteJumpStatsAggregate(athleteId, protocolId, side, unit)
+        val latest = if (aggregate.count > 0) {
+            athleteJumpStatsRecent(athleteId, protocolId, side, unit)
+        } else {
+            null
+        }
+        return AthleteSeriesStats(
+            count = aggregate.count,
+            recent = latest?.recent,
+            best = aggregate.best,
+            average = aggregate.average,
+            recentDateTime = latest?.recentDateTime,
+            recentId = latest?.recentId,
+        )
+    }
 
     @Query(
         """
@@ -591,7 +657,7 @@ interface JumpDao {
                ath.displayName AS athleteName, a.protocolId, CASE WHEN a.protocolId = 'ASYMMETRY' THEN NULL ELSE t.side END AS side,
                a.primaryMetricKey, a.primaryMetricValue, a.primaryMetricUnit,
                NULL AS exercise, NULL AS loadKg, NULL AS validRepetitions,
-               NULL AS bestMcv, a.notes IS NOT NULL AS hasNotes
+               NULL AS bestMcv, a.notes IS NOT NULL AS hasNotes, COALESCE(TRIM(t.videoUri), '') <> '' AS hasVideo
         FROM assessments AS a
         LEFT JOIN athletes AS ath ON ath.id = a.athleteId
         LEFT JOIN attempts AS t ON t.assessmentId = a.id AND t.ordinal = 0
@@ -640,3 +706,8 @@ interface JumpDao {
     )
     suspend fun reusableMeasurementsFor(athleteId: Long, protocolId: String, limit: Int): List<ReusableJumpMeasurementRow>
 }
+
+private fun isBetterJumpRecord(candidate: AthleteJumpRecord, current: AthleteJumpRecord): Boolean =
+    candidate.value > current.value ||
+        (candidate.value == current.value && candidate.dateTime < current.dateTime) ||
+        (candidate.value == current.value && candidate.dateTime == current.dateTime && candidate.assessmentId < current.assessmentId)

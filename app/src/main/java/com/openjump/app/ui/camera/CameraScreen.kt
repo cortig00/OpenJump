@@ -13,9 +13,16 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.layout.Arrangement
@@ -59,6 +66,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -75,7 +83,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -118,6 +125,7 @@ fun CameraScreen(
     canStartNewVideo: () -> Boolean = { true },
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val viewportOrientation = LocalConfiguration.current.orientation
     val activity = remember(context) { context.findActivity() }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -148,6 +156,9 @@ fun CameraScreen(
     // Transient per-visit resolution, always AUTO on entry; never persisted.
     var selectedResolution by rememberCameraResolutionSelection(recordingUse)
     var activeProfile by remember { mutableStateOf<CameraProductProfile?>(null) }
+    var afAeLocked by remember { mutableStateOf(false) }
+    var focusReticle by remember { mutableStateOf<Pair<Offset, Int>?>(null) }
+    var focusReticleNonce by remember { mutableIntStateOf(0) }
     val mode = activeProfile
     val hasHighSpeed = remember(availableProfiles) { availableProfiles.any { it.fps >= 120 } }
 
@@ -234,13 +245,16 @@ fun CameraScreen(
                 override fun onProfileChanged(profile: CameraProductProfile?) {
                     activeProfile = profile
                 }
+                override fun onAfAeLockChanged(locked: Boolean) {
+                    afAeLocked = locked
+                }
                 override fun onStarted() { pipelineState = JumpCameraState.RECORDING }
                 override fun onRecordingDuration(durationNanos: Long) {
                     recordedDurationNanos = durationNanos
                 }
                 override fun onSaved(uri: Uri) = currentOnSaved(uri, recordingStoppedAtElapsedMs.value)
                 override fun onWarning(requestedFps: Int, observedFps: Double, gapCount: Int) {
-                    continuityWarning = context.getString(
+                    continuityWarning = resources.getString(
                         R.string.camera_cadence_degraded,
                         requestedFps,
                         observedFps,
@@ -354,38 +368,28 @@ fun CameraScreen(
         if (takeActive) showCaptureHint = false
     }
     val view = LocalView.current
-    // Camera chrome is intentionally dark in both themes. Keep system icons readable,
-    // and restore the current app theme when leaving (including theme changes in-place).
-    val appBarColor by rememberUpdatedState(MaterialTheme.colorScheme.background.toArgb())
+    // Camera chrome is intentionally dark in both themes. Edge-to-edge makes system bars
+    // transparent across API 26–36, so we only update system-bar icon contrast and restore
+    // the active app theme's icon appearance when leaving (including in-place theme changes).
     val appBarIconsLight by rememberUpdatedState(!com.openjump.app.ui.theme.OpenJumpTheme.isDark)
     DisposableEffect(activity, view) {
         val window = activity?.window
         val previousContrast = if (Build.VERSION.SDK_INT >= 29) window?.isNavigationBarContrastEnforced else null
+        window?.let {
+            WindowCompat.getInsetsController(it, view).apply {
+                isAppearanceLightStatusBars = false
+                isAppearanceLightNavigationBars = false
+            }
+            if (Build.VERSION.SDK_INT >= 29) it.isNavigationBarContrastEnforced = false
+        }
         onDispose {
             window?.let {
-                @Suppress("DEPRECATION")
-                it.statusBarColor = appBarColor
-                @Suppress("DEPRECATION")
-                it.navigationBarColor = appBarColor
                 WindowCompat.getInsetsController(it, view).apply {
                     isAppearanceLightStatusBars = appBarIconsLight
                     isAppearanceLightNavigationBars = appBarIconsLight
                 }
                 if (Build.VERSION.SDK_INT >= 29 && previousContrast != null) it.isNavigationBarContrastEnforced = previousContrast
             }
-        }
-    }
-    SideEffect {
-        activity?.window?.let {
-            @Suppress("DEPRECATION")
-            it.statusBarColor = CameraChrome.surface.toArgb()
-            @Suppress("DEPRECATION")
-            it.navigationBarColor = CameraChrome.surface.toArgb()
-            WindowCompat.getInsetsController(it, view).apply {
-                isAppearanceLightStatusBars = false
-                isAppearanceLightNavigationBars = false
-            }
-            if (Build.VERSION.SDK_INT >= 29) it.isNavigationBarContrastEnforced = false
         }
     }
     DisposableEffect(view, takeActive) {
@@ -646,20 +650,74 @@ fun CameraScreen(
     val informationDescription = if (isJumpCamera) R.string.jump_recording_guide_open else R.string.camera_capture_tips
     val horizonEnabled = lifecycleStarted &&
         blockingTitle == null &&
+        !showCaptureHint &&
         CameraHorizonLevelMath.shouldShowHorizon(
             state = pipelineState,
             countdownActive = isCountdownActive,
             permissionsGranted = permissionsGranted,
         )
-    val horizonReading = rememberCameraHorizonReading(enabled = horizonEnabled)
     val showTimerControl = permissionsGranted &&
         pipelineState == JumpCameraState.READY &&
         !isCountdownActive &&
         blockingTitle == null
+    LaunchedEffect(focusReticle) {
+        if (focusReticle != null) {
+            delay(1_100L)
+            focusReticle = null
+        }
+    }
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val landscape = maxWidth > maxHeight
-        // Full-frame FIT preview and CameraX are unchanged; only presentation slots move.
-        AndroidView(factory = { recorder.previewView }, modifier = Modifier.fillMaxSize())
+        // Full-frame FIT preview and CameraX are unchanged; tap-to-lock AF/AE only runs while
+        // READY with no hint overlay blocking the viewfinder.
+        val tapToLockEnabled = showTimerControl && !showCaptureHint
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(tapToLockEnabled) {
+                    if (!tapToLockEnabled) return@pointerInput
+                    detectTapGestures { offset ->
+                        if (recorder.lockAfAeAt(offset.x, offset.y)) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            focusReticleNonce += 1
+                            focusReticle = offset to focusReticleNonce
+                        }
+                    }
+                },
+        ) {
+            AndroidView(factory = { recorder.previewView }, modifier = Modifier.fillMaxSize())
+            val reticleAlpha by animateFloatAsState(
+                targetValue = if (focusReticle != null) 1f else 0f,
+                animationSpec = tween(durationMillis = 180),
+                label = "camera-focus-reticle-alpha",
+            )
+            val reticlePos = focusReticle?.first
+            if (reticlePos != null && reticleAlpha > 0.01f) {
+                val accent = CameraChrome.accent
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val radius = 26.dp.toPx()
+                    val tick = 7.dp.toPx()
+                    drawCircle(
+                        color = accent.copy(alpha = reticleAlpha * 0.92f),
+                        radius = radius,
+                        center = reticlePos,
+                        style = Stroke(width = 2.dp.toPx()),
+                    )
+                    drawLine(
+                        color = accent.copy(alpha = reticleAlpha * 0.85f),
+                        start = Offset(reticlePos.x - tick, reticlePos.y),
+                        end = Offset(reticlePos.x + tick, reticlePos.y),
+                        strokeWidth = 1.6.dp.toPx(),
+                    )
+                    drawLine(
+                        color = accent.copy(alpha = reticleAlpha * 0.85f),
+                        start = Offset(reticlePos.x, reticlePos.y - tick),
+                        end = Offset(reticlePos.x, reticlePos.y + tick),
+                        strokeWidth = 1.6.dp.toPx(),
+                    )
+                }
+            }
+        }
         // System-bar/cutout scrims only, not a toolbar/panel over the captured frame.
         Surface(Modifier.align(Alignment.CenterStart).fillMaxHeight()
             .windowInsetsStartWidth(WindowInsets.safeDrawing), color = CameraChrome.surface) {}
@@ -765,8 +823,13 @@ fun CameraScreen(
                         onCancel = ::cancelCountdown,
                     )
                 })
-                horizonReading != null && !horizonReading.isFlat && !showCaptureHint -> ({
-                    CameraHorizonLevelOverlay(reading = horizonReading)
+                horizonEnabled -> ({
+                    // Sensor collection lives in this leaf composable so 15-60Hz tilt updates
+                    // never recompose the entire CameraScreen tree.
+                    val reading = rememberCameraHorizonReading(enabled = true)
+                    if (reading != null && !reading.isFlat) {
+                        CameraHorizonLevelOverlay(reading = reading)
+                    }
                 })
                 else -> null
             },
@@ -774,6 +837,12 @@ fun CameraScreen(
                 CameraCountdownTimerButton(
                     option = countdownOption,
                     onClick = { countdownOption = countdownOption.next() },
+                )
+            }) else null,
+            tertiaryControl = if (showTimerControl) ({
+                CameraAfAeLockButton(
+                    locked = afAeLocked,
+                    onClick = { recorder.toggleAfAeLock() },
                 )
             }) else null,
         )

@@ -1355,7 +1355,7 @@ class FvpFlowUiInstrumentedTest {
      * `Home -> result/viejo -> conditions -> result/nuevo`.
      *
      * LIMITE DECLARADO: este harness compone pantallas sueltas con `createComposeRule`, no el
-     * `NavHost` completo de `AppNav` (aquel grafo exige `OpenJumpApp`, onboarding y roster). Se
+     * `NavHost` completo de `AppNav` (aquel grafo exige `OpenJumpApp` y roster). Se
      * compone un `NavHost` MINIMO con las mismas rutas y la MISMA politica de produccion
      * ([fvpSavedResultNavTarget]/[navigateFvp]/[fvpSetupNavTarget]). Se verifica la pila REAL de un
      * `NavController` real; NO se verifica el grafo de `AppNav`, sus guards ni las pantallas.

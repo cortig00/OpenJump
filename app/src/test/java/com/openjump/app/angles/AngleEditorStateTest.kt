@@ -956,6 +956,23 @@ class AngleEditorStateTest {
         )
     }
 
+    @Test
+    fun `undoDraftPoint retira solo el ultimo punto del borrador y es idempotente en vacio`() {
+        val empty = editor()
+        assertEquals(empty, applied(empty.undoDraftPoint()))
+
+        val a = p(100.0, 100.0)
+        val b = p(200.0, 150.0)
+        val afterA = applied(empty.placePoint(a, confirm()))
+        val afterB = applied(afterA.placePoint(b, confirm()))
+
+        val undoneOne = applied(afterB.undoDraftPoint())
+        assertEquals(listOf(a), undoneOne.draft.points)
+
+        val undoneTwo = applied(undoneOne.undoDraftPoint())
+        assertTrue(undoneTwo.draft.points.isEmpty())
+    }
+
     // ---------- Helpers ----------
 
     private fun measuredDegrees(angle: Angle): Double {

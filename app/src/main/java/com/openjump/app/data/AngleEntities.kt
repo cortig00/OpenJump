@@ -34,6 +34,7 @@ import androidx.room.PrimaryKey
         Index(value = ["sessionKey"], unique = true),
         Index(value = ["athleteId", "createdAt", "id"]),
         Index(value = ["createdAt", "id"]),
+        Index(value = ["videoUri"]),
     ],
 )
 data class AngleAnalysisEntity(
@@ -84,7 +85,6 @@ data class AngleAnalysisEntity(
         ),
     ],
     indices = [
-        Index(value = ["analysisId"]),
         Index(value = ["analysisId", "ordinal"], unique = true),
     ],
 )

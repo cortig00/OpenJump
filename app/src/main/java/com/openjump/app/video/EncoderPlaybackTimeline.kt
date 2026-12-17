@@ -141,14 +141,7 @@ class EncoderPlaybackTimeline(
         require(calibration.pointA.inBounds(geometry.width.toDouble(), geometry.height.toDouble()))
         require(calibration.pointB.inBounds(geometry.width.toDouble(), geometry.height.toDouble()))
         val firstPtsUs = sourceIndex.frameTimesUs.first()
-        val sourceDeltas = sourceIndex.frameTimesUs.toList().zipWithNext { a, b -> b - a }
-        val medianSourceDelta = sourceDeltas.sorted().let { deltas ->
-            when {
-                deltas.isEmpty() -> Long.MAX_VALUE
-                deltas.size % 2 == 1 -> deltas[deltas.size / 2]
-                else -> (deltas[deltas.size / 2 - 1] + deltas[deltas.size / 2]) / 2L
-            }
-        }
+        val medianSourceDelta = sourceIndex.temporalContinuity.medianDeltaUs.takeIf { it > 0L } ?: Long.MAX_VALUE
         this.samples = samples.mapIndexed { position, sample ->
             require(sample.frameIndex in 0 until sourceIndex.frameCount) {
                 "Frame de trayectoria fuera del vídeo: ${sample.frameIndex}."

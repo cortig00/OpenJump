@@ -432,6 +432,84 @@ class PrivateAngleImageStore(
     }
 
     /**
+     * Verifica la imagen y entrega sus bytes verificados en **una sola pasada** de disco (mitad de
+     * E/S que `verify` + segundo `openSource`, y sin ventana TOCTOU entre verificación y lectura).
+     */
+    fun readVerifiedBytes(
+        imageKey: String,
+        expected: AngleImageIntegrity,
+    ): AngleImageReadResult<ByteArray> {
+        invalidIntegrity(expected)?.let { return AngleImageReadResult.Failed(it) }
+        if (!AngleImageKey.isCanonical(imageKey)) {
+            return AngleImageReadResult.Failed(AngleImageStoreError.InvalidKey(imageKey))
+        }
+        return try {
+            val keyDirectory = keyDirectoryFor(imageKey)
+            when (call(AngleImageStoreStage.VERIFY) { fileIo.entryKind(keyDirectory) }) {
+                AngleImageEntryKind.ABSENT -> return AngleImageReadResult.Failed(
+                    AngleImageStoreError.Absent(imageKey),
+                )
+                AngleImageEntryKind.SYMBOLIC_LINK -> return AngleImageReadResult.Failed(
+                    AngleImageStoreError.Corrupted(imageKey, AngleImageCorruptionReason.SYMBOLIC_LINK),
+                )
+                AngleImageEntryKind.DIRECTORY -> Unit
+                AngleImageEntryKind.REGULAR_FILE,
+                AngleImageEntryKind.OTHER,
+                -> return AngleImageReadResult.Failed(
+                    AngleImageStoreError.Corrupted(imageKey, AngleImageCorruptionReason.NOT_REGULAR_FILE),
+                )
+            }
+            val imageFile = File(keyDirectory, AngleImageFileIo.FINAL_FILE_NAME)
+            when (call(AngleImageStoreStage.VERIFY) { fileIo.entryKind(imageFile) }) {
+                AngleImageEntryKind.ABSENT -> return AngleImageReadResult.Failed(
+                    AngleImageStoreError.Absent(imageKey),
+                )
+                AngleImageEntryKind.SYMBOLIC_LINK -> return AngleImageReadResult.Failed(
+                    AngleImageStoreError.Corrupted(imageKey, AngleImageCorruptionReason.SYMBOLIC_LINK),
+                )
+                AngleImageEntryKind.REGULAR_FILE -> Unit
+                AngleImageEntryKind.DIRECTORY,
+                AngleImageEntryKind.OTHER,
+                -> return AngleImageReadResult.Failed(
+                    AngleImageStoreError.Corrupted(imageKey, AngleImageCorruptionReason.NOT_REGULAR_FILE),
+                )
+            }
+            val length = call(AngleImageStoreStage.VERIFY) { fileIo.length(imageFile) }
+            if (length != expected.byteCount) {
+                return AngleImageReadResult.Failed(
+                    AngleImageStoreError.Corrupted(imageKey, AngleImageCorruptionReason.SIZE_MISMATCH),
+                )
+            }
+            val expectedBytes = expected.byteCount.toInt()
+            val bytes = ByteArray(expectedBytes)
+            val digest = newSha256()
+            val actualSha256 = call(AngleImageStoreStage.VERIFY) {
+                var offset = 0
+                fileIo.openSource(imageFile).use { source ->
+                    while (offset < expectedBytes) {
+                        val read = source.read(bytes, offset, expectedBytes - offset)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        digest.update(bytes, offset, read)
+                        offset += read
+                    }
+                    // Ensure no trailing bytes exist past expectedBytes.
+                    val extra = if (offset == expectedBytes) source.read() else -1
+                    if (offset == expectedBytes && extra < 0) digest.digest().toLowerHexString() else null
+                }
+            }
+            if (actualSha256 == null || actualSha256 != expected.sha256Hex.lowercase()) {
+                return AngleImageReadResult.Failed(
+                    AngleImageStoreError.Corrupted(imageKey, AngleImageCorruptionReason.DIGEST_MISMATCH),
+                )
+            }
+            AngleImageReadResult.Delivered(StoredAngleImage(imageKey, length, actualSha256), bytes)
+        } catch (abort: StoreAbort) {
+            AngleImageReadResult.Failed(abort.error)
+        }
+    }
+
+    /**
      * Verifica la imagen y, sólo si es válida, entrega a [consumer] un flujo **acotado** a los
      * bytes verificados. El consumidor no puede leer más allá del tamaño declarado ni de
      * [AngleImageStoreLimits.maxImageBytes].
@@ -942,6 +1020,59 @@ class PrivateAngleImageStore(
             }
         }
         return if (total == expectedLength) digest.digest().toLowerHexString() else null
+    }
+
+    /** Lista claves canónicas cuyo directorio real existe dentro de `angle-images`. */
+    internal fun listCanonicalImageKeys(): List<String> = try {
+        if (fileIo.entryKind(rootDirectory) != AngleImageEntryKind.DIRECTORY ||
+            fileIo.entryKind(imagesDirectory) != AngleImageEntryKind.DIRECTORY
+        ) {
+            emptyList()
+        } else {
+            fileIo.listEntryNames(imagesDirectory).filter { name ->
+                AngleImageKey.isCanonical(name) &&
+                    fileIo.entryKind(File(imagesDirectory, name)) == AngleImageEntryKind.DIRECTORY
+            }
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    /**
+     * Retira bajo el cerrojo de capacidad una clave huérfana no referenciada por Room.
+     * Solo elimina `image.bin` regular y su directorio vacío; respeta enlaces y archivos ajenos.
+     */
+    internal fun reclaimUnreferencedOrphanKey(imageKey: String): Boolean {
+        if (!AngleImageKey.isCanonical(imageKey)) return false
+        return try {
+            if (fileIo.entryKind(rootDirectory) != AngleImageEntryKind.DIRECTORY ||
+                fileIo.entryKind(imagesDirectory) != AngleImageEntryKind.DIRECTORY
+            ) {
+                return false
+            }
+            val keyDir = keyDirectoryFor(imageKey)
+            if (fileIo.entryKind(keyDir) != AngleImageEntryKind.DIRECTORY) return false
+            val capacity = (capacityRegistration() as? CapacityRegistration.Registered)?.capacity ?: return false
+            capacity.withMeasurementLock {
+                val entries = fileIo.listEntryNames(keyDir)
+                when {
+                    entries.isEmpty() -> fileIo.removeEmptyDirectory(keyDir)
+                    entries.size == 1 && entries[0] == AngleImageFileIo.FINAL_FILE_NAME -> {
+                        val imageFile = File(keyDir, AngleImageFileIo.FINAL_FILE_NAME)
+                        if (fileIo.entryKind(imageFile) != AngleImageEntryKind.REGULAR_FILE) return@withMeasurementLock false
+                        fileIo.delete(imageFile)
+                        fileIo.removeEmptyDirectory(keyDir)
+                        syncDirectoryReported(imagesDirectory)
+                        true
+                    }
+                    else -> false
+                }
+            }
+        } catch (_: StoreAbort) {
+            false
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun newSha256(): MessageDigest = try {

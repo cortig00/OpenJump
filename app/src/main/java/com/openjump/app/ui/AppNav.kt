@@ -45,6 +45,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.navigation.NavDestination
 import androidx.navigation.NavGraph.Companion.findStartDestination
+import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -52,7 +53,10 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import com.openjump.app.R
 import com.openjump.app.data.AthleteEntity
@@ -67,17 +71,21 @@ import com.openjump.app.encoder.EncoderExercise
 import com.openjump.app.settings.EncoderSettings
 import com.openjump.app.settings.ExperienceMode
 import com.openjump.app.settings.JumpSettings
-import com.openjump.app.settings.OnboardingCompletion
 import com.openjump.app.angles.AngleEditorDefaults
 import com.openjump.app.ui.angles.ANGLE_MULTI_FRAME_SAVE_UI_ENABLED
 import com.openjump.app.ui.angles.ANGLES_CAMERA_ROUTE
 import com.openjump.app.ui.angles.ANGLES_HELP_ROUTE
 import com.openjump.app.ui.angles.ANGLES_INTRO_ROUTE
+import com.openjump.app.data.mobility.MobilityTest
 import com.openjump.app.ui.angles.AngleColorPalette
 import com.openjump.app.ui.angles.AngleEditorRequest
 import com.openjump.app.ui.angles.AngleEditorScreen
 import com.openjump.app.ui.angles.AngleEditorViewModel
-import com.openjump.app.ui.angles.AngleMultiFrameSaveState
+import com.openjump.app.ui.angles.AngleEntryExerciseContext
+import com.openjump.app.ui.angles.AngleEntryHandoffViewModel
+import com.openjump.app.ui.angles.AngleSaveCompletion
+import com.openjump.app.data.mobility.saveAngleMobility
+import com.openjump.app.ui.angles.AnglePlacementTemplate
 import com.openjump.app.ui.angles.AngleSaveState
 import com.openjump.app.ui.angles.AngleVideoState
 import com.openjump.app.ui.angles.AnglesCameraDestination
@@ -109,14 +117,26 @@ import com.openjump.app.ui.fvp.fvpFlowStepForRoute
 import com.openjump.app.ui.fvp.fvpRecoveryNoticeText
 import com.openjump.app.ui.history.AngleHistorySource
 import com.openjump.app.ui.history.HistoryScreen
+import com.openjump.app.ui.history.HistoryFamily
+import com.openjump.app.ui.history.HistoryFilters
+import com.openjump.app.ui.history.historyKey
+import com.openjump.app.ui.mobility.MobilitySubScreenLaunch
 import com.openjump.app.ui.groups.GroupDetailScreen
 import com.openjump.app.ui.groups.GroupsScreen
 import com.openjump.app.ui.groups.GroupsViewModel
 import com.openjump.app.ui.home.HomeScreen
-import com.openjump.app.ui.people.TeamHubScreen
-import com.openjump.app.ui.jumps.JumpsScreen
-import com.openjump.app.ui.onboarding.OnboardingExitDestination
+import com.openjump.app.settings.OnboardingCompletion
 import com.openjump.app.ui.onboarding.OnboardingScreen
+import com.openjump.app.ui.people.TeamHubScreen
+import com.openjump.app.ui.jumps.JumpsGuideScreen
+import com.openjump.app.ui.jumps.JumpsScreen
+import com.openjump.app.ui.mobility.ANGLES_MOBILITY_ROUTE
+import com.openjump.app.ui.mobility.ATHLETE_MOBILITY_ROUTE
+import com.openjump.app.ui.mobility.MobilityGuideScreen
+import com.openjump.app.ui.mobility.MobilityScreen
+import com.openjump.app.ui.mobility.athleteMobilityRoute
+import com.openjump.app.ui.angles.MOBILITY_GUIDE_ROUTE
+import com.openjump.app.ui.angles.mobilityGuideRoute
 import com.openjump.app.ui.protocol.ProtocolSetupScreen
 import com.openjump.app.ui.protocol.ProtocolGuidanceCatalog
 import com.openjump.app.ui.result.ResultScreen
@@ -138,6 +158,7 @@ import com.openjump.app.data.TestingFamily
 import com.openjump.app.ui.theme.OpenJumpTheme
 import com.openjump.app.video.AppSession
 import com.openjump.app.video.DemoSampleVideo
+import com.openjump.app.video.DemoSampleVideo.EncoderExample
 import com.openjump.app.video.SeriesFeedback
 import java.util.UUID
 
@@ -147,8 +168,8 @@ internal const val CAMERA_ROUTE = "camera"
 internal const val ENCODER_LIVE_ROUTE = "encoder/live"
 
 internal const val HOME_ROUTE = "home"
-private const val ONBOARDING_ROUTE = "onboarding"
 private const val HISTORY_ROUTE = "history"
+private const val ONBOARDING_ROUTE = "onboarding"
 private const val SETTINGS_ROUTE = "settings"
 private const val PRIVACY_ROUTE = "privacy"
 private const val ABOUT_ROUTE = "settings/about"
@@ -158,11 +179,23 @@ private const val PEOPLE_ROUTE = "people"
 private const val ATHLETE_RECORDS_ROUTE = "athlete/{athleteId}/records"
 private const val ATHLETE_PROGRESS_ROUTE = "athlete/{athleteId}/progress"
 private const val JUMPS_ROUTE = "jumps"
+private const val JUMPS_GUIDE_ROUTE = "jumps/guide?protocol={protocol}&side={side}"
+
+private fun jumpsGuideRoute(protocol: ProtocolId, side: MeasurementSide?): String =
+    "jumps/guide?protocol=${protocol.storageKey}" + (side?.let { "&side=${it.storageKey}" }.orEmpty())
 private const val ATHLETES_ROUTE = "athletes"
 private const val GROUPS_ROUTE = "groups"
 private const val TESTING_ROUTE = "testing"
 private const val COMPARISON_ROUTE = "comparison"
 private const val COMPARISON_RESULTS_ROUTE = "$COMPARISON_ROUTE/results"
+internal const val ENCODER_SETUP_ROUTE = "encoder/setup?exercise={exercise}"
+
+private val HOME_CHILD_BOTTOM_BAR_ROUTES = setOf(
+    JUMPS_ROUTE,
+    ENCODER_SETUP_ROUTE,
+    ANGLES_INTRO_ROUTE,
+    ANGLES_MOBILITY_ROUTE,
+)
 
 internal fun athleteEditRoute(athleteId: Long): String = "athlete/$athleteId/edit"
 internal fun comparisonResultsRoute(): String = COMPARISON_RESULTS_ROUTE
@@ -383,7 +416,8 @@ internal fun isBottomBarVisible(route: String?): Boolean =
         route == PEOPLE_ROUTE ||
         route == ATHLETE_RECORDS_ROUTE ||
         route == ATHLETE_PROGRESS_ROUTE ||
-        route == JUMPS_ROUTE ||
+        route == ATHLETE_MOBILITY_ROUTE ||
+        route in HOME_CHILD_BOTTOM_BAR_ROUTES ||
         isSettingsSectionRoute(route)
 
 @StringRes
@@ -433,11 +467,6 @@ fun OpenJumpNavHost(
     val app = context.applicationContext as OpenJumpApp
     SideEffect { AppSession.setVideoOwnershipChangedListener(app::requestVideoUriReconciliation) }
     val mode by app.experienceModeStore.mode.collectAsStateWithLifecycle()
-    // Freeze the start destination; completing setup must not recreate the navigation graph.
-    val startRoute = remember(app) {
-        if (app.onboardingPreferencesStore.completion.value == OnboardingCompletion.PENDING) ONBOARDING_ROUTE
-        else HOME_ROUTE
-    }
     // Bootstrap independently, then expose null until Room has emitted the active roster.
     val activeAthletesOrNull by produceState<List<AthleteEntity>?>(initialValue = null, key1 = app) {
         var startupGrantSweepCompleted = false
@@ -450,7 +479,12 @@ fun OpenJumpNavHost(
             value = athletes
             if (!startupGrantSweepCompleted) {
                 startupGrantSweepCompleted = true
-                app.reconcileVideoUriGrants()
+                // Defer the 3-table URI grant sweep past first paint so it does not compete with
+                // Home cold-start queries on budget eMMC storage.
+                launch {
+                    delay(2_500L)
+                    app.requestVideoUriReconciliation()
+                }
             }
         }
     }
@@ -463,10 +497,6 @@ fun OpenJumpNavHost(
     val athletesLoading = activeAthletesOrNull == null
     val selectedAthleteId by app.selectedAthleteStore.selectedAthleteId.collectAsStateWithLifecycle()
     val navScope = rememberCoroutineScope()
-    val recentJumpsOrNull by app.repository.recentFive().collectAsStateWithLifecycle(initialValue = null)
-    val recentEncodersOrNull by app.encoderRepository.recentFive().collectAsStateWithLifecycle(initialValue = null)
-    val showJumpDemoInSetup = recentJumpsOrNull?.isEmpty() == true
-    val showEncoderDemoInSetup = recentEncodersOrNull?.isEmpty() == true
 
     var demoLaunchInFlight by remember { mutableStateOf(false) }
     val launchDemoJumpForAthlete: (Long) -> Unit = { athleteId ->
@@ -500,23 +530,20 @@ fun OpenJumpNavHost(
             ?: activeAthletes.firstOrNull()
         if (targetAthlete != null) launchDemoJumpForAthlete(targetAthlete.id)
     }
-    val launchDemoEncoderForAthlete: (Long) -> Unit = { athleteId ->
+    val launchDemoEncoderForAthlete: (Long, EncoderExample) -> Unit = { athleteId, example ->
         if (!demoLaunchInFlight) {
             demoLaunchInFlight = true
             navScope.launch {
                 try {
                     val uri = try {
-                        DemoSampleVideo.ensureEncoderCachedUri(context)
+                        DemoSampleVideo.ensureEncoderCachedUri(context, example)
                     } catch (cancelled: kotlinx.coroutines.CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
                         null
                     } ?: return@launch
                     AppSession.beginEncoder(
-                        com.openjump.app.encoder.EncoderSetup(
-                            com.openjump.app.encoder.EncoderExercise.SQUAT,
-                            DemoSampleVideo.ENCODER_DEMO_LOAD_KG,
-                        ),
+                        example.setup,
                         DemoSampleVideo.ENCODER_DEMO_PLATE_DIAMETER_CM,
                         athleteId,
                     )
@@ -528,16 +555,28 @@ fun OpenJumpNavHost(
             }
         }
     }
-    val launchDemoEncoder: () -> Unit = {
+    val launchDemoEncoder: (EncoderExample) -> Unit = { example ->
         val targetAthlete = activeAthletes.firstOrNull { it.id == selectedAthleteId }
             ?: activeAthletes.firstOrNull()
-        if (targetAthlete != null) launchDemoEncoderForAthlete(targetAthlete.id)
+        if (targetAthlete != null) launchDemoEncoderForAthlete(targetAthlete.id, example)
     }
     // A profile edit emits a new roster object but not new membership. Do not race the
-    // onboarding update-then-select transaction with an unnecessary selection resolve.
-    val activeAthleteIds = activeAthletesOrNull?.map { it.id }
+    // profile update with an unnecessary selection resolve.
+    val activeAthleteIds = remember(activeAthletesOrNull) { activeAthletesOrNull?.map { it.id } }
     LaunchedEffect(app, activeAthleteIds) {
-        if (activeAthleteIds != null) app.selectedAthleteStore.resolve(app.athleteRepository)
+        if (activeAthleteIds != null) app.selectedAthleteStore.resolve(activeAthleteIds)
+    }
+    // Keep Home as the actual graph root. First launch never puts the tour on its back stack.
+    val completion by app.onboardingPreferencesStore.completion.collectAsStateWithLifecycle()
+    if (completion == OnboardingCompletion.PENDING) {
+        OnboardingScreen(
+            app = app,
+            activeAthletes = activeAthletes,
+            athletesLoading = athletesLoading,
+            selectedAthleteId = selectedAthleteId,
+            onClose = app.onboardingPreferencesStore::completeOnboarding,
+        )
+        return
     }
     val encoderDraft by AppSession.encoderDraft.collectAsStateWithLifecycle()
     val draft by AppSession.draft.collectAsStateWithLifecycle()
@@ -570,6 +609,8 @@ fun OpenJumpNavHost(
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
     val currentRoute = currentDestination?.route
+    // A reselect is a one-off gesture. Returning from a detail must not replay it.
+    val historyReselections = remember { MutableSharedFlow<Unit>(extraBufferCapacity = 1) }
     // Paso visible del flujo F-V-P (metadato del payload de recuperacion) y salida terminal a
     // Home: el payload se limpia para que un borrador descartado no se resucite (D6). Se observa
     // la RUTA y no un boton concreto, de modo que tambien cubre el Back del sistema. Las rutas
@@ -580,7 +621,13 @@ fun OpenJumpNavHost(
             if (currentRoute == HOME_ROUTE) fvpFlowViewModel?.onLeftFlow()
         }
     }
-    val showNavigationBar = isBottomBarVisible(currentRoute)
+    // A manual evaluation shares its route with the catalog. Scope its chrome to that
+    // entry so opening a guide or switching destinations cannot hide another screen's bar.
+    var mobilityEditor by remember { mutableStateOf<NavBackStackEntry?>(null) }
+    fun mobilityVisibility(entry: NavBackStackEntry): (Boolean) -> Unit = { visible ->
+        if (visible) mobilityEditor = entry else if (mobilityEditor == entry) mobilityEditor = null
+    }
+    val showNavigationBar = isBottomBarVisible(currentRoute) && mobilityEditor != backStackEntry
     var completedSeriesFeedback by rememberSaveable { mutableStateOf<SeriesFeedback?>(null) }
     var pendingRecords by remember { mutableStateOf<List<PersonalRecord>>(emptyList()) }
     // Monotonic UI timestamp only; not a second video-processing state.
@@ -606,8 +653,10 @@ fun OpenJumpNavHost(
                         // genérico combina `popUpTo(inicio)` + `saveState` con `restoreState`, y en
                         // esa secuencia el toque en Inicio volvía a mostrar Saltos (A0: 2/2). El
                         // resto de tabs conserva su comportamiento sin cambios.
-                        if (currentRoute == JUMPS_ROUTE && destination.route == HOME_ROUTE) {
-                            navController.exitJumpsToHome()
+                        if (currentRoute == HISTORY_ROUTE && destination.route == HISTORY_ROUTE) {
+                            historyReselections.tryEmit(Unit)
+                        } else if (currentRoute in HOME_CHILD_BOTTOM_BAR_ROUTES && destination.route == HOME_ROUTE) {
+                            navController.exitHomeChildToHome(currentRoute)
                         } else {
                             navController.navigateTopLevel(destination.route)
                         }
@@ -618,7 +667,7 @@ fun OpenJumpNavHost(
     ) { appPadding ->
         NavHost(
             navController = navController,
-            startDestination = startRoute,
+            startDestination = HOME_ROUTE,
             // The root already reserves safeDrawing (including IME). Nested screens
             // must not reserve that same keyboard/navigation space a second time.
             modifier = Modifier.padding(appPadding).consumeWindowInsets(appPadding),
@@ -632,49 +681,6 @@ fun OpenJumpNavHost(
             popEnterTransition = { navEnterTransition() },
             popExitTransition = { navExitTransition() },
         ) {
-            composable(ONBOARDING_ROUTE) {
-                // The graph's startRoute is frozen at launch. A replay after skipping in this
-                // same process is still a replay, even if the graph originally began here.
-                val isReplay = remember { app.onboardingPreferencesStore.completion.value == OnboardingCompletion.COMPLETED }
-                val exitOnboarding: (OnboardingExitDestination) -> Unit = { choice ->
-                    val destination = when (choice) {
-                        OnboardingExitDestination.HOME -> HOME_ROUTE
-                        OnboardingExitDestination.JUMPS -> JUMPS_ROUTE
-                        OnboardingExitDestination.ANGLES -> ANGLES_INTRO_ROUTE
-                        OnboardingExitDestination.ENCODER -> "encoder/setup"
-                        OnboardingExitDestination.DEMO_JUMP -> HOME_ROUTE
-                    }
-                    navController.navigate(HOME_ROUTE) {
-                        // First run replaces setup; replay returns to the root Home rather than
-                        // leaving Settings behind it on the Back stack.
-                        popUpTo(if (isReplay) HOME_ROUTE else ONBOARDING_ROUTE) { inclusive = !isReplay }
-                        launchSingleTop = true
-                    }
-                    if (choice == OnboardingExitDestination.DEMO_JUMP) {
-                        launchDemoJump()
-                    } else if (destination != HOME_ROUTE) {
-                        navController.navigate(destination)
-                    }
-                }
-                OnboardingScreen(
-                    app = app,
-                    activeAthletes = activeAthletes,
-                    athletesLoading = athletesLoading,
-                    selectedAthleteId = selectedAthleteId,
-                    onBack = if (isReplay) ({ navController.popBackStack() }) else null,
-                    onSkip = {
-                        if (isReplay) {
-                            // Closing a Settings replay should not change setup or take the user Home.
-                            navController.popBackStack()
-                        } else {
-                            app.onboardingPreferencesStore.completeOnboarding()
-                            exitOnboarding(OnboardingExitDestination.HOME)
-                        }
-                    },
-                    onExit = exitOnboarding,
-                )
-            }
-
             composable(HOME_ROUTE) {
                 HomeScreen(
                     seriesFeedback = completedSeriesFeedback,
@@ -702,6 +708,15 @@ fun OpenJumpNavHost(
                     },
                     onTryDemoJump = launchDemoJump.takeIf { activeAthletes.isNotEmpty() },
                     onTryDemoEncoder = launchDemoEncoder.takeIf { activeAthletes.isNotEmpty() },
+                    athletesLoading = athletesLoading,
+                    activeAthletes = activeAthletes,
+                    selectedAthleteId = selectedAthleteId,
+                    onAthleteSelected = { athleteId ->
+                        navScope.launch {
+                            app.selectedAthleteStore.select(app.athleteRepository, athleteId)
+                        }
+                    },
+                    onManageAthletes = { navController.navigate(ATHLETES_ROUTE) },
                     onFvpSelected = {
                         if (fvpProfileEnabled) navController.navigateFvp(fvpSetupNavTarget())
                     },
@@ -710,6 +725,9 @@ fun OpenJumpNavHost(
             }
 
             composable(JUMPS_ROUTE) {
+                val hasAnyJumpsOrNull by remember(app) { app.repository.hasAnyMeasurements() }
+                    .collectAsStateWithLifecycle(initialValue = null)
+                val showJumpDemoInSetup = hasAnyJumpsOrNull == false
                 JumpsScreen(
                     onBack = { navController.popBackStack() },
                     initialProtocol = jumpSettings.lastProtocolId,
@@ -723,6 +741,9 @@ fun OpenJumpNavHost(
                     markMovementStart = jumpSettings.markMovementStart,
                     initialDropHeightCm = jumpSettings.lastDropHeightCm,
                     onTryDemoJump = launchDemoJumpForAthlete.takeIf { showJumpDemoInSetup },
+                    onOpenGuide = { protocol, side ->
+                        navController.navigate(jumpsGuideRoute(protocol, side))
+                    },
                     onManualHorizontalDistance = { distanceMeters, athleteId ->
                         AppSession.beginManualHorizontal(
                             distanceMeters = distanceMeters,
@@ -787,6 +808,32 @@ fun OpenJumpNavHost(
                 )
             }
 
+            composable(
+                route = JUMPS_GUIDE_ROUTE,
+                arguments = listOf(
+                    navArgument("protocol") {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    },
+                    navArgument("side") {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    },
+                ),
+            ) { entry ->
+                val initialProtocol = ProtocolId.fromStorageKey(entry.arguments?.getString("protocol"))
+                    ?: ProtocolId.CMJ
+                val selectedSide = MeasurementSide.fromStorageKey(entry.arguments?.getString("side"))
+                JumpsGuideScreen(
+                    initialProtocol = initialProtocol,
+                    selectedSide = selectedSide,
+                    markMovementStart = jumpSettings.markMovementStart,
+                    onBack = { navController.popBackStack() },
+                )
+            }
+
             // Introducción de Ángulos: dueña del intento (atleta CONGELADO antes de abrir cámara o
             // selector), de la selección local y del único lanzamiento del picker. Vive fuera de la
             // barra inferior y nunca escribe en `AppSession`.
@@ -797,6 +844,74 @@ fun OpenJumpNavHost(
                     activeAthletes = activeAthletesOrNull,
                     globalSelectedAthleteId = selectedAthleteId,
                     multiFrameEnabled = angleMultiFrameSaveUiEnabled,
+                    mobilityStore = app.mobilityEvaluationStore,
+                    onMobilitySubScreenChanged = mobilityVisibility(entry),
+                    onViewHistory = navController::openMobilityHistory,
+                )
+            }
+
+            // Evaluación MANUAL de movilidad (3 pruebas medidas a mano, izquierda y derecha). No es
+            // parte del editor de vídeo: no abre cámara, no toca `AppSession` ni el selector de
+            // fotogramas. El roster y la selección llegan VIVOS desde aquí; la pantalla congela el
+            // dueño (id + createdAt) al empezar y lo revalida antes de guardar.
+            composable(ANGLES_MOBILITY_ROUTE) { entry ->
+                MobilityScreen(
+                    activeAthletes = activeAthletesOrNull,
+                    selectedAthleteId = selectedAthleteId,
+                    store = app.mobilityEvaluationStore,
+                    onSubScreenChanged = mobilityVisibility(entry),
+                    onViewHistory = navController::openMobilityHistory,
+                    onAthleteSelected = { athleteId ->
+                        navScope.launch {
+                            app.selectedAthleteStore.select(app.athleteRepository, athleteId)
+                        }
+                    },
+                    onOpenGuide = { test ->
+                        navController.navigate(mobilityGuideRoute(test))
+                    },
+                    onBack = { navController.popBackStack() },
+                )
+            }
+
+            // Misma pantalla desde la FICHA del atleta: el dueño llega fijado, la pantalla bloquea
+            // el atleta (sin selector) y limita el historial a ese par exacto `id` + `createdAt`.
+            composable(ATHLETE_MOBILITY_ROUTE) { entry ->
+                val athleteId = entry.arguments?.getString("athleteId")?.toLongOrNull()
+                if (athleteId == null || athleteId <= 0L) {
+                    // Ruta incompleta: no se abre nada y se vuelve al origen.
+                    LaunchedEffect(Unit) { navController.popBackStack() }
+                } else {
+                    MobilityScreen(
+                        activeAthletes = activeAthletesOrNull,
+                        selectedAthleteId = selectedAthleteId,
+                        store = app.mobilityEvaluationStore,
+                        onSubScreenChanged = mobilityVisibility(entry),
+                        onViewHistory = navController::openMobilityHistory,
+                        initialAthleteId = athleteId,
+                        onOpenGuide = { test ->
+                            navController.navigate(mobilityGuideRoute(test))
+                        },
+                        onBack = { navController.popBackStack() },
+                    )
+                }
+            }
+
+            composable(
+                route = MOBILITY_GUIDE_ROUTE,
+                arguments = listOf(
+                    navArgument("test") {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    },
+                ),
+            ) { entry ->
+                val initialTest = entry.arguments?.getString("test")
+                    ?.let { raw -> MobilityTest.entries.firstOrNull { it.name == raw } }
+                    ?: MobilityTest.ANKLE_LUNGE
+                MobilityGuideScreen(
+                    initialTest = initialTest,
+                    onBack = { navController.popBackStack() },
                 )
             }
 
@@ -828,8 +943,36 @@ fun OpenJumpNavHost(
                     // Ruta incompleta: no se abre video, no se escribe y se vuelve al origen.
                     LaunchedEffect(Unit) { navController.popBackStack() }
                 } else {
+                    val introBackStackEntry = remember(entry) {
+                        runCatching { navController.getBackStackEntry(ANGLES_INTRO_ROUTE) }.getOrNull()
+                    }
+                    val introHandoffVm: AngleEntryHandoffViewModel? = if (analysisId == 0L && introBackStackEntry != null) {
+                        androidx.lifecycle.viewmodel.compose.viewModel(
+                            viewModelStoreOwner = introBackStackEntry,
+                            factory = AngleEntryHandoffViewModel.Factory,
+                        )
+                    } else {
+                        null
+                    }
+                    val launchExerciseContext = remember(introHandoffVm, analysisId) {
+                        if (analysisId == 0L) introHandoffVm?.currentExerciseContext() ?: AngleEntryExerciseContext()
+                        else AngleEntryExerciseContext()
+                    }
+                    val initialTemplateKey = rememberSaveable(analysisId) { launchExerciseContext.template.key }
+                    val initialMobilityTestName = rememberSaveable(analysisId) { launchExerciseContext.mobilityTest?.name.orEmpty() }
+                    val initialTemplate = AnglePlacementTemplate.fromKey(initialTemplateKey)
+                    val mobilityContext = initialMobilityTestName.takeIf { it.isNotBlank() }?.let { raw ->
+                        MobilityTest.entries.firstOrNull { it.name == raw }
+                    }
+                    var pendingMobilitySaveLeft by rememberSaveable(analysisId) { mutableStateOf<Double?>(null) }
+                    var pendingMobilitySaveRight by rememberSaveable(analysisId) { mutableStateOf<Double?>(null) }
+
                     val angleDefaults = AngleEditorDefaults(
-                        namePrefix = stringResource(R.string.angle_default_name_prefix),
+                        namePrefix = if (initialTemplate != AnglePlacementTemplate.FREE) {
+                            stringResource(initialTemplate.titleRes)
+                        } else {
+                            stringResource(R.string.angle_default_name_prefix)
+                        },
                         colorArgb = AngleColorPalette.first(),
                         colorPalette = AngleColorPalette,
                     )
@@ -890,22 +1033,6 @@ fun OpenJumpNavHost(
                     // sigue en pantalla con sus fotogramas y su mensaje de fallo.
                     val multiFrameSaveState by angleEditorViewModel.multiFrameSaveState
                         .collectAsStateWithLifecycle()
-                    var multiFrameSavedHandled by remember { mutableStateOf(false) }
-                    LaunchedEffect(multiFrameSaveState) {
-                        val rootId = when (val saved = multiFrameSaveState) {
-                            is AngleMultiFrameSaveState.Saved -> saved.rootId
-                            is AngleMultiFrameSaveState.AlreadySaved -> saved.rootId
-                            else -> null
-                        }
-                        if (!multiFrameSavedHandled && rootId != null && rootId > 0L) {
-                            multiFrameSavedHandled = true
-                            navController.navigate(anglesV2SavedDetailRoute(rootId)) {
-                                // El editor sale de la pila: la raiz ya esta persistida y volver
-                                // atras no debe reabrir el video ni retener la sesion en memoria.
-                                popUpTo(ANGLES_EDITOR_ROUTE) { inclusive = true }
-                            }
-                        }
-                    }
                     AngleEditorScreen(
                         viewModel = angleEditorViewModel,
                         onCancel = { navController.popBackStack() },
@@ -917,6 +1044,26 @@ fun OpenJumpNavHost(
                             gateEnabled = angleMultiFrameSaveUiEnabled,
                             routeAnalysisId = analysisId,
                         ),
+                        initialTemplate = initialTemplate,
+                        mobilityContext = mobilityContext,
+                        onConfirmMobilitySave = { left, right ->
+                            pendingMobilitySaveLeft = left
+                            pendingMobilitySaveRight = right
+                        },
+                    )
+                    AngleSaveCompletion(
+                        state = multiFrameSaveState,
+                        test = mobilityContext,
+                        left = pendingMobilitySaveLeft,
+                        right = pendingMobilitySaveRight,
+                        saveMobility = { rootId, reading ->
+                            app.database.saveAngleMobility(rootId, athleteId, analysisSessionKey, reading)
+                        },
+                        openAnalysis = { rootId ->
+                            navController.navigate(anglesV2SavedDetailRoute(rootId)) {
+                                popUpTo(ANGLES_EDITOR_ROUTE) { inclusive = true }
+                            }
+                        },
                     )
                 }
             }
@@ -962,8 +1109,45 @@ fun OpenJumpNavHost(
                 }
             }
 
+            composable("history/evaluation/{ownerId}/{ownerCreatedAt}/{evaluationId}") { entry ->
+                val ownerId = entry.arguments?.getString("ownerId")?.toLongOrNull()
+                val createdAt = entry.arguments?.getString("ownerCreatedAt")?.toLongOrNull()
+                val uuid = entry.arguments?.getString("evaluationId")
+                if (ownerId == null || createdAt == null || uuid == null) {
+                    LaunchedEffect(Unit) { navController.popBackStack() }
+                } else {
+                    // An archived athlete can still be consulted. Repeating requires an active athlete.
+                    val roster by remember(app, ownerId, createdAt) {
+                        app.athleteRepository.observeById(ownerId).map { athlete ->
+                            listOfNotNull(athlete?.takeIf { it.createdAt == createdAt })
+                        }
+                    }.collectAsStateWithLifecycle(initialValue = null)
+                    MobilityScreen(
+                        activeAthletes = roster,
+                        selectedAthleteId = ownerId,
+                        initialAthleteId = ownerId,
+                        initialLaunch = MobilitySubScreenLaunch.OpenDetail(uuid),
+                        store = app.mobilityEvaluationStore,
+                        onExitToParent = { navController.popBackStack() },
+                        onBack = { navController.popBackStack() },
+                    )
+                }
+            }
+
             composable(HISTORY_ROUTE) {
+                val ownerId = it.savedStateHandle.get<Long>("historyAthlete")
+                val exercise = it.savedStateHandle.get<String>("historyExercise").orEmpty()
                 HistoryScreen(
+                    scrollToTopRequests = historyReselections,
+                    initialFilters = if (ownerId == null) HistoryFilters() else HistoryFilters(
+                        athleteId = ownerId, family = HistoryFamily.ANGLE, protocolOrExercise = exercise,
+                    ),
+                    onBack = if (ownerId == null) null else ({ navController.popBackStack() }),
+                    onOpenEvaluation = { evaluation ->
+                        val owner = evaluation.owner
+                        navController.navigate("history/evaluation/${owner.athleteId}/${owner.athleteCreatedAt}/${evaluation.id}")
+                    },
+                    coachMode = mode == ExperienceMode.COACH,
                     onMeasurementSelected = { navController.navigate("measurement/$it") },
                     onEncoderSessionSelected = { navController.navigate("encoder/session/$it") },
                     // Una fila legacy abre SU detalle guardado, que consulta la raiz persistida sin
@@ -993,17 +1177,15 @@ fun OpenJumpNavHost(
                     com.openjump.app.ui.athletes.AthleteProfileScreen(
                         athleteId = personalAthleteId,
                         personalMode = true,
-                        mode = mode,
-                        onModeSelected = { selectedMode ->
-                            app.experienceModeStore.set(selectedMode)
-                            if (selectedMode != ExperienceMode.PERSONAL) navController.navigateTopLevel(PEOPLE_ROUTE)
-                        },
                         onBack = { navController.popBackStack() },
                         onEdit = { navController.navigate(athleteEditRoute(personalAthleteId)) },
                         onMeasurementSelected = { navController.navigate("measurement/$it") },
                         onEncoderSelected = { navController.navigate("encoder/session/$it") },
+                        onAngleSelected = { navController.navigate(anglesSavedDetailRoute(it)) },
+                        onAngleV2Selected = { navController.navigate(anglesV2SavedDetailRoute(it)) },
                         onRecordsSelected = { navController.navigate("athlete/$personalAthleteId/records") },
                         onProgressSelected = { navController.navigate("athlete/$personalAthleteId/progress") },
+                        onMobilitySelected = { navController.navigate(athleteMobilityRoute(personalAthleteId)) },
                         onLoadVelocityProfileSelected = { navController.navigate("encoder/lvp/$personalAthleteId") },
                     )
                 } else if (mode == ExperienceMode.PERSONAL) {
@@ -1034,6 +1216,17 @@ fun OpenJumpNavHost(
                         activeGroupsCount = teamGroupsCount,
                     )
                 }
+            }
+
+            composable(ONBOARDING_ROUTE) {
+                OnboardingScreen(
+                    app = app,
+                    activeAthletes = activeAthletes,
+                    athletesLoading = athletesLoading,
+                    selectedAthleteId = selectedAthleteId,
+                    replay = true,
+                    onClose = { navController.popBackStack() },
+                )
             }
 
             composable(SETTINGS_ROUTE) {
@@ -1243,15 +1436,18 @@ fun OpenJumpNavHost(
                         onEdit = { navController.navigate(athleteEditRoute(athleteId)) },
                         onMeasurementSelected = { navController.navigate("measurement/$it") },
                         onEncoderSelected = { navController.navigate("encoder/session/$it") },
+                        onAngleSelected = { navController.navigate(anglesSavedDetailRoute(it)) },
+                        onAngleV2Selected = { navController.navigate(anglesV2SavedDetailRoute(it)) },
                         onRecordsSelected = { navController.navigate("athlete/$athleteId/records") },
                         onProgressSelected = { navController.navigate("athlete/$athleteId/progress") },
+                        onMobilitySelected = { navController.navigate(athleteMobilityRoute(athleteId)) },
                         onLoadVelocityProfileSelected = { navController.navigate("encoder/lvp/$athleteId") },
                     )
                 }
             }
 
             composable(
-                route = "encoder/setup?exercise={exercise}",
+                route = ENCODER_SETUP_ROUTE,
                 arguments = listOf(
                     navArgument("exercise") {
                         type = NavType.StringType
@@ -1262,6 +1458,9 @@ fun OpenJumpNavHost(
             ) { entry ->
                 val initialExercise = entry.arguments?.getString("exercise")
                     ?.let { raw -> runCatching { EncoderExercise.valueOf(raw) }.getOrNull() }
+                val hasAnyEncodersOrNull by remember(app) { app.encoderRepository.hasAnySessions() }
+                    .collectAsStateWithLifecycle(initialValue = null)
+                val showEncoderDemoInSetup = hasAnyEncodersOrNull == false
                 EncoderSetupScreen(
                     onBack = { navController.popBackStack() },
                     onHowItWorks = { navController.navigate("encoder/methodology") },
@@ -1284,7 +1483,10 @@ fun OpenJumpNavHost(
                         AppSession.beginEncoder(setup, encoderSettings.defaultPlateDiameterCm, athleteId)
                         navController.navigate(ENCODER_LIVE_ROUTE)
                     },
-                    onTryDemoEncoder = launchDemoEncoderForAthlete.takeIf { showEncoderDemoInSetup },
+                    onTryDemoEncoder = if (showEncoderDemoInSetup) {
+                        { athleteId -> launchDemoEncoderForAthlete(athleteId, EncoderExample.SQUAT) }
+                    } else null,
+                    onTryDemoPullUp = { athleteId -> launchDemoEncoderForAthlete(athleteId, EncoderExample.PULL_UP) },
                     onEncoderSessionSelected = { navController.navigate("encoder/session/$it") },
                     initialExercise = initialExercise,
                 )
@@ -1336,6 +1538,9 @@ fun OpenJumpNavHost(
                 if (definition == null) {
                     UnknownProtocol(onBack = { navController.popBackStack() })
                 } else {
+                    val hasAnyJumpsOrNull by remember(app) { app.repository.hasAnyMeasurements() }
+                        .collectAsStateWithLifecycle(initialValue = null)
+                    val showJumpDemoInSetup = hasAnyJumpsOrNull == false
                     ProtocolSetupScreen(
                         definition = definition,
                         onBack = { navController.popBackStack() },
@@ -1763,8 +1968,8 @@ private fun OpenJumpNavigationBar(
         topLevelDestinations.forEach { destination ->
             val label = if (destination.route == PEOPLE_ROUTE) peopleLabel(mode) else destination.label
             val selected = currentDestination?.route == destination.route ||
-                (currentRoute == JUMPS_ROUTE && destination.route == HOME_ROUTE) ||
-                (currentRoute in setOf(ATHLETE_RECORDS_ROUTE, ATHLETE_PROGRESS_ROUTE) && destination.route == PEOPLE_ROUTE) ||
+                (currentRoute in HOME_CHILD_BOTTOM_BAR_ROUTES && destination.route == HOME_ROUTE) ||
+                (currentRoute in setOf(ATHLETE_RECORDS_ROUTE, ATHLETE_PROGRESS_ROUTE, ATHLETE_MOBILITY_ROUTE) && destination.route == PEOPLE_ROUTE) ||
                 (destination.route == SETTINGS_ROUTE && isSettingsSectionRoute(currentRoute))
             NavigationBarItem(
                 selected = selected,
@@ -1795,6 +2000,15 @@ private fun OpenJumpNavigationBar(
     }
 }
 
+/** A separate entry keeps Back and the user's existing History tab filters intact. */
+private fun NavHostController.openMobilityHistory(athleteId: Long, test: MobilityTest?) {
+    navigate(HISTORY_ROUTE)
+    currentBackStackEntry?.savedStateHandle?.apply {
+        set("historyAthlete", athleteId)
+        set("historyExercise", test?.historyKey.orEmpty())
+    }
+}
+
 private fun NavHostController.navigateTopLevel(route: String) {
     navigate(route) {
         popUpTo(graph.findStartDestination().id) { saveState = true }
@@ -1808,13 +2022,11 @@ private fun NavHostController.navigateTopLevel(route: String) {
  *
  * Recupera la entrada de Home que YA está en la pila con `saveState = false`: la subpila de Saltos se
  * descarta en vez de archivarse, así que ningún `restoreState` posterior puede volver a mostrarla.
- * Si la pila no contiene Home (grafo arrancado en el onboarding sin entrada de Home), se retira sólo
- * la entrada actual de Saltos y se abre Home como destino de nivel superior sin restaurar estado: no
- * se limpia el grafo ni se vuelve al onboarding.
+ * Si se restaura una pila sin Home, se retira solo la ruta hija actual y se abre Inicio.
  */
-private fun NavHostController.exitJumpsToHome() {
+private fun NavHostController.exitHomeChildToHome(childRoute: String?) {
     if (popBackStack(HOME_ROUTE, inclusive = false, saveState = false)) return
-    if (currentDestination?.route == JUMPS_ROUTE) popBackStack()
+    if (childRoute != null && currentDestination?.route == childRoute) popBackStack()
     navigate(HOME_ROUTE) {
         launchSingleTop = true
         restoreState = false

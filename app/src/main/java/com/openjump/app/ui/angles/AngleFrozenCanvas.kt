@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -16,10 +17,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.zIndex
 import com.openjump.app.R
+import com.openjump.app.angles.Angle
+import com.openjump.app.angles.AngleAutoAxis
 import com.openjump.app.angles.AngleEditorState
 import com.openjump.app.angles.AngleId
 import com.openjump.app.angles.AngleMarker
 import com.openjump.app.angles.AnglePoint
+import com.openjump.app.angles.AngleReadingFormula
 import com.openjump.app.tracking.ImagePoint
 import com.openjump.app.ui.selector.CropFramingOverlay
 import com.openjump.app.ui.selector.VideoCoordinateMapper
@@ -84,16 +88,20 @@ internal fun AngleFrozenCanvas(
     previewConfirmation: com.openjump.app.angles.AngleFrameConfirmation? = null,
     onPreviewActiveChanged: ((Boolean) -> Unit)? = null,
     abortPlacementOnMultitouch: Boolean = false,
+    formatAngleLabel: ((Angle, Double) -> String)? = null,
+    readingFormula: AngleReadingFormula = AngleReadingFormula.DIRECT,
+    autoAxis: AngleAutoAxis = AngleAutoAxis.NONE,
     modifier: Modifier = Modifier,
 ) {
     Box(modifier = modifier.fillMaxSize()) {
-        if (lease != null) {
+        val imageBitmap = lease?.let { remember(it.bitmap) { it.bitmap.asImageBitmap() } }
+        if (imageBitmap != null) {
             val imageLabel = stringResource(
                 R.string.angle_multi_frame_frame_label,
                 (frameIndex ?: 0) + 1,
             )
             Image(
-                bitmap = lease.bitmap.asImageBitmap(),
+                bitmap = imageBitmap,
                 contentDescription = imageLabel,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
@@ -109,11 +117,11 @@ internal fun AngleFrozenCanvas(
                     },
             )
         }
-        if (editor != null && mapper != null && lease != null) {
+        if (editor != null && mapper != null && imageBitmap != null) {
             AngleOverlay(
                 mapper = mapper,
                 state = editor,
-                formatLabel = { _, degrees -> formatDegrees(degrees) },
+                formatLabel = formatAngleLabel ?: { _, degrees -> formatDegrees(degrees) },
                 modifier = Modifier.fillMaxSize(),
                 enabled = enabled,
                 mode = mode,
@@ -131,6 +139,9 @@ internal fun AngleFrozenCanvas(
                 previewConfirmation = previewConfirmation,
                 onPreviewActiveChanged = onPreviewActiveChanged,
                 abortPlacementOnMultitouch = abortPlacementOnMultitouch,
+                readingFormula = readingFormula,
+                autoAxis = autoAxis,
+                loupeBitmap = imageBitmap,
             )
         }
         if (mode == AngleOverlayMode.FRAMING && mapper != null && lease != null) {

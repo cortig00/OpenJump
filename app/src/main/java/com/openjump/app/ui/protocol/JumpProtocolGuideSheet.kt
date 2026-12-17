@@ -1,12 +1,12 @@
 package com.openjump.app.ui.protocol
 
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -21,15 +21,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import com.openjump.app.R
+import com.openjump.app.protocol.MeasurementSide
+import com.openjump.app.protocol.ProtocolId
+import com.openjump.app.ui.jumps.JumpProtocolGuideContent
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.Spacing
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun JumpProtocolGuideSheet(
+    protocolId: ProtocolId,
     guidance: ProtocolGuidance,
+    selectedSide: MeasurementSide? = null,
+    markMovementStart: Boolean = false,
     onDismiss: () -> Unit,
 ) {
     ModalBottomSheet(
@@ -40,38 +45,32 @@ fun JumpProtocolGuideSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.lg),
-            verticalArrangement = Arrangement.spacedBy(Spacing.lg),
+                .fillMaxHeight(0.86f),
         ) {
             Text(
                 stringResource(R.string.protocol_full_guide),
-                modifier = Modifier.semantics { heading() },
+                modifier = Modifier
+                    .padding(horizontal = Spacing.screenHorizontal)
+                    .padding(bottom = Spacing.sm)
+                    .semantics { heading() },
                 style = OpenJumpTypes.ScreenTitle,
             )
-            GuideSection(R.string.protocol_guide_execution) {
-                guidance.executionCues.forEachIndexed { index, cue ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.md)) {
-                        Text("${index + 1}", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
-                        Text(stringResource(cue), style = OpenJumpTypes.Body)
-                    }
-                }
-            }
-            GuideSection(R.string.protocol_guide_camera) { Text(stringResource(guidance.cameraCue)) }
-            GuideSection(R.string.protocol_guide_marking) { Text(stringResource(guidance.markingSummary)) }
-            GuideSection(R.string.protocol_guide_limits) {
-                Text(stringResource(guidance.limits), color = MaterialTheme.colorScheme.onSurfaceVariant)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.md),
+            ) {
+                JumpProtocolGuideContent(
+                    protocolId = protocolId,
+                    guidance = guidance,
+                    selectedSide = selectedSide,
+                    markMovementStart = markMovementStart,
+                )
+                Spacer(Modifier.height(Spacing.sm))
             }
         }
-    }
-}
-
-@Composable
-private fun GuideSection(title: Int, content: @Composable () -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-        Text(stringResource(title), modifier = Modifier.semantics { heading() }, style = OpenJumpTypes.SectionTitle)
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        content()
     }
 }

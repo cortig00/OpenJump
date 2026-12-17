@@ -54,7 +54,7 @@ data class GroupEntity(
             onDelete = ForeignKey.CASCADE,
         ),
     ],
-    indices = [Index("groupId"), Index("athleteId")],
+    indices = [Index("athleteId")],
 )
 data class AthleteGroupCrossRef(
     val groupId: Long,
@@ -74,6 +74,11 @@ data class GroupWithMembers(
         ),
     )
     val members: List<AthleteEntity>,
+)
+
+data class GroupWithActiveMemberCount(
+    @Embedded val group: GroupEntity,
+    val activeMemberCount: Int,
 )
 
 @Dao
@@ -97,6 +102,19 @@ interface GroupDao {
     @Transaction
     @Query("SELECT * FROM athlete_groups ORDER BY archivedAt IS NOT NULL, name COLLATE NOCASE, id")
     fun allWithMembers(): Flow<List<GroupWithMembers>>
+
+    /** Lista grupos con conteo de miembros activos agregado en SQL sin hidratar entidades Athlete. */
+    @Query(
+        """
+        SELECT g.*, COUNT(a.id) AS activeMemberCount
+        FROM athlete_groups AS g
+        LEFT JOIN athlete_group_cross_ref AS m ON m.groupId = g.id
+        LEFT JOIN athletes AS a ON a.id = m.athleteId AND a.archivedAt IS NULL
+        GROUP BY g.id
+        ORDER BY g.archivedAt IS NOT NULL, g.name COLLATE NOCASE, g.id
+        """,
+    )
+    fun allWithActiveMemberCount(): Flow<List<GroupWithActiveMemberCount>>
 
     @Transaction
     @Query("SELECT * FROM athlete_groups WHERE id = :id LIMIT 1")
@@ -197,6 +215,7 @@ class GroupRepository(private val dao: GroupDao) {
     fun active(): Flow<List<GroupEntity>> = dao.active()
     fun all(): Flow<List<GroupEntity>> = dao.all()
     fun allWithMembers(): Flow<List<GroupWithMembers>> = dao.allWithMembers()
+    fun allWithActiveMemberCount(): Flow<List<GroupWithActiveMemberCount>> = dao.allWithActiveMemberCount()
     suspend fun byId(id: Long): GroupEntity? = dao.byId(id)
     suspend fun detail(id: Long): GroupWithMembers? = dao.detail(id)
     fun observeDetail(id: Long): Flow<GroupWithMembers?> = dao.observeDetail(id)

@@ -12,6 +12,7 @@ import com.openjump.app.data.AthleteEncoderRecord
 import com.openjump.app.data.AthleteEntity
 import com.openjump.app.data.encoderLoadIdentity
 import com.openjump.app.data.encoderSeriesRepresentatives
+import com.openjump.app.data.seriesVariability
 import com.openjump.app.data.PersonalRecordCandidate
 import com.openjump.app.data.AthleteSeriesStats
 import com.openjump.app.data.personalRecordSeries
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class ComparisonAthlete(
     val athlete: AthleteEntity,
@@ -58,22 +60,35 @@ private fun repositoryComparisonDataAccess(
     athletesRepository: AthleteRepository,
     jumps: JumpRepository,
     encoder: EncoderRepository,
-) = ComparisonDataAccess(
-    athletes = { athletesRepository.all().first() },
-    records = { id ->
-        coroutineScope {
-            val jump = async { jumps.comparisonCandidates(id).first() }
-            val encoderRecords = async { encoder.athleteEncoderRecords(id).first() }
-            jump.await() to encoderRecords.await()
-        }
-    },
-    stats = { id, series ->
-        when (series) {
-            is ComparisonSeries.Jump -> comparisonJumpStats(jumps.comparisonCandidates(id).first(), series)
-            is ComparisonSeries.Encoder -> encoder.athleteEncoderStats(id, series.exercise, series.loadKg)
-        }
-    },
-)
+): ComparisonDataAccess {
+    // Retain the jump candidates already loaded by records(id) so jump stats avoid redundant Room queries.
+    val jumpCandidatesCache = java.util.concurrent.ConcurrentHashMap<Long, List<PersonalRecordCandidate>>()
+    return ComparisonDataAccess(
+        athletes = { athletesRepository.all().first() },
+        records = { id ->
+            coroutineScope {
+                val jump = async {
+                    jumps.comparisonCandidates(id).first().also { jumpCandidatesCache[id] = it }
+                }
+                val encoderRecords = async { encoder.athleteEncoderRecords(id).first() }
+                jump.await() to encoderRecords.await()
+            }
+        },
+        stats = { id, series ->
+            when (series) {
+                is ComparisonSeries.Jump -> {
+                    val candidates = jumpCandidatesCache[id] ?: jumps.comparisonCandidates(id).first().also {
+                        jumpCandidatesCache[id] = it
+                    }
+                    comparisonJumpStats(candidates, series)
+                }
+                // One candidate snapshot inside the repository feeds n, mean and the CV of the
+                // exact same eligible subset; options above keep using the representatives.
+                is ComparisonSeries.Encoder -> encoder.athleteEncoderStats(id, series.exercise, series.loadKg)
+            }
+        },
+    )
+}
 
 data class ComparisonState(
     val athletes: List<AthleteEntity> = emptyList(),
@@ -94,13 +109,19 @@ class ComparisonViewModel internal constructor(
     private val data: ComparisonDataAccess,
     private val savedStateHandle: SavedStateHandle = SavedStateHandle(),
     private val dispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val computationDispatcher: CoroutineDispatcher = dispatcher,
 ) : ViewModel() {
     constructor(
         athletesRepository: AthleteRepository,
         jumps: JumpRepository,
         encoder: EncoderRepository,
         savedStateHandle: SavedStateHandle = SavedStateHandle(),
-    ) : this(repositoryComparisonDataAccess(athletesRepository, jumps, encoder), savedStateHandle)
+    ) : this(
+        repositoryComparisonDataAccess(athletesRepository, jumps, encoder),
+        savedStateHandle,
+        dispatcher = Dispatchers.Main.immediate,
+        computationDispatcher = Dispatchers.Default,
+    )
     private val _state = MutableStateFlow(
         ComparisonState(
             selectedIds = savedStateHandle.get<LongArray>(SELECTED_IDS_KEY)
@@ -191,7 +212,9 @@ class ComparisonViewModel internal constructor(
                 val results = coroutineScope {
                     ids.map { id -> async { data.records(id) } }.map { it.await() }
                 }
-                val options = comparisonSeriesOptions(results)
+                val options = withContext(computationDispatcher) {
+                    comparisonSeriesOptions(results)
+                }
                 if (!isCurrentOptions(requestId, expectedIds)) return@launch
                 val selected = options.firstOrNull()
                 _state.value = _state.value.copy(
@@ -242,12 +265,14 @@ class ComparisonViewModel internal constructor(
     ) {
         valuesJob = viewModelScope.launch(dispatcher) {
             try {
+                val athletesById = _state.value.athletes.associateBy(AthleteEntity::id)
                 val rows = coroutineScope {
-                    selectedRosterIds(expectedIds).map { id -> async {
-                        val stats = data.stats(id, series)
-                        val athlete = _state.value.athletes.firstOrNull { it.id == id }
-                        athlete?.let { ComparisonAthlete(it, stats) }
-                    } }.mapNotNull { it.await() }
+                    selectedRosterIds(expectedIds).map { id ->
+                        async(computationDispatcher) {
+                            val stats = data.stats(id, series)
+                            athletesById[id]?.let { ComparisonAthlete(it, stats) }
+                        }
+                    }.mapNotNull { it.await() }
                 }
                 if (isCurrentValues(requestId, expectedIds, series)) {
                     _state.value = _state.value.copy(
@@ -366,6 +391,8 @@ internal fun comparisonJumpStats(
         average = matching.takeIf { it.isNotEmpty() }?.map { it.value }?.average(),
         recentDateTime = latest?.dateTime,
         recentId = latest?.assessmentId,
+        // Full selected homogeneous eligible history, exactly the rows counted above.
+        coefficientOfVariationPercent = seriesVariability(matching.map { it.value })?.coefficientOfVariationPercent,
     )
 }
 

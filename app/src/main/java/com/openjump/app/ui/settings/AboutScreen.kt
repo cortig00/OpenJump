@@ -41,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -139,6 +140,7 @@ fun AboutScreen(
     onLicenseSelected: () -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val metadata = remember(context) { installedMetadata(context) }
     val diagnosticMetadata = remember(context, metadata) { diagnostics(context, metadata) }
     val diagnosticLabels = DiagnosticLabels(
@@ -357,7 +359,7 @@ fun AboutScreen(
                                 val success = copyText(context, diagnosticText)
                                 scope.launch {
                                     snackbarHostState.showSnackbar(
-                                        context.getString(
+                                        resources.getString(
                                             if (success) R.string.about_diagnostics_copied
                                             else R.string.about_clipboard_unavailable,
                                         ),
@@ -372,7 +374,7 @@ fun AboutScreen(
                                 val success = shareText(context, diagnosticText)
                                 scope.launch {
                                     snackbarHostState.showSnackbar(
-                                        context.getString(
+                                        resources.getString(
                                             if (success) R.string.about_diagnostics_shared
                                             else R.string.about_external_unavailable,
                                         ),

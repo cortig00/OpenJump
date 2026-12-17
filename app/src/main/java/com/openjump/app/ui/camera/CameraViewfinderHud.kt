@@ -44,6 +44,7 @@ internal fun CameraViewfinderHud(
     modifier: Modifier = Modifier,
     centerOverlay: (@Composable () -> Unit)? = null,
     secondaryControl: (@Composable () -> Unit)? = null,
+    tertiaryControl: (@Composable () -> Unit)? = null,
 ) {
     BoxWithConstraints(modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
         val landscape = maxWidth > maxHeight
@@ -131,6 +132,19 @@ internal fun CameraViewfinderHud(
                     )
                     .size(48.dp)
                     .testTag("camera-secondary-control-position"),
+                contentAlignment = Alignment.Center,
+            ) { content() }
+        }
+        tertiaryControl?.let { content ->
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(
+                        start = if (landscape) Spacing.lg else Spacing.xl,
+                        bottom = if (landscape) Spacing.lg else Spacing.md + 20.dp,
+                    )
+                    .size(48.dp)
+                    .testTag("camera-tertiary-control-position"),
                 contentAlignment = Alignment.Center,
             ) { content() }
         }

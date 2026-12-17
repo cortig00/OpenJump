@@ -93,7 +93,7 @@ internal fun historyDeleteTarget(item: MeasurementHistoryItem): HistoryDeleteTar
             item.entry.restoreToken?.let { HistoryDeleteTarget(HistoryDeleteFamily.ANGLE_V2, item.id) }
     }
 
-    is MeasurementHistoryItem.Jump -> null
+    is MeasurementHistoryItem.Mobility, is MeasurementHistoryItem.Jump -> null
 }
 
 /**

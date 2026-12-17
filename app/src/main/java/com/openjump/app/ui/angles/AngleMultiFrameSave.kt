@@ -3,11 +3,13 @@ package com.openjump.app.ui.angles
 import android.content.Context
 import android.graphics.Bitmap
 import com.openjump.app.angles.Angle
+import com.openjump.app.angles.AngleAutoAxis
 import com.openjump.app.angles.AngleEditorState
 import com.openjump.app.angles.AngleFinalizationBlocker
 import com.openjump.app.angles.AngleFrameAnchor
 import com.openjump.app.angles.AngleFrameId
 import com.openjump.app.angles.AngleMarker
+import com.openjump.app.angles.AngleReadingFormula
 import com.openjump.app.FeatureFlags
 import com.openjump.app.data.ANGLE_GEOMETRY_VERSION
 import com.openjump.app.data.angles.AngleV2SaveBudget
@@ -716,6 +718,8 @@ internal class AndroidAngleMultiFrameImageRenderer(
     private val formatLabel: (Angle, Double) -> String,
     private val markerLabel: (AngleMarker) -> String = { it.name },
     private val maxPngBytesPerFrame: Int = DEFAULT_MAX_PNG_BYTES_PER_FRAME,
+    private val readingFormulaProvider: () -> AngleReadingFormula = { AngleReadingFormula.DIRECT },
+    private val autoAxisProvider: () -> AngleAutoAxis = { AngleAutoAxis.NONE },
 ) : AngleMultiFrameImageRenderer {
 
     init {
@@ -744,7 +748,14 @@ internal class AndroidAngleMultiFrameImageRenderer(
             budgetBytes = requiredBytes,
         )
         val annotated = when (
-            val outcome = AngleAnnotationRenderer.render(context, request, formatLabel, markerLabel)
+            val outcome = AngleAnnotationRenderer.render(
+                context = context,
+                request = request,
+                formatLabel = formatLabel,
+                markerLabel = markerLabel,
+                readingFormula = readingFormulaProvider(),
+                autoAxis = autoAxisProvider(),
+            )
         ) {
             is AngleAnnotationResult.Rejected -> return AngleMultiFrameRenderedImage.Rejected(
                 AngleMultiFrameRenderRejection.Annotation(outcome.reason, outcome.detail),

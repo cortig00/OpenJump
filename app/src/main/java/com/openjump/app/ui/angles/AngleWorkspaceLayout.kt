@@ -62,7 +62,7 @@ internal fun AngleWorkspaceResponsiveLayout(
                 modifier = Modifier
                     .widthIn(max = plan.lateralPanelMaxWidthDp.dp)
                     .fillMaxHeight(),
-                tonalElevation = 2.dp,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
             ) {
                 Column(
                     modifier = Modifier
@@ -77,14 +77,19 @@ internal fun AngleWorkspaceResponsiveLayout(
         }
 
         else -> Column(modifier = modifier.fillMaxSize()) {
-            media(Modifier.fillMaxWidth().weight(1f))
+            media(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = plan.mediaMinHeightDp.dp)
+                    .weight(1f),
+            )
             filmstrip()
             // Los controles NUNCA pueden consumir la etapa: su altura está acotada por el plan
             // (`controlsMaxHeightDp` deja fuera una etapa positiva) y el contenido que no cabe se
             // desplaza dentro. Con fontScale 2 o un motivo de error largo todo sigue alcanzable.
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                tonalElevation = 2.dp,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))

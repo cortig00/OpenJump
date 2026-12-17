@@ -52,6 +52,7 @@ data class AngleSavedDetailMark(
     val pointB: AnglePoint,
     val pointC: AnglePoint,
     val measurement: AngleMeasurement,
+    val colorArgb: Int? = null,
 ) {
     /** Grados sin redondear, o `null` si el ángulo guardado no es medible. */
     val degrees: Double? get() = (measurement as? AngleMeasurement.Measured)?.degrees
@@ -132,6 +133,7 @@ private fun savedMark(mark: AngleMarkEntity): AngleSavedDetailMark = angleSavedM
     pointBY = mark.pointBY,
     pointCX = mark.pointCX,
     pointCY = mark.pointCY,
+    colorArgb = mark.colorArgb,
 )
 
 /**
@@ -149,6 +151,7 @@ internal fun angleSavedMark(
     pointBY: Double,
     pointCX: Double,
     pointCY: Double,
+    colorArgb: Int? = null,
 ): AngleSavedDetailMark {
     val a = AnglePoint(pointAX, pointAY)
     val b = AnglePoint(pointBX, pointBY)
@@ -162,6 +165,7 @@ internal fun angleSavedMark(
         pointB = b,
         pointC = c,
         measurement = AngleGeometry.measure(a, b, c),
+        colorArgb = colorArgb,
     )
 }
 
@@ -177,18 +181,27 @@ fun angleSavedDeleteTarget(analysisId: Long): HistoryDeleteTarget {
     return HistoryDeleteTarget(HistoryDeleteFamily.ANGLE, analysisId)
 }
 
+private val angleDegreesFormatCache = ThreadLocal.withInitial { HashMap<Locale, NumberFormat>() }
+private val anglePointFormatCache = ThreadLocal.withInitial { HashMap<Locale, NumberFormat>() }
+
 /** Grados con un decimal en el locale de la app, igual que el editor. */
-fun formatAngleSavedDegrees(degrees: Double, locale: Locale): String =
-    NumberFormat.getNumberInstance(locale).run {
-        minimumFractionDigits = 1
-        maximumFractionDigits = 1
-        format(degrees)
+fun formatAngleSavedDegrees(degrees: Double, locale: Locale): String {
+    val fmt = angleDegreesFormatCache.get()!!.getOrPut(locale) {
+        NumberFormat.getNumberInstance(locale).apply {
+            minimumFractionDigits = 1
+            maximumFractionDigits = 1
+        }
     }
+    return fmt.format(degrees)
+}
 
 /** Coordenada de un punto guardado en píxeles de presentación, sin decimales. */
-fun formatAngleSavedPoint(value: Double, locale: Locale): String =
-    NumberFormat.getNumberInstance(locale).run {
-        minimumFractionDigits = 0
-        maximumFractionDigits = 0
-        format(value)
+fun formatAngleSavedPoint(value: Double, locale: Locale): String {
+    val fmt = anglePointFormatCache.get()!!.getOrPut(locale) {
+        NumberFormat.getNumberInstance(locale).apply {
+            minimumFractionDigits = 0
+            maximumFractionDigits = 0
+        }
     }
+    return fmt.format(value)
+}

@@ -346,6 +346,82 @@ class VideoExportValidatorTest {
         assertEquals(0L, result.maxPtsDriftUs)
     }
 
+    @Test
+    fun `valida exportacion en camara lenta 0_5x y 0_25x y rechaza velocidad desajustada`() {
+        val step120Us = 8_333L
+        val count = 60
+        val sourceTimes = LongArray(count) { it * step120Us }
+        val source = index(times = sourceTimes, duration = count * step120Us)
+
+        // 0.5x doubles every PTS and duration (120 fps -> 60 fps real-time playback).
+        val slowHalfTimes = LongArray(count) { it * step120Us * 2L }
+        val slowHalfOut = index(times = slowHalfTimes, duration = count * step120Us * 2L)
+        val halfValidation = VideoExportValidator.validate(
+            source = source,
+            output = slowHalfOut,
+            ptsToleranceUs = VideoExportValidator.studioPtsToleranceUs(source),
+            playbackSpeed = VideoExportPlaybackSpeed.SLOW_0_5X.multiplier,
+        )
+        assertEquals(count, halfValidation.frameCount)
+        assertEquals(0L, halfValidation.maxPtsDriftUs)
+        assertEquals(0L, halfValidation.durationDriftUs)
+
+        // 0.25x quadruples every PTS and duration (120 fps -> 30 fps real-time playback).
+        val slowQuarterTimes = LongArray(count) { it * step120Us * 4L }
+        val slowQuarterOut = index(times = slowQuarterTimes, duration = count * step120Us * 4L)
+        val quarterValidation = VideoExportValidator.validate(
+            source = source,
+            output = slowQuarterOut,
+            ptsToleranceUs = VideoExportValidator.studioPtsToleranceUs(source),
+            playbackSpeed = VideoExportPlaybackSpeed.SLOW_0_25X.multiplier,
+        )
+        assertEquals(count, quarterValidation.frameCount)
+        assertEquals(0L, quarterValidation.maxPtsDriftUs)
+        assertEquals(0L, quarterValidation.durationDriftUs)
+
+        // A 1x output MUST fail validation when 0.5x was requested.
+        assertThrows(IllegalArgumentException::class.java) {
+            VideoExportValidator.validate(
+                source = source,
+                output = source,
+                playbackSpeed = VideoExportPlaybackSpeed.SLOW_0_5X.multiplier,
+            )
+        }
+
+        // Invalid speeds must fail loudly.
+        assertThrows(IllegalArgumentException::class.java) {
+            VideoExportValidator.validate(source = source, output = source, playbackSpeed = 0f)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            VideoExportValidator.validate(source = source, output = source, playbackSpeed = Float.NaN)
+        }
+    }
+
+    @Test
+    fun `validateClip y computeClipOutputDurationUs escalan exactamente en camara lenta`() {
+        val stepUs = 10_000L
+        val sourceTimes = LongArray(100) { 200_000L + it * stepUs }
+        val fullSource = index(times = sourceTimes, duration = sourceTimes.last() + stepUs)
+        val clipRange = VideoExportClipRange(firstFrameIndex = 20, lastFrameIndex = 59, repNumber = 1, mcvMps = 0.85)
+        val clipSource = fullSource.subRange(clipRange.firstFrameIndex, clipRange.lastFrameIndex)
+
+        val baseDurationUs = computeClipOutputDurationUs(fullSource, clipRange, VideoExportPlaybackSpeed.NORMAL_1X)
+        assertEquals(400_000L, baseDurationUs)
+        assertEquals(800_000L, computeClipOutputDurationUs(fullSource, clipRange, VideoExportPlaybackSpeed.SLOW_0_5X))
+        assertEquals(1_600_000L, computeClipOutputDurationUs(fullSource, clipRange, VideoExportPlaybackSpeed.SLOW_0_25X))
+
+        val slowClipTimes = LongArray(clipSource.frameCount) { it * stepUs * 2L }
+        val slowClipOutput = index(times = slowClipTimes, duration = clipSource.frameCount * stepUs * 2L)
+        val validation = VideoExportValidator.validateClip(
+            source = clipSource,
+            output = slowClipOutput,
+            expectedFrameCount = clipRange.frameCount,
+            playbackSpeed = VideoExportPlaybackSpeed.SLOW_0_5X.multiplier,
+        )
+        assertEquals(clipRange.frameCount, validation.frameCount)
+        assertEquals(0L, validation.maxPtsDriftUs)
+    }
+
     private fun index(
         times: LongArray,
         duration: Long,

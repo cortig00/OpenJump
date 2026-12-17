@@ -18,7 +18,15 @@ class JumpSettings internal constructor(private val prefs: SharedPreferences) {
      * A missing or wrongly typed value reads as [DEFAULT_MARK_MOVEMENT_START] without crashing.
      */
     var markMovementStart: Boolean
-        get() = decodeMarkMovementStart(prefs.all[KEY_MARK_MOVEMENT_START])
+        get() = if (!prefs.contains(KEY_MARK_MOVEMENT_START)) {
+            DEFAULT_MARK_MOVEMENT_START
+        } else {
+            try {
+                prefs.getBoolean(KEY_MARK_MOVEMENT_START, DEFAULT_MARK_MOVEMENT_START)
+            } catch (_: ClassCastException) {
+                DEFAULT_MARK_MOVEMENT_START
+            }
+        }
         set(value) {
             prefs.edit().putBoolean(KEY_MARK_MOVEMENT_START, value).apply()
         }
@@ -28,7 +36,10 @@ class JumpSettings internal constructor(private val prefs: SharedPreferences) {
      * back safely if the stored key is absent, corrupt, or no longer available.
      */
     var lastProtocolId: ProtocolId
-        get() = decodeLastProtocolId(prefs.all[KEY_LAST_PROTOCOL_ID])
+        get() = decodeLastProtocolId(
+            if (!prefs.contains(KEY_LAST_PROTOCOL_ID)) null
+            else try { prefs.getString(KEY_LAST_PROTOCOL_ID, null) } catch (_: ClassCastException) { null },
+        )
         set(value) {
             prefs.edit().putString(KEY_LAST_PROTOCOL_ID, value.storageKey).apply()
         }
@@ -38,7 +49,21 @@ class JumpSettings internal constructor(private val prefs: SharedPreferences) {
      * re-entering the same box height every attempt.
      */
     var lastDropHeightCm: Double?
-        get() = decodeLastDropHeightCm(prefs.all[KEY_LAST_DROP_HEIGHT_CM])
+        get() = decodeLastDropHeightCm(
+            if (!prefs.contains(KEY_LAST_DROP_HEIGHT_CM)) {
+                null
+            } else {
+                try {
+                    prefs.getString(KEY_LAST_DROP_HEIGHT_CM, null)
+                } catch (_: ClassCastException) {
+                    try {
+                        prefs.getFloat(KEY_LAST_DROP_HEIGHT_CM, Float.NaN)
+                    } catch (_: ClassCastException) {
+                        null
+                    }
+                }
+            },
+        )
         set(value) {
             val editor = prefs.edit()
             if (value != null && value.isFinite() && value in MIN_DROP_HEIGHT_CM..MAX_DROP_HEIGHT_CM) {

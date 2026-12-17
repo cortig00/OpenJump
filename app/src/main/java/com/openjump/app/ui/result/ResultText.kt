@@ -24,8 +24,18 @@ object ResultText {
         MeasurementFormatting.quantity(metric),
         profile,
         locale,
-        decimals = 2,
     )
+
+    fun formatValueAndUnit(
+        metric: MetricValue,
+        locale: Locale,
+        profile: UnitProfile,
+    ): Pair<String, String> {
+        val quantity = MeasurementFormatting.quantity(metric)
+        val unit = MeasurementFormatting.unit(quantity, profile)
+        val value = MeasurementFormatting.formatValue(metric.value, quantity, profile, locale)
+        return value to unit.symbol
+    }
 
     fun durationUs(
         us: Long,

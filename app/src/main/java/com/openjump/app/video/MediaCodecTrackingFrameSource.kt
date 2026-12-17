@@ -88,6 +88,21 @@ class MediaCodecTrackingFrameSource(
 
     private fun isHdrTrack(): Boolean {
         cachedHdrTrack?.let { return it }
+        // Fast path using VideoFrameIndex metadata already parsed during indexing.
+        val idxTransfer = index.colorTransfer
+        val idxMime = index.mimeType
+        if (idxTransfer != null && isHdrColorTransfer(idxTransfer)) {
+            cachedHdrTrack = true
+            return true
+        }
+        if (idxMime == MediaFormat.MIMETYPE_VIDEO_DOLBY_VISION) {
+            cachedHdrTrack = true
+            return true
+        }
+        if (idxTransfer != null && idxMime != null && idxMime != MediaFormat.MIMETYPE_VIDEO_HEVC) {
+            cachedHdrTrack = false
+            return false
+        }
         val detected = runCatching {
             val extractor = openSampleExtractor()
             try {
@@ -158,16 +173,25 @@ class MediaCodecTrackingFrameSource(
             return
         }
 
+        // Release any MediaMetadataRetriever opened for the seed frame before starting hardware
+        // MediaCodec sequential decode so budget 3-4 GB devices don't keep two decoders in RAM.
+        fallbackSource?.let {
+            runCatching { it.close() }
+            fallbackSource = null
+        }
+
         var nextIndexToDeliver = startIndex
         var stoppedByConsumer = false
         var hardwareFailed = false
+        val expectedBytes = targetWidth * targetHeight
 
         try {
             coroutineScope {
                 val channel = Channel<DecodedTrackingFrame>(capacity = PIPELINE_CAPACITY)
+                val freeBuffers = Channel<ByteArray>(capacity = PIPELINE_CAPACITY + 2)
                 val producer = launch(decoderDispatcher) {
                     try {
-                        decodeSequentialIntoChannel(startIndex, channel)
+                        decodeSequentialIntoChannel(startIndex, channel, freeBuffers)
                         channel.close()
                     } catch (cancelled: CancellationException) {
                         channel.close(cancelled)
@@ -178,6 +202,7 @@ class MediaCodecTrackingFrameSource(
                 }
 
                 var lastPreviewUptimeMs = 0L
+                var previewPixelScratch: IntArray? = null
                 try {
                     for (decoded in channel) {
                         coroutineContext.ensureActive()
@@ -191,7 +216,13 @@ class MediaCodecTrackingFrameSource(
                             val isLast = decoded.frameIndex == frameCount - 1
                             if (isLast || lastPreviewUptimeMs == 0L || now - lastPreviewUptimeMs >= previewMinIntervalMs) {
                                 lastPreviewUptimeMs = now
-                                val preview = MediaCodecYPlaneExtractor.toPreviewBitmap(decoded.image)
+                                val preview = MediaCodecYPlaneExtractor.toPreviewBitmap(
+                                    frame = decoded.image,
+                                    pixelScratch = previewPixelScratch,
+                                )
+                                if (previewPixelScratch == null || previewPixelScratch.size < preview.width * preview.height) {
+                                    previewPixelScratch = IntArray(preview.width * preview.height)
+                                }
                                 try {
                                     observer(decoded.frameIndex, decoded.timestampUs, preview, 0)
                                 } finally {
@@ -200,6 +231,9 @@ class MediaCodecTrackingFrameSource(
                             }
                         }
                         val keepGoing = onFrame(decoded)
+                        if (decoded.image.pixels.size == expectedBytes) {
+                            freeBuffers.trySend(decoded.image.pixels)
+                        }
                         nextIndexToDeliver++
                         if (!keepGoing) {
                             stoppedByConsumer = true
@@ -213,6 +247,7 @@ class MediaCodecTrackingFrameSource(
                     hardwareFailed = true
                 } finally {
                     producer.cancel()
+                    freeBuffers.close()
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -239,8 +274,13 @@ class MediaCodecTrackingFrameSource(
     private suspend fun decodeSequentialIntoChannel(
         startIndex: Int,
         channel: Channel<DecodedTrackingFrame>,
+        freeBuffers: Channel<ByteArray>? = null,
     ) {
-        decodeRangeWithCodec(startIndex = startIndex, endIndexInclusive = frameCount - 1) { frame ->
+        decodeRangeWithCodec(
+            startIndex = startIndex,
+            endIndexInclusive = frameCount - 1,
+            freeBuffers = freeBuffers,
+        ) { frame ->
             channel.send(frame)
         }
     }
@@ -248,6 +288,7 @@ class MediaCodecTrackingFrameSource(
     private suspend fun decodeRangeWithCodec(
         startIndex: Int,
         endIndexInclusive: Int,
+        freeBuffers: Channel<ByteArray>? = null,
         emit: suspend (DecodedTrackingFrame) -> Unit,
     ) {
         val extractor = openSampleExtractor()
@@ -363,6 +404,7 @@ class MediaCodecTrackingFrameSource(
                                                     rotationDegrees = rotationToApply,
                                                     maximumDimension = maximumTrackingDimension,
                                                     rowScratch = rowScratch,
+                                                    outputScratch = freeBuffers?.tryReceive()?.getOrNull(),
                                                     targetWidth = targetWidth,
                                                     targetHeight = targetHeight,
                                                     expandLimitedRange = expandLimitedRange,

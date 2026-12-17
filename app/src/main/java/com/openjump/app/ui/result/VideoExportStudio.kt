@@ -14,7 +14,6 @@ import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -32,10 +31,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -55,6 +58,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -78,6 +82,7 @@ import com.openjump.app.ui.MeasurementQuantity
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
+import com.openjump.app.video.HardwareVideoFrameExtractor
 import com.openjump.app.video.MediaCodecTrackingFrameSource
 import com.openjump.app.video.MediaCodecYPlaneExtractor
 import com.openjump.app.video.VideoFrameIndex
@@ -87,6 +92,7 @@ import com.openjump.app.video.export.TrajectoryVideoExporter
 import com.openjump.app.video.export.formatExportFailureForUi
 import com.openjump.app.video.export.VideoExportClipSelector
 import com.openjump.app.video.export.VideoExportOptions
+import com.openjump.app.video.export.VideoExportPlaybackSpeed
 import com.openjump.app.video.export.VideoExportRepClipSelection
 import com.openjump.app.video.export.VideoExportValidator
 import com.openjump.app.video.export.VideoHudCanvasRenderer
@@ -167,6 +173,32 @@ internal fun computePreviewTrajectoryScale(
 
 internal object VideoExportShareHelper {
 
+    suspend fun shareVideoAsync(context: Context, file: File, chooserTitle: String): Boolean {
+        val uri = withContext(Dispatchers.IO) {
+            if (!file.isFile || file.length() == 0L) return@withContext null
+            runCatching {
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            }.getOrNull()
+        } ?: return false
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "video/mp4"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newUri(context.contentResolver, chooserTitle, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val chooser = Intent.createChooser(sendIntent, chooserTitle).apply {
+            if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            context.startActivity(chooser)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     fun shareVideo(context: Context, file: File, chooserTitle: String): Boolean {
         if (!file.isFile || file.length() == 0L) return false
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
@@ -230,6 +262,27 @@ internal object VideoExportShareHelper {
     ): ExtractedVideoPreviewFrame? = withContext(Dispatchers.IO) {
         val uri = runCatching { Uri.parse(videoUriString) }.getOrNull() ?: return@withContext null
         val timeUs = (targetTimeUs ?: 0L).coerceAtLeast(0L)
+        val knownGeometry = knownIndex?.let {
+            runCatching { VideoPresentationGeometry.fromEncoded(it.width, it.height, it.rotationDegrees) }.getOrNull()
+        }
+
+        // Tier 0 (Media3 hardware FrameExtractor when source geometry is already known): fast
+        // GPU-backed exact-PTS extraction with native HDR-to-SDR tone mapping.
+        if (knownGeometry != null) {
+            val fromHw = HardwareVideoFrameExtractor.extractFrame(
+                context = context,
+                uri = uri,
+                ptsUs = timeUs,
+                maxDimensionPx = maxDimensionPx,
+                knownGeometry = knownGeometry,
+            )
+            if (fromHw != null) {
+                return@withContext ExtractedVideoPreviewFrame(
+                    bitmap = fromHw,
+                    sourceGeometry = knownGeometry,
+                )
+            }
+        }
 
         // Tier 1 (content:// via FileDescriptor): handles .MOV and external storage providers
         // where MediaMetadataRetriever.setDataSource(context, uri) fails on OEM devices.
@@ -254,7 +307,24 @@ internal object VideoExportShareHelper {
         }.getOrNull()
         if (fromDirect != null) return@withContext fromDirect
 
-        // Tier 3 (MediaCodec fallback for 4K 10-bit HDR / Dolby Vision .MOV when Stagefright
+        // Tier 3 (Media3 hardware FrameExtractor fallback when MediaMetadataRetriever fails on
+        // 4K 10-bit HDR / Dolby Vision .MOV clips without a pre-built VideoFrameIndex).
+        if (knownGeometry == null) {
+            val fromHwFallback = HardwareVideoFrameExtractor.extractFrame(
+                context = context,
+                uri = uri,
+                ptsUs = timeUs,
+                maxDimensionPx = maxDimensionPx,
+            )
+            if (fromHwFallback != null) {
+                return@withContext ExtractedVideoPreviewFrame(
+                    bitmap = fromHwFallback,
+                    sourceGeometry = null,
+                )
+            }
+        }
+
+        // Tier 4 (MediaCodec fallback for 4K 10-bit HDR / Dolby Vision .MOV when Stagefright
         // MediaMetadataRetriever returns null despite the source being readable and indexed).
         if (knownIndex != null && knownIndex.frameCount > 0) {
             return@withContext runCatching {
@@ -728,6 +798,7 @@ private fun downsampleTelemetryPoints(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 internal fun VideoExportStudioSection(
@@ -737,6 +808,7 @@ internal fun VideoExportStudioSection(
     onBusyChange: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
 
     var showLogo by rememberSaveable { mutableStateOf(true) }
@@ -747,6 +819,7 @@ internal fun VideoExportStudioSection(
     var includeEstimatedPower by rememberSaveable { mutableStateOf(true) }
     var showTrajectory by rememberSaveable { mutableStateOf(source.hasTrajectory) }
     var trajectoryMode by rememberSaveable { mutableStateOf(VideoTrajectoryMode.PER_REP) }
+    var playbackSpeed by rememberSaveable { mutableStateOf(VideoExportPlaybackSpeed.NORMAL_1X) }
     var includeAthleteName by rememberSaveable { mutableStateOf(false) }
     // Scope defaults to Full; single-rep clipping is offered whenever at least one VALID rep has
     // a usable MCV and shortens the video. When enabled, defaults to the best MCV rep and lets
@@ -844,6 +917,7 @@ internal fun VideoExportStudioSection(
         lightTheme = lightTheme,
         repClipSelection = repClipSelection,
         clipJumpToEvents = activeJumpClipEnabled,
+        playbackSpeed = playbackSpeed,
     )
     val hasAnyLayer = options.showLogo || options.showHud || (options.showTrajectory && source.hasTrajectory)
 
@@ -854,8 +928,10 @@ internal fun VideoExportStudioSection(
 
     val exporter = remember(context) { TrajectoryVideoExporter(context) }
     var activeExportJob by remember { mutableStateOf<Job?>(null) }
-    val logoBitmap = remember(context) {
-        runCatching { BitmapFactory.decodeResource(context.resources, R.drawable.ic_openjump_logo) }.getOrNull()
+    val logoBitmap by androidx.compose.runtime.produceState<Bitmap?>(initialValue = null, key1 = context) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { BitmapFactory.decodeResource(context.resources, R.drawable.ic_openjump_logo) }.getOrNull()
+        }
     }
     var baseFrame by remember(source.videoUri) { mutableStateOf<ExtractedVideoPreviewFrame?>(null) }
     // PTS the current base frame was decoded for. Kept across scope toggles so the decoded bitmap is
@@ -870,36 +946,39 @@ internal fun VideoExportStudioSection(
     LaunchedEffect(source.videoUri, previewPtsUs) {
         loadingFrame = true
         frameUnavailable = false
-        val readable = VideoExportShareHelper.isSourceReadable(context, source.videoUri)
-        if (!readable) {
-            baseFrame = null
-            baseFramePtsUs = null
-            sourceUnavailable = true
-            frameUnavailable = true
-            loadingFrame = false
-            return@LaunchedEffect
-        }
-        sourceUnavailable = false
         val extracted = VideoExportShareHelper.extractPreviewFrame(
             context = context,
             videoUriString = source.videoUri,
             targetTimeUs = previewPtsUs,
             knownIndex = cachedVideoIndex,
         )
-        baseFrame = extracted
-        baseFramePtsUs = previewPtsUs
-        frameUnavailable = extracted == null
+        if (extracted != null) {
+            sourceUnavailable = false
+            baseFrame = extracted
+            baseFramePtsUs = previewPtsUs
+            frameUnavailable = false
+        } else {
+            val readable = VideoExportShareHelper.isSourceReadable(context, source.videoUri)
+            baseFrame = null
+            baseFramePtsUs = null
+            sourceUnavailable = !readable
+            frameUnavailable = true
+        }
         loadingFrame = false
     }
 
-    LaunchedEffect(baseFrame, baseFramePtsUs, options, source) {
+    // Playback speed does not affect the static preview composite, so normalize it out of the key.
+    val previewRenderOptions = remember(options) {
+        options.copy(playbackSpeed = VideoExportPlaybackSpeed.NORMAL_1X)
+    }
+    LaunchedEffect(baseFrame, baseFramePtsUs, previewRenderOptions, logoBitmap, source) {
         val frame = baseFrame?.takeIf { baseFramePtsUs == previewPtsUs } ?: return@LaunchedEffect
         val rendered = withContext(Dispatchers.Default) {
             runCatching {
                 VideoExportShareHelper.renderPreviewComposite(
                     baseFrame = frame,
                     source = source,
-                    options = options,
+                    options = previewRenderOptions,
                     logoBitmap = logoBitmap,
                     previewPtsUsOverride = previewPtsUs,
                     previewAnchorPtsUsOverride = previewAnchorPtsUs,
@@ -942,12 +1021,12 @@ internal fun VideoExportStudioSection(
             exportState = if (saved) {
                 exportState.copy(
                     phase = VideoStudioPhase.SAVED,
-                    message = context.getString(R.string.video_export_saved_ok),
+                    message = resources.getString(R.string.video_export_saved_ok),
                 )
             } else {
                 exportState.copy(
                     phase = VideoStudioPhase.READY,
-                    message = context.getString(R.string.video_export_save_error),
+                    message = resources.getString(R.string.video_export_save_error),
                 )
             }
         }
@@ -961,7 +1040,7 @@ internal fun VideoExportStudioSection(
         } else if (exportState.isBusy) {
             exportState = VideoStudioExportState(
                 phase = VideoStudioPhase.IDLE,
-                message = context.getString(R.string.selector_export_cancelled),
+                message = resources.getString(R.string.selector_export_cancelled),
             )
         }
     }
@@ -969,18 +1048,21 @@ internal fun VideoExportStudioSection(
     fun startExport() {
         if (exportState.isBusy || !hasAnyLayer) return
         activeExportJob?.cancel()
-        exportState.file?.delete()
+        val staleExportFile = exportState.file
         exportState = VideoStudioExportState(
             phase = VideoStudioPhase.INDEXING,
             progressPercent = null,
-            message = context.getString(R.string.selector_preparing_encoder),
+            message = resources.getString(R.string.selector_preparing_encoder),
         )
         activeExportJob = scope.launch {
+            if (staleExportFile != null) {
+                withContext(Dispatchers.IO) { runCatching { staleExportFile.delete() } }
+            }
             val uri = runCatching { Uri.parse(source.videoUri) }.getOrNull()
             if (uri == null) {
                 exportState = VideoStudioExportState(
                     phase = VideoStudioPhase.ERROR,
-                    message = context.getString(R.string.video_export_unavailable),
+                    message = resources.getString(R.string.video_export_unavailable),
                 )
                 return@launch
             }
@@ -1001,7 +1083,7 @@ internal fun VideoExportStudioSection(
             if (index == null) {
                 val stillReadable = VideoExportShareHelper.isSourceReadable(context, source.videoUri)
                 sourceUnavailable = !stillReadable
-                val baseMsg = context.getString(
+                val baseMsg = resources.getString(
                     if (stillReadable) R.string.selector_export_start_error else R.string.video_export_unavailable,
                 )
                 exportState = VideoStudioExportState(
@@ -1025,7 +1107,7 @@ internal fun VideoExportStudioSection(
                 // silently shipping a full-length export with a different scope than shown.
                 exportState = VideoStudioExportState(
                     phase = VideoStudioPhase.ERROR,
-                    message = context.getString(R.string.video_export_range_unavailable),
+                    message = resources.getString(R.string.video_export_range_unavailable),
                 )
                 return@launch
             }
@@ -1043,7 +1125,7 @@ internal fun VideoExportStudioSection(
             exportState = VideoStudioExportState(
                 phase = VideoStudioPhase.EXPORTING,
                 progressPercent = 0,
-                message = context.getString(R.string.selector_encoding_progress, 0),
+                message = resources.getString(R.string.selector_encoding_progress, 0),
             )
             try {
                 exporter.startWithOverlays(
@@ -1060,8 +1142,8 @@ internal fun VideoExportStudioSection(
                                 phase = VideoStudioPhase.EXPORTING,
                                 progressPercent = percent,
                                 message = percent?.let {
-                                    context.getString(R.string.selector_encoding_progress, it)
-                                } ?: context.getString(R.string.selector_encoding),
+                                    resources.getString(R.string.selector_encoding_progress, it)
+                                } ?: resources.getString(R.string.selector_encoding),
                             )
                         }
 
@@ -1070,13 +1152,16 @@ internal fun VideoExportStudioSection(
                             exportState = VideoStudioExportState(
                                 phase = VideoStudioPhase.VALIDATING,
                                 progressPercent = 100,
-                                message = context.getString(R.string.selector_export_validating),
+                                message = resources.getString(R.string.selector_export_validating),
                             )
                             activeExportJob = scope.launch {
                                 try {
-                                    val validation = withContext(Dispatchers.IO) {
+                                    val (validation, sizeMb) = withContext(Dispatchers.IO) {
                                         val jobCtx = coroutineContext
-                                        val outIndex = VideoFrameIndexer.indexFromPath(file.absolutePath) {
+                                        val outIndex = VideoFrameIndexer.indexFromPath(
+                                            file.absolutePath,
+                                            includeCaptureRate = false,
+                                        ) {
                                             jobCtx.ensureActive()
                                         }
                                         val expectedSource = clipRange?.let {
@@ -1085,7 +1170,7 @@ internal fun VideoExportStudioSection(
                                         val toleranceUs = VideoExportValidator.studioPtsToleranceUs(expectedSource)
                                         // A clip must keep exactly the selected frames; the generic
                                         // validator would forgive a 2-frame tail loss as pre-roll.
-                                        if (clipRange != null) {
+                                        val validated = if (clipRange != null) {
                                             VideoExportValidator.validateClip(
                                                 source = expectedSource,
                                                 output = outIndex,
@@ -1093,6 +1178,7 @@ internal fun VideoExportStudioSection(
                                                 ptsToleranceUs = toleranceUs,
                                                 allowEncoderResolutionFallback = exporter.lastExportUsedResolutionFallback,
                                                 allowHdrFallback = exporter.lastExportUsedHdrFallback,
+                                                playbackSpeed = options.playbackSpeed.multiplier,
                                             )
                                         } else {
                                             VideoExportValidator.validate(
@@ -1101,14 +1187,15 @@ internal fun VideoExportStudioSection(
                                                 ptsToleranceUs = toleranceUs,
                                                 allowEncoderResolutionFallback = exporter.lastExportUsedResolutionFallback,
                                                 allowHdrFallback = exporter.lastExportUsedHdrFallback,
+                                                playbackSpeed = options.playbackSpeed.multiplier,
                                             )
                                         }
+                                        validated to (file.length().toDouble() / (1024.0 * 1024.0))
                                     }
-                                    val sizeMb = file.length().toDouble() / (1024.0 * 1024.0)
                                     exportState = VideoStudioExportState(
                                         phase = VideoStudioPhase.READY,
                                         file = file,
-                                        message = context.getString(
+                                        message = resources.getString(
                                             R.string.selector_export_verified,
                                             validation.presentationGeometry.width,
                                             validation.presentationGeometry.height,
@@ -1117,15 +1204,17 @@ internal fun VideoExportStudioSection(
                                         ),
                                     )
                                 } catch (_: CancellationException) {
-                                    file.delete()
+                                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                                        runCatching { file.delete() }
+                                    }
                                 } catch (error: Exception) {
                                     android.util.Log.w("OpenJumpExport", "Video studio export validation failed: ${error.message}")
-                                    file.delete()
+                                    withContext(Dispatchers.IO) { runCatching { file.delete() } }
                                     exportState = VideoStudioExportState(
                                         phase = VideoStudioPhase.ERROR,
                                         message = formatExportFailureForUi(
                                             context,
-                                            context.getString(R.string.selector_export_invalid_copy),
+                                            resources.getString(R.string.selector_export_invalid_copy),
                                             error,
                                         ),
                                     )
@@ -1136,7 +1225,7 @@ internal fun VideoExportStudioSection(
                         override fun onCancelled() {
                             exportState = VideoStudioExportState(
                                 phase = VideoStudioPhase.IDLE,
-                                message = context.getString(R.string.selector_export_cancelled),
+                                message = resources.getString(R.string.selector_export_cancelled),
                             )
                         }
 
@@ -1145,7 +1234,7 @@ internal fun VideoExportStudioSection(
                                 phase = VideoStudioPhase.ERROR,
                                 message = formatExportFailureForUi(
                                     context,
-                                    context.getString(R.string.selector_export_start_error),
+                                    resources.getString(R.string.selector_export_start_error),
                                     cause,
                                 ),
                             )
@@ -1158,7 +1247,7 @@ internal fun VideoExportStudioSection(
                     phase = VideoStudioPhase.ERROR,
                     message = formatExportFailureForUi(
                         context,
-                        context.getString(R.string.selector_export_start_error),
+                        resources.getString(R.string.selector_export_start_error),
                         error,
                     ),
                 )
@@ -1195,18 +1284,15 @@ internal fun VideoExportStudioSection(
             modifier = previewModifier,
             shape = ShapeTokens.large,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            border = BorderStroke(
-                width = 1.dp,
-                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-            ),
         ) {
             Box(
                 modifier = Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) {
                 if (previewBmp != null && !previewBmp.isRecycled) {
+                    val imageBitmap = remember(previewBmp) { previewBmp.asImageBitmap() }
                     Image(
-                        bitmap = previewBmp.asImageBitmap(),
+                        bitmap = imageBitmap,
                         contentDescription = stringResource(R.string.video_export_preview_cd),
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
@@ -1222,7 +1308,7 @@ internal fun VideoExportStudioSection(
                     )
                 } else if (frameUnavailable) {
                     Text(
-                        text = stringResource(R.string.video_export_preview_cd),
+                        text = stringResource(R.string.video_export_unavailable),
                         style = OpenJumpTypes.Secondary,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(Spacing.md),
@@ -1248,12 +1334,8 @@ internal fun VideoExportStudioSection(
     // 2. Unified overlay toggles, theme & corner pickers card
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = ShapeTokens.medium,
+        shape = ShapeTokens.large,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
-        border = BorderStroke(
-            width = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-        ),
     ) {
         Column {
             ShareStudioThemeRow(
@@ -1326,24 +1408,25 @@ internal fun VideoExportStudioSection(
                     modifier = Modifier.testTag("video-studio-toggle-trajectory"),
                 )
                 if (showTrajectory && source.hudSpec.encoderReps.size >= 2 && !repClipEnabled) {
-                    Row(
+                    SingleChoiceSegmentedButtonRow(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.sm),
-                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                     ) {
-                        FilterChip(
+                        SegmentedButton(
                             selected = trajectoryMode == VideoTrajectoryMode.PER_REP,
                             onClick = { trajectoryMode = VideoTrajectoryMode.PER_REP },
                             enabled = !exportState.isBusy,
-                            label = { Text(stringResource(R.string.video_export_trajectory_per_rep)) },
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            label = { Text(stringResource(R.string.video_export_trajectory_per_rep), maxLines = 1) },
                             modifier = Modifier.testTag("video-studio-trajectory-per-rep"),
                         )
-                        FilterChip(
+                        SegmentedButton(
                             selected = trajectoryMode == VideoTrajectoryMode.FULL_SET,
                             onClick = { trajectoryMode = VideoTrajectoryMode.FULL_SET },
                             enabled = !exportState.isBusy,
-                            label = { Text(stringResource(R.string.video_export_trajectory_full_set)) },
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            label = { Text(stringResource(R.string.video_export_trajectory_full_set), maxLines = 1) },
                             modifier = Modifier.testTag("video-studio-trajectory-full-set"),
                         )
                     }
@@ -1388,21 +1471,21 @@ internal fun VideoExportStudioSection(
                         )
                         clipDurationUs?.takeIf { it > 0L }?.let { durUs ->
                             Text(
-                                text = Formatting.usToClockMs(durUs),
+                                text = Formatting.usToClockMs(playbackSpeed.scaleDurationUs(durUs)),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.testTag("video-studio-range-duration"),
                             )
                         }
                     }
-                    Row(
+                    SingleChoiceSegmentedButtonRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                     ) {
-                        FilterChip(
+                        SegmentedButton(
                             selected = !repClipEnabled,
                             onClick = { repClipEnabled = false },
                             enabled = !exportState.isBusy,
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
                             label = {
                                 Text(
                                     stringResource(
@@ -1412,11 +1495,12 @@ internal fun VideoExportStudioSection(
                                             R.string.video_export_range_full
                                         },
                                     ),
+                                    maxLines = 1,
                                 )
                             },
                             modifier = Modifier.testTag("video-studio-range-full"),
                         )
-                        FilterChip(
+                        SegmentedButton(
                             selected = repClipEnabled,
                             onClick = {
                                 repClipEnabled = true
@@ -1425,6 +1509,7 @@ internal fun VideoExportStudioSection(
                                 }
                             },
                             enabled = !exportState.isBusy,
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                             label = {
                                 Text(
                                     stringResource(
@@ -1434,6 +1519,7 @@ internal fun VideoExportStudioSection(
                                             R.string.video_export_range_best_rep
                                         },
                                     ),
+                                    maxLines = 1,
                                 )
                             },
                             modifier = Modifier.testTag("video-studio-range-best-rep"),
@@ -1506,32 +1592,82 @@ internal fun VideoExportStudioSection(
                         )
                         jumpClipDurationUs?.takeIf { it > 0L }?.let { durUs ->
                             Text(
-                                text = Formatting.usToClockMs(durUs),
+                                text = Formatting.usToClockMs(playbackSpeed.scaleDurationUs(durUs)),
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.testTag("video-studio-range-duration"),
                             )
                         }
                     }
-                    Row(
+                    SingleChoiceSegmentedButtonRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                     ) {
-                        FilterChip(
+                        SegmentedButton(
                             selected = jumpClipEnabled,
                             onClick = { jumpClipEnabled = true },
                             enabled = !exportState.isBusy,
-                            label = { Text(stringResource(R.string.video_export_range_jump_only)) },
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            label = { Text(stringResource(R.string.video_export_range_jump_only), maxLines = 1) },
                             modifier = Modifier.testTag("video-studio-range-jump-only"),
                         )
-                        FilterChip(
+                        SegmentedButton(
                             selected = !jumpClipEnabled,
                             onClick = { jumpClipEnabled = false },
                             enabled = !exportState.isBusy,
-                            label = { Text(stringResource(R.string.video_export_range_full)) },
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            label = { Text(stringResource(R.string.video_export_range_full), maxLines = 1) },
                             modifier = Modifier.testTag("video-studio-range-jump-full"),
                         )
                     }
+                }
+            }
+            ShareStudioDivider()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = Spacing.lg, vertical = Spacing.sm),
+                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+            ) {
+                Text(
+                    text = stringResource(R.string.video_export_speed_title),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                SingleChoiceSegmentedButtonRow(
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    SegmentedButton(
+                        selected = playbackSpeed == VideoExportPlaybackSpeed.NORMAL_1X,
+                        onClick = { playbackSpeed = VideoExportPlaybackSpeed.NORMAL_1X },
+                        enabled = !exportState.isBusy,
+                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 3),
+                        label = { Text(stringResource(R.string.video_export_speed_1x), maxLines = 1) },
+                        modifier = Modifier.testTag("video-studio-speed-1x"),
+                    )
+                    SegmentedButton(
+                        selected = playbackSpeed == VideoExportPlaybackSpeed.SLOW_0_5X,
+                        onClick = { playbackSpeed = VideoExportPlaybackSpeed.SLOW_0_5X },
+                        enabled = !exportState.isBusy,
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 3),
+                        label = { Text(stringResource(R.string.video_export_speed_0_5x), maxLines = 1) },
+                        modifier = Modifier.testTag("video-studio-speed-0_5x"),
+                    )
+                    SegmentedButton(
+                        selected = playbackSpeed == VideoExportPlaybackSpeed.SLOW_0_25X,
+                        onClick = { playbackSpeed = VideoExportPlaybackSpeed.SLOW_0_25X },
+                        enabled = !exportState.isBusy,
+                        shape = SegmentedButtonDefaults.itemShape(index = 2, count = 3),
+                        label = { Text(stringResource(R.string.video_export_speed_0_25x), maxLines = 1) },
+                        modifier = Modifier.testTag("video-studio-speed-0_25x"),
+                    )
+                }
+                if (playbackSpeed.isSlowMotion) {
+                    Text(
+                        text = stringResource(R.string.video_export_speed_no_audio_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
             if (!source.hudSpec.athleteName.isNullOrBlank()) {
@@ -1619,11 +1755,13 @@ internal fun VideoExportStudioSection(
                 Button(
                     onClick = {
                         exportState.file?.let { file ->
-                            val launched = VideoExportShareHelper.shareVideo(context, file, shareTitle)
-                            if (!launched) {
-                                exportState = exportState.copy(
-                                    message = context.getString(R.string.result_share_error),
-                                )
+                            scope.launch {
+                                val launched = VideoExportShareHelper.shareVideoAsync(context, file, shareTitle)
+                                if (!launched) {
+                                    exportState = exportState.copy(
+                                        message = resources.getString(R.string.result_share_error),
+                                    )
+                                }
                             }
                         }
                     },
@@ -1684,32 +1822,58 @@ private fun OverlayCornerPickerRow(
         VideoOverlayCorner.BOTTOM_LEFT to Pair("↙", R.string.video_export_corner_bottom_left),
         VideoOverlayCorner.BOTTOM_RIGHT to Pair("↘", R.string.video_export_corner_bottom_right),
     )
-    Row(
+    val stackPicker = androidx.compose.ui.platform.LocalDensity.current.fontScale >= 1.3f
+    androidx.compose.foundation.layout.BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .padding(start = Spacing.lg, end = Spacing.lg, bottom = Spacing.sm),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(
-            text = label,
-            style = OpenJumpTypes.Secondary,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f),
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-            corners.forEach { (corner, pair) ->
-                val (glyph, labelRes) = pair
-                val cd = stringResource(labelRes)
-                FilterChip(
-                    selected = selected == corner,
-                    onClick = { onSelect(corner) },
-                    enabled = enabled,
-                    label = { Text(glyph) },
-                    modifier = Modifier
-                        .testTag("$tagPrefix-${corner.name.lowercase()}")
-                        .semantics { contentDescription = cd },
+        val stacked = stackPicker || maxWidth < 340.dp
+        val chipsContent: @Composable () -> Unit = {
+            androidx.compose.foundation.layout.FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
+                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+            ) {
+                corners.forEach { (corner, pair) ->
+                    val (glyph, labelRes) = pair
+                    val cd = stringResource(labelRes)
+                    FilterChip(
+                        selected = selected == corner,
+                        onClick = { onSelect(corner) },
+                        enabled = enabled,
+                        label = { Text(glyph) },
+                        modifier = Modifier
+                            .testTag("$tagPrefix-${corner.name.lowercase()}")
+                            .semantics { contentDescription = cd },
+                    )
+                }
+            }
+        }
+        if (stacked) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+            ) {
+                Text(
+                    text = label,
+                    style = OpenJumpTypes.Secondary,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                chipsContent()
+            }
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+            ) {
+                Text(
+                    text = label,
+                    style = OpenJumpTypes.Secondary,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
+                chipsContent()
             }
         }
     }

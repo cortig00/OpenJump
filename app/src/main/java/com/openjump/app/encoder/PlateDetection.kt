@@ -331,10 +331,11 @@ class GeometricPlateDetector(
             if (thresholds.isEmpty()) return PlateDetectionOutcome.NotFound("La imagen no tiene contraste suficiente.")
 
             val roiGrad = computeRoiGradients(frame, roi)
+            val reusableBinary = GrayU8(gray.width, gray.height)
             val contourCandidates = buildList {
                 thresholds.forEach { threshold ->
-                    addAll(candidatesAtThreshold(gray, roi, roiGrad, threshold, down = true, frame, tap, timing))
-                    addAll(candidatesAtThreshold(gray, roi, roiGrad, threshold, down = false, frame, tap, timing))
+                    addAll(candidatesAtThreshold(gray, reusableBinary, roi, roiGrad, threshold, down = true, frame, tap, timing))
+                    addAll(candidatesAtThreshold(gray, reusableBinary, roi, roiGrad, threshold, down = false, frame, tap, timing))
                 }
             }
             val arcCandidates = arcEllipseCandidates(gray, roi, roiGrad, frame, mode, tap, timing)
@@ -447,6 +448,7 @@ class GeometricPlateDetector(
 
     private fun candidatesAtThreshold(
         gray: GrayU8,
+        binaryScratch: GrayU8,
         roi: Roi,
         roiGrad: RoiGradients,
         threshold: Int,
@@ -456,7 +458,7 @@ class GeometricPlateDetector(
         timing: TimingAccumulator,
     ): List<Candidate> {
         val scanStartedNs = System.nanoTime()
-        val binary = ThresholdImageOps.threshold(gray, null, threshold, down)
+        val binary = ThresholdImageOps.threshold(gray, binaryScratch, threshold, down)
         val contours = BinaryImageOps.contourExternal(binary, ConnectRule.EIGHT)
         timing.contourScanNs += System.nanoTime() - scanStartedNs
         return contours.mapNotNull { contour ->
@@ -1164,14 +1166,19 @@ class GeometricPlateDetector(
                 offsets[s] = off
                 val sx = px + off * nx
                 val sy = py + off * ny
-                val left = sampleBilinear(frame, sx - 1.0, sy) ?: continue
-                val right = sampleBilinear(frame, sx + 1.0, sy) ?: continue
-                val up = sampleBilinear(frame, sx, sy - 1.0) ?: continue
-                val down = sampleBilinear(frame, sx, sy + 1.0) ?: continue
+                val left = sampleBilinear(frame, sx - 1.0, sy)
+                if (left.isNaN()) continue
+                val right = sampleBilinear(frame, sx + 1.0, sy)
+                if (right.isNaN()) continue
+                val up = sampleBilinear(frame, sx, sy - 1.0)
+                if (up.isNaN()) continue
+                val down = sampleBilinear(frame, sx, sy + 1.0)
+                if (down.isNaN()) continue
                 val gx = right - left
                 val gy = down - up
-                val mag = hypot(gx, gy)
-                if (mag < minGrad) continue
+                val magSq = gx * gx + gy * gy
+                if (magSq < minGrad * minGrad) continue
+                val mag = sqrt(magSq)
                 val g = gx * nx + gy * ny
                 val align = abs(g) / mag
                 if (align < 0.68) continue
@@ -1331,15 +1338,22 @@ class GeometricPlateDetector(
                 val nLen = hypot(nLocalX, nLocalY).coerceAtLeast(1e-9)
                 val nx = (nLocalX / nLen) * cosPhi - (nLocalY / nLen) * sinPhi
                 val ny = (nLocalX / nLen) * sinPhi + (nLocalY / nLen) * cosPhi
-                val left = sampleBilinear(frame, px - 1.0, py) ?: continue
-                val right = sampleBilinear(frame, px + 1.0, py) ?: continue
-                val up = sampleBilinear(frame, px, py - 1.0) ?: continue
-                val down = sampleBilinear(frame, px, py + 1.0) ?: continue
+                val left = sampleBilinear(frame, px - 1.0, py)
+                if (left.isNaN()) continue
+                val right = sampleBilinear(frame, px + 1.0, py)
+                if (right.isNaN()) continue
+                val up = sampleBilinear(frame, px, py - 1.0)
+                if (up.isNaN()) continue
+                val down = sampleBilinear(frame, px, py + 1.0)
+                if (down.isNaN()) continue
                 val gx = right - left
                 val gy = down - up
-                val mag = hypot(gx, gy)
-                if (mag >= minHubGrad && abs(gx * nx + gy * ny) / mag >= 0.72) {
-                    hits++
+                val magSq = gx * gx + gy * gy
+                if (magSq >= minHubGrad * minHubGrad) {
+                    val mag = sqrt(magSq)
+                    if (abs(gx * nx + gy * ny) / mag >= 0.72) {
+                        hits++
+                    }
                 }
             }
             val score = hits.toDouble() / samples
@@ -1399,20 +1413,30 @@ class GeometricPlateDetector(
         val magnitude = IntArray(size)
         val histogram = IntArray(1_445)
         val lumaHistogram = IntArray(256)
+        val framePixels = frame.pixels
+        val frameW = frame.width
+        val roiW = roi.width
         for (localY in 1 until roi.height - 1) {
             val y = roi.top + localY
-            for (localX in 1 until roi.width - 1) {
+            val rowAbove = (y - 1) * frameW
+            val rowMid = y * frameW
+            val rowBelow = (y + 1) * frameW
+            val roiRow = localY * roiW
+            for (localX in 1 until roiW - 1) {
                 val x = roi.left + localX
-                fun luminance(px: Int, py: Int) = frame.pixels[py * frame.width + px].toInt() and 0xFF
-                lumaHistogram[luminance(x, y)]++
-                val gx =
-                    -luminance(x - 1, y - 1) + luminance(x + 1, y - 1) +
-                        -2 * luminance(x - 1, y) + 2 * luminance(x + 1, y) +
-                        -luminance(x - 1, y + 1) + luminance(x + 1, y + 1)
-                val gy =
-                    -luminance(x - 1, y - 1) - 2 * luminance(x, y - 1) - luminance(x + 1, y - 1) +
-                        luminance(x - 1, y + 1) + 2 * luminance(x, y + 1) + luminance(x + 1, y + 1)
-                val index = localY * roi.width + localX
+                val tl = framePixels[rowAbove + x - 1].toInt() and 0xFF
+                val tc = framePixels[rowAbove + x].toInt() and 0xFF
+                val tr = framePixels[rowAbove + x + 1].toInt() and 0xFF
+                val ml = framePixels[rowMid + x - 1].toInt() and 0xFF
+                val mc = framePixels[rowMid + x].toInt() and 0xFF
+                val mr = framePixels[rowMid + x + 1].toInt() and 0xFF
+                val bl = framePixels[rowBelow + x - 1].toInt() and 0xFF
+                val bc = framePixels[rowBelow + x].toInt() and 0xFF
+                val br = framePixels[rowBelow + x + 1].toInt() and 0xFF
+                lumaHistogram[mc]++
+                val gx = -tl + tr - (ml shl 1) + (mr shl 1) - bl + br
+                val gy = -tl - (tc shl 1) - tr + bl + (bc shl 1) + br
+                val index = roiRow + localX
                 val value = sqrt((gx * gx + gy * gy).toDouble()).roundToInt().coerceIn(0, histogram.lastIndex)
                 gradientX[index] = gx
                 gradientY[index] = gy
@@ -1496,12 +1520,16 @@ class GeometricPlateDetector(
                 var bestAlignment = 0.0
                 var bestSectors = 0
                 var radius = minimumRadius
+                val tapDx = globalCenter.x - tap.x
+                val tapDy = globalCenter.y - tap.y
+                val tapDistSq = tapDx * tapDx + tapDy * tapDy
                 while (radius <= maximumRadius) {
+                    val maxTapDist = radius * GRADIENT_CIRCLE_MAX_TAP_DISTANCE
                     if (globalCenter.x - radius < -2.0 ||
                         globalCenter.x + radius > frame.width - 1.0 + 2.0 ||
                         globalCenter.y - radius < -2.0 ||
                         globalCenter.y + radius > frame.height - 1.0 + 2.0 ||
-                        hypot(globalCenter.x - tap.x, globalCenter.y - tap.y) > radius * GRADIENT_CIRCLE_MAX_TAP_DISTANCE
+                        tapDistSq > maxTapDist * maxTapDist
                     ) {
                         radius += 2
                         continue
@@ -1510,13 +1538,12 @@ class GeometricPlateDetector(
                     var posHits = 0
                     var negHits = 0
                     var alignmentSum = 0.0
-                    val sectorPos = BooleanArray(12)
-                    val sectorNeg = BooleanArray(12)
+                    var sectorPosMask = 0
+                    var sectorNegMask = 0
                     val samples = 96
-                    repeat(samples) { sample ->
-                        val angle = 2.0 * PI * sample / samples
-                        val radialX = cos(angle)
-                        val radialY = sin(angle)
+                    for (sample in 0 until samples) {
+                        val radialX = COS_96[sample]
+                        val radialY = SIN_96[sample]
                         var bestMagnitude = 0
                         var bestIndex = -1
                         for (offset in -2..2) {
@@ -1530,27 +1557,26 @@ class GeometricPlateDetector(
                             }
                         }
                         if (bestMagnitude >= edgeThreshold && bestIndex >= 0) {
-                            val mag = magnitude[bestIndex].coerceAtLeast(1)
-                            val signedDot = gradientX[bestIndex] / mag.toDouble() * radialX +
-                                gradientY[bestIndex] / mag.toDouble() * radialY
+                            val invMag = 1.0 / magnitude[bestIndex].coerceAtLeast(1).toDouble()
+                            val signedDot = (gradientX[bestIndex] * radialX + gradientY[bestIndex] * radialY) * invMag
                             val align = abs(signedDot)
                             if (align >= 0.55) {
                                 supported++
                                 alignmentSum += align
-                                val sector = (sample * 12) / samples
+                                val sectorBit = 1 shl ((sample * 12) / samples)
                                 if (signedDot >= 0.0) {
                                     posHits++
-                                    sectorPos[sector] = true
+                                    sectorPosMask = sectorPosMask or sectorBit
                                 } else {
                                     negHits++
-                                    sectorNeg[sector] = true
+                                    sectorNegMask = sectorNegMask or sectorBit
                                 }
                             }
                         }
                     }
                     val dominantHits = max(posHits, negHits)
                     val polarityConsistency = if (supported == 0) 0.0 else dominantHits.toDouble() / supported
-                    val coveredSectors = if (posHits >= negHits) sectorPos.count { it } else sectorNeg.count { it }
+                    val coveredSectors = Integer.bitCount(if (posHits >= negHits) sectorPosMask else sectorNegMask)
                     val support = dominantHits / samples.toDouble()
                     val alignment = if (supported == 0) 0.0 else alignmentSum / supported
                     val score = support * 0.72 + alignment * 0.28
@@ -1907,8 +1933,9 @@ class GeometricPlateDetector(
         return sum
     }
 
-    private fun sampleBilinear(frame: GrayFrame, x: Double, y: Double): Double? {
-        if (x < 0.0 || y < 0.0 || x > frame.width - 1.001 || y > frame.height - 1.001) return null
+    /** Primitive bilinear luma sample returning [Double.NaN] when out of bounds (zero Double boxing). */
+    private fun sampleBilinear(frame: GrayFrame, x: Double, y: Double): Double {
+        if (x < 0.0 || y < 0.0 || x > frame.width - 1.001 || y > frame.height - 1.001) return Double.NaN
         val x0 = x.toInt()
         val y0 = y.toInt()
         val fx = x - x0
@@ -2043,6 +2070,8 @@ class GeometricPlateDetector(
         const val MAX_ARCS_FOR_PAIRING = 24
         const val MAX_HYPOTHESES_TO_REFINE = 12
         const val GRADIENT_CIRCLE_MAX_TAP_DISTANCE = 0.92
+        private val COS_96 = DoubleArray(96) { i -> cos(2.0 * PI * i / 96) }
+        private val SIN_96 = DoubleArray(96) { i -> sin(2.0 * PI * i / 96) }
     }
 }
 
@@ -2106,16 +2135,37 @@ internal object LowLightContrastEnhancer {
             }
         }
 
+        // Precompute horizontal tile indices and weights once per frame instead of allocating a
+        // Triple<Int, Int, Double> per pixel (~1.25M boxed objects on 640x360 dim frames).
+        val tx0Arr = IntArray(width)
+        val tx1Arr = IntArray(width)
+        val wxArr = DoubleArray(width)
+        for (i in 0 until width) {
+            val (tx0, tx1, wx) = tileWeights((left + i).toDouble(), tileCenterX)
+            tx0Arr[i] = tx0
+            tx1Arr[i] = tx1
+            wxArr[i] = wx
+        }
+
+        val srcPixels = frame.pixels
+        val frameW = frame.width
         for (y in top until top + height) {
             val (ty0, ty1, wy) = tileWeights(y.toDouble(), tileCenterY)
-            val rowOffset = y * frame.width
-            for (x in left until left + width) {
-                val (tx0, tx1, wx) = tileWeights(x.toDouble(), tileCenterX)
-                val v = frame.pixels[rowOffset + x].toInt() and 0xFF
-                val topVal = luts[ty0][tx0][v] * (1.0 - wx) + luts[ty0][tx1][v] * wx
-                val botVal = luts[ty1][tx0][v] * (1.0 - wx) + luts[ty1][tx1][v] * wx
-                val mapped = (topVal * (1.0 - wy) + botVal * wy).roundToInt().coerceIn(0, 255)
-                out[rowOffset + x] = mapped.toByte()
+            val oneMinusWy = 1.0 - wy
+            val topLuts = luts[ty0]
+            val botLuts = luts[ty1]
+            val rowOffset = y * frameW
+            for (i in 0 until width) {
+                val tx0 = tx0Arr[i]
+                val tx1 = tx1Arr[i]
+                val wx = wxArr[i]
+                val oneMinusWx = 1.0 - wx
+                val px = rowOffset + left + i
+                val v = srcPixels[px].toInt() and 0xFF
+                val topVal = topLuts[tx0][v] * oneMinusWx + topLuts[tx1][v] * wx
+                val botVal = botLuts[tx0][v] * oneMinusWx + botLuts[tx1][v] * wx
+                val mapped = (topVal * oneMinusWy + botVal * wy).roundToInt().coerceIn(0, 255)
+                out[px] = mapped.toByte()
             }
         }
         return GrayFrame(frame.width, frame.height, out)

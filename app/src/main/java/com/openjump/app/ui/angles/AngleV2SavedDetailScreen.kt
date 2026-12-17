@@ -6,7 +6,7 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.AlertDialog
@@ -30,19 +29,18 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -59,8 +57,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
@@ -70,17 +68,28 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.openjump.app.R
+import com.openjump.app.angles.AngleClinicalMath
+import com.openjump.app.angles.AngleMarkers
 import com.openjump.app.ui.Formatting
+import com.openjump.app.ui.history.angleHistoryExerciseTitle
 import com.openjump.app.ui.components.AthleteAvatar
 import com.openjump.app.ui.components.EmptyState
 import com.openjump.app.ui.components.OpenJumpTopAppBar
 import com.openjump.app.ui.currentAppLocale
+import com.openjump.app.ui.mobility.formatMobilityValue
+import com.openjump.app.ui.result.JumpResultShareStager
+import com.openjump.app.ui.result.ResultShareStudioSheet
 import com.openjump.app.ui.theme.OpenJumpTypes
+import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
+import java.text.NumberFormat
+import java.util.Locale
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -122,6 +131,13 @@ fun AngleV2SavedDetailScreen(
     val deleteFailed by viewModel.deleteFailed.collectAsStateWithLifecycle()
     var showOverflowMenu by remember { mutableStateOf(false) }
     var confirmDelete by rememberSaveable { mutableStateOf(false) }
+    var showShareStudio by rememberSaveable { mutableStateOf(false) }
+    var sharingStudioCard by rememberSaveable { mutableStateOf(false) }
+    var shareStudioError by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
+    val resources = LocalResources.current
+    val locale = currentAppLocale()
+    val shareStudioScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     // Un solo vuelo compartido entre las dos acciones: mientras una prepara, la otra no arranca.
     val frameShareBusy = remember { mutableStateOf(false) }
@@ -132,39 +148,45 @@ fun AngleV2SavedDetailScreen(
 
     val loadedContent = (state as? AngleV2SavedDetailState.Loaded)?.content?.takeIf { it.rootId == rootId }
     val singleFrame = loadedContent?.frames?.singleOrNull()
+    val defaultAnglePrefix = stringResource(R.string.angle_default_name_prefix)
+    val resolvedExerciseTitle = loadedContent?.let { content ->
+        angleHistoryExerciseTitle(
+            content.frames.firstNotNullOfOrNull { frame -> frame.marks.firstOrNull()?.name },
+            defaultAnglePrefix,
+        )
+    }
+    val topBarTitle = resolvedExerciseTitle ?: stringResource(R.string.angle_saved_title)
 
     Scaffold(
         modifier = modifier,
         topBar = {
             OpenJumpTopAppBar(
-                title = stringResource(R.string.angle_list_title),
+                title = topBarTitle,
                 onNavigationClick = onBack,
                 navigationContentDescription = stringResource(R.string.common_back),
                 actions = {
                     if (loadedContent != null && loadedContent.frames.isNotEmpty()) {
-                        FilledTonalButton(
+                        val shareBusy = frameShareBusy.value || shareAllBusy || sharingStudioCard
+                        val shareDesc = stringResource(R.string.result_share_action)
+                        IconButton(
                             onClick = {
-                                if (singleFrame != null) shareFrame(singleFrame) else shareAll()
+                                shareStudioError = false
+                                showShareStudio = true
                             },
-                            enabled = !frameShareBusy.value && !shareAllBusy && !deleting,
-                            contentPadding = PaddingValues(horizontal = Spacing.md, vertical = 0.dp),
-                            modifier = Modifier.heightIn(min = 40.dp),
+                            enabled = !shareBusy && !deleting,
+                            modifier = Modifier.size(48.dp),
                         ) {
-                            if (shareAllBusy) {
+                            if (shareBusy) {
                                 CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
+                                    modifier = Modifier.size(20.dp),
                                     strokeWidth = 2.dp,
                                 )
-                                Spacer(Modifier.width(Spacing.xs))
                             } else {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_angle_share),
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
+                                    contentDescription = shareDesc,
                                 )
-                                Spacer(Modifier.width(Spacing.xs))
                             }
-                            Text(stringResource(R.string.result_share_action))
                         }
                     }
                     if (loadedContent != null && viewModel.canDelete) {
@@ -173,9 +195,12 @@ fun AngleV2SavedDetailScreen(
                             IconButton(
                                 onClick = { showOverflowMenu = true },
                                 enabled = !deleting && !shareAllBusy,
-                                modifier = Modifier.semantics { contentDescription = moreDescription },
+                                modifier = Modifier.size(48.dp),
                             ) {
-                                AngleDetailOverflowDotsIcon()
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_more_vert),
+                                    contentDescription = moreDescription,
+                                )
                             }
                             DropdownMenu(
                                 expanded = showOverflowMenu,
@@ -186,6 +211,14 @@ fun AngleV2SavedDetailScreen(
                                         Text(
                                             stringResource(R.string.result_delete_action),
                                             color = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_delete_outline),
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(20.dp),
                                         )
                                     },
                                     enabled = !deleting,
@@ -264,9 +297,52 @@ fun AngleV2SavedDetailScreen(
                     onShareAll = shareAll,
                     padding = padding,
                     showHeaderShareButton = false,
+                    showHeaderExerciseTitle = resolvedExerciseTitle == null,
                 )
             }
         }
+    }
+
+    if (showShareStudio && loadedContent != null && loadedContent.frames.isNotEmpty()) {
+        val baseCardData = remember(loadedContent, resources, locale) {
+            buildAngleV2ShareCardData(loadedContent, resources, locale)
+        }
+        val chooserTitle = stringResource(R.string.result_share_dialog_title)
+        val originalActionLabel = stringResource(
+            if (singleFrame != null) R.string.share_studio_share_original else R.string.share_studio_share_originals,
+        )
+        ResultShareStudioSheet(
+            cardData = baseCardData,
+            videoUri = null,
+            frameRequests = emptyList(),
+            sharing = sharingStudioCard,
+            shareError = shareStudioError,
+            onConfirmShare = { _, _ -> },
+            onConfirmShareWithData = { finalData, options, photos ->
+                sharingStudioCard = true
+                shareStudioError = false
+                shareStudioScope.launch {
+                    val launched = runCatching {
+                        JumpResultShareStager.share(context, finalData, chooserTitle, options, photos)
+                    }.onFailure { if (it is kotlinx.coroutines.CancellationException) throw it }.getOrDefault(false)
+                    sharingStudioCard = false
+                    if (launched) showShareStudio = false else shareStudioError = true
+                }
+            },
+            onDismiss = { showShareStudio = false },
+            photoLoaderKey = loadedContent.rootId,
+            photoLoader = {
+                loadAngleV2SharePhotos(loadedContent, resources, locale, viewModel::image)
+            },
+            cardDataTransform = { _, selectedPhotos ->
+                buildAngleV2ShareCardData(loadedContent, resources, locale, selectedPhotos)
+            },
+            secondaryActionLabel = originalActionLabel,
+            onSecondaryAction = {
+                showShareStudio = false
+                if (singleFrame != null) shareFrame(singleFrame) else shareAll()
+            },
+        )
     }
 
     if (confirmDelete) {
@@ -353,8 +429,10 @@ internal fun AngleV2SavedDetailContentHost(
     padding: PaddingValues,
     modifier: Modifier = Modifier,
     showHeaderShareButton: Boolean = true,
+    showHeaderExerciseTitle: Boolean = true,
 ) {
     val frames = content.frames
+    val singleFrameMode = frames.size == 1
     var uiState by rememberSaveable(
         content.rootId,
         stateSaver = AngleV2SavedDetailUiState.StateSaver,
@@ -369,6 +447,20 @@ internal fun AngleV2SavedDetailContentHost(
         null
     } else {
         remember(content.rootId, selected) { selected.imageRequest(content.rootId) }
+    }
+    val locale = currentAppLocale()
+    val degreesFormat = stringResource(R.string.angle_degrees_value)
+    val templateTitles = rememberAngleTemplateTitles(locale)
+    val numberFormat = remember(locale) {
+        NumberFormat.getNumberInstance(locale).apply {
+            minimumFractionDigits = 1
+            maximumFractionDigits = 1
+        }
+    }
+    val frameSummaries = remember(frames, templateTitles, numberFormat, degreesFormat) {
+        frames.associate { frame ->
+            frame.frameId to frame.primaryClinicalSummary(templateTitles, numberFormat, degreesFormat)
+        }
     }
     // Hueco ÚNICO de transferencia entre la celda PULSADA de la galería y el contenedor seleccionado:
     // al tocar una celda se entrega SU imagen ya pintable y SU petición completa, y la selección
@@ -395,13 +487,17 @@ internal fun AngleV2SavedDetailContentHost(
             onShare = onShare,
             onShareAll = onShareAll,
             showShareButton = showHeaderShareButton,
+            showExerciseTitle = showHeaderExerciseTitle,
         )
-        AngleV2DetailTabs(
-            state = state,
-            frames = frames,
-            onSelectTab = { tab -> uiState = state.show(tab, frames) },
-        )
-        when (state.tab) {
+        if (!singleFrameMode) {
+            AngleV2DetailTabs(
+                state = state,
+                frames = frames,
+                onSelectTab = { tab -> uiState = state.show(tab, frames) },
+            )
+        }
+        val activeTab = if (singleFrameMode) AngleV2SavedDetailTab.ANALYSIS else state.tab
+        when (activeTab) {
             AngleV2SavedDetailTab.ANALYSIS -> LazyColumn(
                 state = analysisScroll,
                 modifier = Modifier.fillMaxSize(),
@@ -427,6 +523,7 @@ internal fun AngleV2SavedDetailContentHost(
                             AngleV2FrameSelector(
                                 frames = frames,
                                 selected = selected,
+                                frameSummaries = frameSummaries,
                                 onSelect = { frameId -> uiState = state.select(frames, frameId) },
                             )
                         }
@@ -449,6 +546,28 @@ internal fun AngleV2SavedDetailContentHost(
                     }
                     item(key = "analysis-marks") {
                         AngleV2AlignedMarkRows(selected)
+                    }
+                    if (frames.size >= 2) {
+                        val firstSummary = frameSummaries[frames[0].frameId]
+                        val secondSummary = frameSummaries[frames[1].frameId]
+                        if (firstSummary != null && secondSummary != null) {
+                            item(key = "analysis-comparison") {
+                                AngleV2MultiFrameComparisonCard(
+                                    first = firstSummary,
+                                    second = secondSummary,
+                                    locale = locale,
+                                )
+                            }
+                        }
+                    }
+                    if (singleFrameMode) {
+                        item(key = "analysis-single-info") {
+                            AngleV2FrameInfo(
+                                content = content,
+                                frame = selected,
+                                request = selectedRequest,
+                            )
+                        }
                     }
                 }
             }
@@ -630,6 +749,7 @@ private fun AngleV2DetailHeader(
     onShare: (AngleV2SavedDetailFrame) -> Unit,
     onShareAll: () -> Unit,
     showShareButton: Boolean = true,
+    showExerciseTitle: Boolean = true,
 ) {
     val framesCount = content.frames.size
     val locale = currentAppLocale()
@@ -664,8 +784,8 @@ private fun AngleV2DetailHeader(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.sm),
-        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+            .padding(horizontal = Spacing.screenHorizontal, vertical = Spacing.xs),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -679,14 +799,29 @@ private fun AngleV2DetailHeader(
                 AthleteAvatar(
                     displayName = name,
                     avatarKey = content.athleteAvatarKey,
-                    size = 40.dp,
+                    size = 36.dp,
                     modifier = Modifier.testTag("angle-detail-owner-avatar"),
                 )
             }
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
+                if (showExerciseTitle) {
+                    val defaultAnglePrefix = stringResource(R.string.angle_default_name_prefix)
+                    val exerciseTitle = angleHistoryExerciseTitle(
+                        content.frames.firstNotNullOfOrNull { frame -> frame.marks.firstOrNull()?.name },
+                        defaultAnglePrefix,
+                    )
+                    if (exerciseTitle != null) {
+                        Text(
+                            exerciseTitle,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
                 Text(
                     name,
                     style = MaterialTheme.typography.titleMedium,
@@ -694,13 +829,8 @@ private fun AngleV2DetailHeader(
                     color = MaterialTheme.colorScheme.onSurface,
                 )
                 Text(
-                    Formatting.dateTimeToText(content.createdAt, locale),
+                    "${Formatting.dateTimeToText(content.createdAt, locale)} · $counts",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    counts,
-                    style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -762,7 +892,7 @@ private fun AngleV2DetailTabs(
     onSelectTab: (AngleV2SavedDetailTab) -> Unit,
 ) {
     val tabs = state.tabs(frames)
-    TabRow(
+    PrimaryTabRow(
         selectedTabIndex = tabs.indexOf(state.tab).coerceAtLeast(0),
         modifier = Modifier.fillMaxWidth(),
         containerColor = MaterialTheme.colorScheme.surface,
@@ -816,10 +946,111 @@ private fun tabTitle(tab: AngleV2SavedDetailTab): String = stringResource(
  * base uno del editor), no el índice de la lista; el contador de posición («i de N») es información
  * distinta y se muestra aparte, para que no se confundan posición y número de fotograma.
  */
+internal data class AngleFrameClinicalSummary(
+    val formatted: String,
+    val displayDegrees: Double,
+    val markName: String,
+)
+
+internal fun AngleV2SavedDetailFrame.primaryClinicalSummary(
+    templateTitles: List<Pair<String, AnglePlacementTemplate>>,
+    numberFormat: NumberFormat,
+    degreesFormat: String,
+): AngleFrameClinicalSummary? {
+    val mark = marks.firstOrNull { it.degrees != null } ?: return null
+    val raw = mark.degrees ?: return null
+    val template = resolveTemplateForMarkName(mark.name, templateTitles) ?: AnglePlacementTemplate.FREE
+    val reading = AngleClinicalMath.evaluate(
+        AngleMarkers(mark.pointA, mark.pointB, mark.pointC),
+        raw,
+        template.readingFormula,
+    )
+    return AngleFrameClinicalSummary(
+        formatted = formatClinicalDegrees(reading, template.readingFormula, numberFormat, degreesFormat),
+        displayDegrees = reading.displayDegrees,
+        markName = mark.name,
+    )
+}
+
 @Composable
-private fun AngleV2FrameSelector(
+private fun AngleV2MultiFrameComparisonCard(
+    first: AngleFrameClinicalSummary,
+    second: AngleFrameClinicalSummary,
+    locale: Locale,
+) {
+    val delta = abs(first.displayDegrees - second.displayDegrees)
+    val unitSuffix = stringResource(R.string.mobility_unit_degrees)
+    val deltaText = "${formatMobilityValue(delta, locale, 1)}$unitSuffix"
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = ShapeTokens.large,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+    ) {
+        Column(
+            modifier = Modifier.padding(Spacing.md),
+            verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.angle_ref_compare),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = "Δ $deltaText",
+                    style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "#1 · ${first.markName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = first.formatted,
+                        style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "#2 · ${second.markName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = second.formatted,
+                        style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AngleV2FrameSelector(
     frames: List<AngleV2SavedDetailFrame>,
     selected: AngleV2SavedDetailFrame,
+    frameSummaries: Map<Long, AngleFrameClinicalSummary?> = emptyMap(),
     onSelect: (Long) -> Unit,
 ) {
     val position = frames.indexOfFirst { it.frameId == selected.frameId } + 1
@@ -849,11 +1080,17 @@ private fun AngleV2FrameSelector(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
         ) {
-            items(frames, key = { it.frameId }) { frame ->
+            itemsIndexed(frames, key = { _, frame -> frame.frameId }) { index, frame ->
                 val openLabel = stringResource(
                     R.string.angle_polish_open_in_analysis,
                     frame.displayFrameNumber,
                 )
+                val summary = frameSummaries[frame.frameId]
+                val chipText = if (summary != null) {
+                    "#${index + 1} · ${summary.formatted}"
+                } else {
+                    frame.displayFrameNumber.toString()
+                }
                 FilterChip(
                     selected = frame.frameId == selected.frameId,
                     onClick = { onSelect(frame.frameId) },
@@ -862,7 +1099,8 @@ private fun AngleV2FrameSelector(
                         .semantics { contentDescription = openLabel },
                     label = {
                         Text(
-                            frame.displayFrameNumber.toString(),
+                            chipText,
+                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
                             fontWeight = if (frame.frameId == selected.frameId) {
                                 FontWeight.SemiBold
                             } else {
@@ -873,20 +1111,6 @@ private fun AngleV2FrameSelector(
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun AngleDetailOverflowDotsIcon() {
-    val color = LocalContentColor.current
-    Canvas(modifier = Modifier.size(20.dp)) {
-        val radius = 2.dp.toPx()
-        val cx = size.width / 2f
-        val cy = size.height / 2f
-        val step = 6.dp.toPx()
-        drawCircle(color = color, radius = radius, center = Offset(cx, cy - step))
-        drawCircle(color = color, radius = radius, center = Offset(cx, cy))
-        drawCircle(color = color, radius = radius, center = Offset(cx, cy + step))
     }
 }
 

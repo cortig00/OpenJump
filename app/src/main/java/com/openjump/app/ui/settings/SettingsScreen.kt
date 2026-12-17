@@ -1,15 +1,12 @@
 package com.openjump.app.ui.settings
 
-import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -20,12 +17,12 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -46,62 +43,62 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.LaunchedEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.openjump.app.OpenJumpApp
 import com.openjump.app.R
 import com.openjump.app.encoder.EncoderExercise
+import com.openjump.app.settings.ExperienceMode
 import com.openjump.app.settings.AppLanguage
 import com.openjump.app.settings.AppLanguageManager
 import com.openjump.app.settings.CameraSettings
 import com.openjump.app.settings.RecordingUse
 import com.openjump.app.settings.EncoderSettings
 import com.openjump.app.settings.JumpSettings
-import com.openjump.app.settings.ThemeMode
-import com.openjump.app.settings.UnitProfile
-import com.openjump.app.settings.WeightRulerStepOption
 import com.openjump.app.ui.LocalUnitSystem
 import com.openjump.app.ui.MeasurementFormatting
 import com.openjump.app.ui.MeasurementQuantity
 import com.openjump.app.ui.components.OpenJumpTopAppBar
 import com.openjump.app.ui.components.PlateDiameterRulerSheet
-import com.openjump.app.ui.components.WeightRulerMath
 import com.openjump.app.ui.currentAppLocale
 import com.openjump.app.ui.encoder.LiveEncoderConfigSheet
+import com.openjump.app.video.DemoSampleVideo.EncoderExample
 import com.openjump.app.ui.theme.OpenJumpTypes
 import com.openjump.app.ui.theme.ShapeTokens
 import com.openjump.app.ui.theme.Spacing
 import com.openjump.app.ui.titleResource
 import kotlinx.coroutines.launch
 import java.time.Instant
+import java.time.ZoneId
+import java.time.format.FormatStyle
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
-private enum class SettingsPicker { LANGUAGE, APPEARANCE, CAMERA_FPS, WEIGHT_STEP, LIVE_ENCODER, DATA_BACKUP }
+private enum class SettingsPicker { EXPERIENCE_MODE, LANGUAGE, APPEARANCE, CAMERA_FPS, JUMP_MARKING, LIVE_ENCODER, DATA_BACKUP }
 
 private val exportFileDateFormatter: DateTimeFormatter =
     DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC)
@@ -145,12 +142,14 @@ fun SettingsScreen(
     onUnitsSelected: () -> Unit,
     onOnboardingSelected: () -> Unit = {},
     onTryDemoJump: (() -> Unit)? = null,
-    onTryDemoEncoder: (() -> Unit)? = null,
+    onTryDemoEncoder: ((EncoderExample) -> Unit)? = null,
     cameraSettingsOverride: CameraSettings? = null,
     jumpSettingsOverride: JumpSettings? = null,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val app = context.applicationContext as OpenJumpApp
+    val mode by app.experienceModeStore.mode.collectAsStateWithLifecycle()
     val displayPreferences by app.displayPreferencesStore.state.collectAsStateWithLifecycle()
     val unitSystem = LocalUnitSystem.current
     val locale = currentAppLocale()
@@ -168,11 +167,15 @@ fun SettingsScreen(
         mutableStateOf(CameraSettings.normalizePreferredFps(cameraSettings.encoderPreferredFps, availableFps))
     }
     var language by remember { mutableStateOf(AppLanguageManager.current()) }
-    var picker by rememberSaveable { mutableStateOf<SettingsPicker?>(null) }
-    var showSampleVideos by rememberSaveable { mutableStateOf(false) }
-    var editPlateDiameter by rememberSaveable { mutableStateOf(false) }
+    // Ephemeral modal sheets stay out of saved instance state so Activity recreation
+    // (e.g., locale switch or background restoration) never revives a desynced dialog window.
+    var picker by remember { mutableStateOf<SettingsPicker?>(null) }
+    var encoderPage by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = encoderPage) { encoderPage = false }
+    var showSampleVideos by remember { mutableStateOf(false) }
+    var editPlateDiameter by remember { mutableStateOf(false) }
     var plateDiameterCm by remember { mutableStateOf(encoderSettings.defaultPlateDiameterCm) }
-    var editDefaultLoads by rememberSaveable { mutableStateOf(false) }
+    var editDefaultLoads by remember { mutableStateOf(false) }
     var defaultLoadsKg by remember { mutableStateOf(EncoderExercise.entries.associateWith(encoderSettings::defaultLoadKg)) }
     var weightStepOption by remember { mutableStateOf(encoderSettings.weightRulerStepOption) }
     var liveEncoderConfig by remember { mutableStateOf(encoderSettings.liveAlertConfig) }
@@ -200,14 +203,14 @@ fun SettingsScreen(
         if (uri != null) exportViewModel.export(DataExportFormat.CSV, uri)
     }
 
-    androidx.compose.runtime.LaunchedEffect(backupState) {
+    LaunchedEffect(backupState) {
         when (val state = backupState) {
-            is ManualBackupState.CreateSuccess -> { snackbarHostState.showSnackbar(context.getString(R.string.settings_backup_created)); backupViewModel.acknowledge() }
+            is ManualBackupState.CreateSuccess -> { snackbarHostState.showSnackbar(resources.getString(R.string.settings_backup_created)); backupViewModel.acknowledge() }
             is ManualBackupState.RestoreSuccess -> {
                 val message = if (state.housekeepingFailed) {
-                    context.getString(R.string.settings_backup_restored_warning)
+                    resources.getString(R.string.settings_backup_restored_warning)
                 } else {
-                    context.getString(R.string.settings_backup_restored)
+                    resources.getString(R.string.settings_backup_restored)
                 }
                 snackbarHostState.showSnackbar(message)
                 backupViewModel.acknowledge()
@@ -224,26 +227,26 @@ fun SettingsScreen(
                     ManualBackupError.REVERTED -> R.string.settings_backup_error_reverted
                     ManualBackupError.STATE_UNVERIFIED -> R.string.settings_backup_error_state_unverified
                 }
-                snackbarHostState.showSnackbar(context.getString(message)); backupViewModel.acknowledge()
+                snackbarHostState.showSnackbar(resources.getString(message)); backupViewModel.acknowledge()
             }
             is ManualBackupState.RestoreOrphans -> {
                 // Rechazo posterior a la preparacion: no se sustituyo ninguna fila y las imagenes
                 // publicadas se conservan sin fila. Se informa del numero, nunca de las claves.
-                snackbarHostState.showSnackbar(context.getString(R.string.settings_backup_restore_orphans, state.imageCount))
+                snackbarHostState.showSnackbar(resources.getString(R.string.settings_backup_restore_orphans, state.imageCount))
                 backupViewModel.acknowledge()
             }
             else -> Unit
         }
     }
 
-    androidx.compose.runtime.LaunchedEffect(exportState) {
+    LaunchedEffect(exportState) {
         when (val state = exportState) {
             is DataExportState.Success -> {
-                snackbarHostState.showSnackbar(context.getString(R.string.settings_export_success))
+                snackbarHostState.showSnackbar(resources.getString(R.string.settings_export_success))
                 exportViewModel.acknowledge()
             }
             is DataExportState.Error -> {
-                snackbarHostState.showSnackbar(context.getString(R.string.settings_export_error))
+                snackbarHostState.showSnackbar(resources.getString(R.string.settings_export_error))
                 exportViewModel.acknowledge()
             }
             else -> Unit
@@ -251,12 +254,12 @@ fun SettingsScreen(
     }
 
     val jumpSummary = if (jumpFps == CameraSettings.AUTO) {
-        stringResource(R.string.settings_fps_auto)
+        stringResource(R.string.camera_fps_auto)
     } else {
         stringResource(R.string.settings_fps_value, jumpFps)
     }
     val encoderSummary = if (encoderFps == CameraSettings.AUTO) {
-        stringResource(R.string.settings_fps_auto)
+        stringResource(R.string.camera_fps_auto)
     } else {
         stringResource(R.string.settings_fps_value, encoderFps)
     }
@@ -266,19 +269,12 @@ fun SettingsScreen(
         unitSystem,
         locale,
     )
-    val massUnitSymbol = MeasurementFormatting.unit(MeasurementQuantity.MASS_KG, unitSystem).symbol
-    val weightStepSummary = "${WeightRulerMath.formatCompactNumber(weightStepOption.stepFor(unitSystem.mass), locale)} $massUnitSymbol"
     val themeTitle = stringResource(displayPreferences.themeMode.titleResource())
-    val appearanceSummary = buildList {
-        add(themeTitle)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && displayPreferences.dynamicColor) {
-            add(stringResource(R.string.settings_dynamic_color_title))
-        }
-        if (displayPreferences.colorblindMode) {
-            add(stringResource(R.string.settings_colorblind_mode_title))
-        }
-    }.joinToString(" · ")
-    val cameraFpsSummary = stringResource(R.string.settings_camera_fps_summary, jumpSummary, encoderSummary)
+    val cameraFpsSummary = if (jumpFps == encoderFps) {
+        jumpSummary
+    } else {
+        stringResource(R.string.settings_camera_fps_summary, jumpSummary, encoderSummary)
+    }
     val liveEncoderSummary = buildList {
         if (liveEncoderConfig.voiceEnabled) add(stringResource(R.string.encoder_live_voice_label))
         liveEncoderConfig.minVelocityMps?.let { minV ->
@@ -300,19 +296,24 @@ fun SettingsScreen(
     }.joinToString(" · ").ifEmpty { stringResource(R.string.settings_live_encoder_summary) }
 
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+    val mainList = rememberLazyListState()
+    val encoderList = rememberLazyListState()
 
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
             OpenJumpTopAppBar(
-                title = stringResource(R.string.settings_title),
-                showBrandLogo = true,
+                title = stringResource(if (encoderPage) R.string.home_encoder_title else R.string.settings_title),
+                showBrandLogo = !encoderPage,
+                onNavigationClick = if (encoderPage) ({ encoderPage = false }) else null,
+                navigationContentDescription = if (encoderPage) stringResource(R.string.common_back) else null,
                 scrollBehavior = scrollBehavior,
             )
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
         LazyColumn(
+            state = if (encoderPage) encoderList else mainList,
             modifier = Modifier.fillMaxSize().padding(padding).testTag("settings-screen-list"),
             contentPadding = PaddingValues(
                 horizontal = Spacing.screenHorizontal,
@@ -320,11 +321,60 @@ fun SettingsScreen(
             ),
             verticalArrangement = Arrangement.spacedBy(Spacing.lg),
         ) {
+            if (encoderPage) {
+                item {
+                    SettingsGroup(stringResource(R.string.settings_defaults_section)) {
+                        PlateDiameterCard(plateSummary) { editPlateDiameter = true }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+                        WeightStepChoices(weightStepOption) { selected ->
+                            weightStepOption = selected
+                            encoderSettings.weightRulerStepOption = selected
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+                        SettingsRow(
+                            icon = R.drawable.ic_weights,
+                            title = stringResource(R.string.settings_default_loads_title),
+                            summary = stringResource(R.string.settings_default_loads_summary),
+                            onClick = {
+                                defaultLoadsKg = EncoderExercise.entries.associateWith(encoderSettings::defaultLoadKg)
+                                editDefaultLoads = true
+                            },
+                            modifier = Modifier.testTag("settings-default-loads"),
+                        )
+                    }
+                }
+                item {
+                    SettingsGroup(stringResource(R.string.settings_live_encoder_title)) {
+                        SettingsRow(
+                            icon = R.drawable.ic_live_sensors,
+                            title = stringResource(R.string.encoder_live_alerts_sheet_title),
+                            summary = liveEncoderSummary,
+                            onClick = {
+                                liveEncoderConfig = encoderSettings.liveAlertConfig
+                                picker = SettingsPicker.LIVE_ENCODER
+                            },
+                            modifier = Modifier.testTag("settings-live-encoder"),
+                        )
+                    }
+                }
+                return@LazyColumn
+            }
+
             item {
                 SettingsGroup(stringResource(R.string.settings_general_section)) {
                     SettingsRow(
+                        icon = R.drawable.ic_people,
+                        title = stringResource(R.string.mode_title),
+                        inlineValue = true,
+                        summary = stringResource(if (mode == ExperienceMode.PERSONAL) R.string.mode_personal else R.string.mode_coach),
+                        onClick = { picker = SettingsPicker.EXPERIENCE_MODE },
+                        modifier = Modifier.testTag("settings-experience-mode"),
+                    )
+                    SettingsDivider()
+                    SettingsRow(
                         icon = R.drawable.ic_language,
                         title = stringResource(R.string.settings_app_language),
+                        inlineValue = true,
                         summary = stringResource(language.titleResource()),
                         onClick = { picker = SettingsPicker.LANGUAGE },
                     )
@@ -332,7 +382,8 @@ fun SettingsScreen(
                     SettingsRow(
                         icon = R.drawable.ic_palette,
                         title = stringResource(R.string.settings_appearance_title),
-                        summary = appearanceSummary,
+                        inlineValue = true,
+                        summary = themeTitle,
                         onClick = { picker = SettingsPicker.APPEARANCE },
                         modifier = Modifier.testTag("settings-appearance"),
                     )
@@ -340,16 +391,11 @@ fun SettingsScreen(
                     SettingsRow(
                         icon = R.drawable.ic_units,
                         title = stringResource(R.string.settings_units_title),
+                        inlineValue = true,
                         summary = stringResource(displayPreferences.unitProfile.preset().titleResource()),
                         onClick = onUnitsSelected,
                     )
-                    SettingsDivider()
-                    SettingsRow(
-                        icon = R.drawable.ic_people,
-                        title = stringResource(R.string.onboarding_settings_title),
-                        summary = stringResource(R.string.onboarding_settings_summary),
-                        onClick = onOnboardingSelected,
-                    )
+
                 }
             }
 
@@ -358,59 +404,26 @@ fun SettingsScreen(
                     SettingsRow(
                         icon = R.drawable.ic_videocam,
                         title = stringResource(R.string.settings_camera_fps_title),
+                        inlineValue = jumpFps == encoderFps,
                         summary = cameraFpsSummary,
                         onClick = { picker = SettingsPicker.CAMERA_FPS },
                         modifier = Modifier.testTag("settings-camera-fps"),
                     )
                     SettingsDivider()
-                    SettingsSwitchRow(
+                    SettingsRow(
                         icon = R.drawable.ic_jumps,
-                        title = stringResource(R.string.settings_jump_mark_start_title),
-                        description = stringResource(R.string.settings_jump_mark_start_description),
-                        checked = markMovementStart,
-                        onCheckedChange = { checked ->
-                            markMovementStart = checked
-                            jumpSettings.markMovementStart = checked
-                        },
+                        title = stringResource(R.string.home_jumps_title),
+                        inlineValue = true,
+                        summary = stringResource(if (markMovementStart) R.string.settings_jump_advanced else R.string.settings_jump_basic),
+                        onClick = { picker = SettingsPicker.JUMP_MARKING },
                         modifier = Modifier.testTag("settings-jump-mark-start"),
                     )
                     SettingsDivider()
                     SettingsRow(
                         icon = R.drawable.ic_encoder,
-                        title = stringResource(R.string.settings_plate_short_title),
-                        summary = plateSummary,
-                        onClick = { editPlateDiameter = true },
-                        modifier = Modifier.testTag("settings-plate-diameter"),
-                    )
-                    SettingsDivider()
-                    SettingsRow(
-                        icon = R.drawable.ic_encoder,
-                        title = stringResource(R.string.settings_default_loads_title),
-                        summary = stringResource(R.string.settings_default_loads_summary),
-                        onClick = {
-                            defaultLoadsKg = EncoderExercise.entries.associateWith(encoderSettings::defaultLoadKg)
-                            editDefaultLoads = true
-                        },
-                        modifier = Modifier.testTag("settings-default-loads"),
-                    )
-                    SettingsDivider()
-                    SettingsRow(
-                        icon = R.drawable.ic_ruler,
-                        title = stringResource(R.string.settings_weight_step_title),
-                        summary = weightStepSummary,
-                        onClick = { picker = SettingsPicker.WEIGHT_STEP },
-                        modifier = Modifier.testTag("settings-weight-step"),
-                    )
-                    SettingsDivider()
-                    SettingsRow(
-                        icon = R.drawable.ic_live_sensors,
-                        title = stringResource(R.string.settings_live_encoder_title),
-                        summary = liveEncoderSummary,
-                        onClick = {
-                            liveEncoderConfig = encoderSettings.liveAlertConfig
-                            picker = SettingsPicker.LIVE_ENCODER
-                        },
-                        modifier = Modifier.testTag("settings-live-encoder"),
+                        title = stringResource(R.string.home_encoder_title),
+                        onClick = { encoderPage = true },
+                        modifier = Modifier.testTag("settings-encoder"),
                     )
                 }
             }
@@ -456,7 +469,6 @@ fun SettingsScreen(
                     SettingsRow(
                         icon = R.drawable.ic_privacy,
                         title = stringResource(R.string.settings_privacy_title),
-                        summary = stringResource(R.string.settings_privacy_summary),
                         onClick = onPrivacySelected,
                     )
                 }
@@ -469,11 +481,17 @@ fun SettingsScreen(
                     }.getOrDefault("")
                 }
                 SettingsGroup(stringResource(R.string.settings_about_section)) {
+                    SettingsRow(
+                        icon = R.drawable.ic_guide,
+                        title = stringResource(R.string.onboarding_settings_title),
+                        onClick = onOnboardingSelected,
+                        modifier = Modifier.testTag("settings-welcome"),
+                    )
+                    SettingsDivider()
                     if (onTryDemoJump != null || onTryDemoEncoder != null) {
                         SettingsRow(
-                            icon = R.drawable.ic_videocam,
+                            icon = R.drawable.ic_play,
                             title = stringResource(R.string.settings_sample_videos_title),
-                            summary = stringResource(R.string.settings_sample_videos_summary),
                             onClick = { showSampleVideos = true },
                             modifier = Modifier.testTag("settings-sample-videos"),
                         )
@@ -482,6 +500,7 @@ fun SettingsScreen(
                     SettingsRow(
                         icon = R.drawable.ic_info,
                         title = stringResource(R.string.settings_about_title),
+                        inlineValue = true,
                         summary = installedVersion.takeIf { it.isNotBlank() }?.let {
                             stringResource(R.string.about_version, it)
                         } ?: stringResource(R.string.settings_about_summary),
@@ -493,6 +512,14 @@ fun SettingsScreen(
     }
 
     when (picker) {
+        SettingsPicker.EXPERIENCE_MODE -> ExperienceModeSheet(
+            selected = mode,
+            onDismiss = { picker = null },
+            onSelected = { selected ->
+                app.experienceModeStore.set(selected)
+                picker = null
+            },
+        )
         SettingsPicker.LANGUAGE -> SettingsSelectionSheet(
             title = stringResource(R.string.settings_app_language),
             description = stringResource(R.string.settings_language_description),
@@ -509,15 +536,16 @@ fun SettingsScreen(
         )
         SettingsPicker.APPEARANCE -> AppearanceSheet(
             selectedTheme = displayPreferences.themeMode,
+            guideAthleteModel = displayPreferences.guideAthleteModel,
             dynamicColor = displayPreferences.dynamicColor,
             colorblindMode = displayPreferences.colorblindMode,
             onSelectTheme = app.displayPreferencesStore::setThemeMode,
+            onSelectGuideAthleteModel = app.displayPreferencesStore::setGuideAthleteModel,
             onDynamicColorChange = app.displayPreferencesStore::setDynamicColor,
             onColorblindModeChange = app.displayPreferencesStore::setColorblindMode,
             onDismiss = { picker = null },
         )
         SettingsPicker.CAMERA_FPS -> CameraFpsSheet(
-            availableFps = availableFps,
             jumpFps = jumpFps,
             encoderFps = encoderFps,
             onJumpFpsSelected = { selected ->
@@ -530,18 +558,12 @@ fun SettingsScreen(
             },
             onDismiss = { picker = null },
         )
-        SettingsPicker.WEIGHT_STEP -> SettingsSelectionSheet(
-            title = stringResource(R.string.settings_weight_step_title),
-            description = stringResource(R.string.settings_weight_step_summary),
-            options = WeightRulerStepOption.entries.map { option ->
-                val formatted = "${WeightRulerMath.formatCompactNumber(option.stepFor(unitSystem.mass), locale)} $massUnitSymbol"
-                SettingsOption(option, formatted)
-            },
-            selected = weightStepOption,
+        SettingsPicker.JUMP_MARKING -> JumpMarkingSheet(
+            advanced = markMovementStart,
             onDismiss = { picker = null },
-            onSelected = { selected ->
-                weightStepOption = selected
-                encoderSettings.weightRulerStepOption = selected
+            onChange = { selected ->
+                markMovementStart = selected
+                jumpSettings.markMovementStart = selected
                 picker = null
             },
         )
@@ -555,6 +577,7 @@ fun SettingsScreen(
             },
         )
         SettingsPicker.DATA_BACKUP -> DataBackupSheet(
+            lastCreatedMillis = backupViewModel.lastCreatedMillis,
             onExportJson = { picker = null; privacyFormat = DataExportFormat.JSON },
             onExportCsv = { picker = null; privacyFormat = DataExportFormat.CSV },
             onCreateBackup = { picker = null; backupPrivacy = true },
@@ -569,18 +592,8 @@ fun SettingsScreen(
 
     if (showSampleVideos) {
         SampleVideosSheet(
-            onTryDemoJump = onTryDemoJump?.let { action ->
-                {
-                    showSampleVideos = false
-                    action()
-                }
-            },
-            onTryDemoEncoder = onTryDemoEncoder?.let { action ->
-                {
-                    showSampleVideos = false
-                    action()
-                }
-            },
+            onTryDemoJump = onTryDemoJump,
+            onTryDemoEncoder = onTryDemoEncoder,
             onDismiss = { showSampleVideos = false },
         )
     }
@@ -630,7 +643,17 @@ fun SettingsScreen(
             AlertDialog(
                 onDismissRequest = { backupViewModel.cancelRestore() },
                 title = { Text(stringResource(R.string.settings_backup_restore_confirm_title)) },
-                text = { Text(stringResource(R.string.settings_backup_restore_confirm_message, ready.summary.athleteCount, ready.summary.assessmentCount, ready.summary.encoderSessionCount)) },
+                text = {
+                    val summary = ready.summary
+                    Text(
+                        stringResource(
+                            R.string.settings_backup_restore_confirm_message,
+                            summary.athleteCount,
+                            summary.assessmentCount,
+                            summary.encoderSessionCount,
+                        ) + "\n\n" + stringResource(R.string.mobility_title) + " · " + summary.mobilityEvaluationCount,
+                    )
+                },
                 confirmButton = {
                     TextButton(
                         onClick = {
@@ -705,14 +728,14 @@ fun SettingsScreen(
                 encoderSettings.defaultPlateDiameterCm = canonicalCm
                 plateDiameterCm = canonicalCm
                 editPlateDiameter = false
-                scope.launch { snackbarHostState.showSnackbar(context.getString(R.string.settings_default_saved)) }
+                scope.launch { snackbarHostState.showSnackbar(resources.getString(R.string.settings_default_saved)) }
             },
         )
     }
 }
 
 @Composable
-private fun SettingsGroup(
+internal fun SettingsGroup(
     title: String,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -736,57 +759,51 @@ private fun SettingsGroup(
 private fun SettingsRow(
     @DrawableRes icon: Int,
     title: String,
-    summary: String,
+    summary: String? = null,
+    inlineValue: Boolean = false,
     onClick: () -> Unit,
     supporting: String? = null,
     enabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
-    val semanticsLabel = listOfNotNull(title, summary, supporting).joinToString(". ")
+    val width = LocalConfiguration.current.screenWidthDp.dp
+    val sideBySide = inlineValue && width >= 360.dp && LocalDensity.current.fontScale <= 1.15f
     Row(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 64.dp)
             .clip(MaterialTheme.shapes.medium)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .semantics {
-                contentDescription = semanticsLabel
-                stateDescription = summary
-            }
             .padding(horizontal = Spacing.md, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Spacing.md),
     ) {
-        Surface(
-            modifier = Modifier.size(36.dp),
-            shape = ShapeTokens.small,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ) {
-            Icon(
-                painter = painterResource(icon),
-                contentDescription = null,
-                modifier = Modifier.padding(Spacing.sm),
-                tint = MaterialTheme.colorScheme.onSurface,
-            )
-        }
+        SettingsIcon(icon)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
             Text(title, style = MaterialTheme.typography.titleMedium)
-            Text(
-                summary,
-                style = OpenJumpTypes.Secondary,
-                color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (summary != null && !sideBySide) {
+                Text(
+                    summary,
+                    style = OpenJumpTypes.Secondary,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             supporting?.let {
                 Text(
                     it,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+        if (summary != null && sideBySide) {
+            Text(
+                summary,
+                modifier = Modifier.widthIn(max = (width * .34f).coerceAtMost(220.dp)),
+                textAlign = TextAlign.End,
+                style = OpenJumpTypes.Secondary,
+                color = MaterialTheme.colorScheme.primary,
+            )
         }
         Icon(
             painter = painterResource(R.drawable.ic_chevron_right),
@@ -796,77 +813,25 @@ private fun SettingsRow(
     }
 }
 
-/**
- * Row plus switch as one toggleable target. The switch itself is not clickable, so a single tap
- * always fires exactly one state change and the whole 72 dp row stays the accessible hit area.
- */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SampleVideosSheet(
-    onTryDemoJump: (() -> Unit)?,
-    onTryDemoEncoder: (() -> Unit)?,
-    onDismiss: () -> Unit,
-) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+private fun SettingsIcon(@DrawableRes icon: Int) {
+    Surface(
+        modifier = Modifier.size(36.dp),
+        shape = ShapeTokens.small,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = Spacing.screenHorizontal)
-                .padding(bottom = Spacing.lg),
-            verticalArrangement = Arrangement.spacedBy(Spacing.sm),
-        ) {
-            Text(
-                stringResource(R.string.settings_sample_videos_title),
-                style = OpenJumpTypes.ScreenTitle,
-            )
-            Text(
-                stringResource(R.string.settings_sample_videos_summary),
-                style = OpenJumpTypes.Secondary,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Surface(
-                shape = ShapeTokens.medium,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(
-                    width = 1.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
-                ),
-            ) {
-                Column {
-                    if (onTryDemoJump != null) {
-                        SettingsRow(
-                            icon = R.drawable.ic_jumps,
-                            title = stringResource(R.string.home_jumps_title),
-                            summary = stringResource(R.string.home_try_sample_video),
-                            onClick = onTryDemoJump,
-                            modifier = Modifier.testTag("settings-sample-video-jump"),
-                        )
-                    }
-                    if (onTryDemoJump != null && onTryDemoEncoder != null) {
-                        SettingsDivider()
-                    }
-                    if (onTryDemoEncoder != null) {
-                        SettingsRow(
-                            icon = R.drawable.ic_encoder,
-                            title = stringResource(R.string.home_encoder_title),
-                            summary = stringResource(R.string.encoder_try_sample_video),
-                            onClick = onTryDemoEncoder,
-                            modifier = Modifier.testTag("settings-sample-video-encoder"),
-                        )
-                    }
-                }
-            }
-        }
+        Icon(
+            painter = painterResource(icon),
+            contentDescription = null,
+            modifier = Modifier.padding(Spacing.sm),
+            tint = MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 
 @Composable
-private fun SettingsSwitchRow(
-    @DrawableRes icon: Int,
+internal fun SettingsSwitchRow(
+    leading: @Composable () -> Unit,
     title: String,
     description: String,
     checked: Boolean,
@@ -887,18 +852,7 @@ private fun SettingsSwitchRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Spacing.md),
     ) {
-        Surface(
-            modifier = Modifier.size(36.dp),
-            shape = ShapeTokens.small,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ) {
-            Icon(
-                painter = painterResource(icon),
-                contentDescription = null,
-                modifier = Modifier.padding(Spacing.sm),
-                tint = MaterialTheme.colorScheme.onSurface,
-            )
-        }
+        leading()
         Column(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(Spacing.xs),
@@ -915,367 +869,63 @@ private fun SettingsSwitchRow(
 }
 
 @Composable
-private fun SettingsDivider() {
+internal fun SettingsDivider() {
     HorizontalDivider(
         modifier = Modifier.padding(start = 64.dp),
         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
     )
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun AppearanceSheet(
-    selectedTheme: ThemeMode,
-    dynamicColor: Boolean,
-    colorblindMode: Boolean,
-    onSelectTheme: (ThemeMode) -> Unit,
-    onDynamicColorChange: (Boolean) -> Unit,
-    onColorblindModeChange: (Boolean) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(horizontal = Spacing.screenHorizontal)
-                .padding(bottom = Spacing.lg)
-                .testTag("settings-appearance-sheet"),
-            verticalArrangement = Arrangement.spacedBy(Spacing.md),
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                Text(
-                    stringResource(R.string.settings_appearance_title),
-                    style = MaterialTheme.typography.headlineSmall,
-                )
-                Text(
-                    stringResource(R.string.settings_theme_description),
-                    style = OpenJumpTypes.Secondary,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Surface(
-                shape = ShapeTokens.medium,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
-            ) {
-                Column {
-                    ThemeMode.entries.forEachIndexed { index, mode ->
-                        if (index > 0) SettingsDivider()
-                        ListItem(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 56.dp)
-                                .selectable(
-                                    selected = mode == selectedTheme,
-                                    role = Role.RadioButton,
-                                    onClick = { onSelectTheme(mode) },
-                                ),
-                            colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                            leadingContent = { RadioButton(selected = mode == selectedTheme, onClick = null) },
-                            headlineContent = { Text(stringResource(mode.titleResource())) },
-                        )
-                    }
-                }
-            }
-            Surface(
-                shape = ShapeTokens.medium,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
-            ) {
-                Column {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        SettingsSwitchRow(
-                            icon = R.drawable.ic_palette,
-                            title = stringResource(R.string.settings_dynamic_color_title),
-                            description = stringResource(R.string.settings_dynamic_color_description),
-                            checked = dynamicColor,
-                            onCheckedChange = onDynamicColorChange,
-                            modifier = Modifier.testTag("settings-dynamic-color"),
-                        )
-                        SettingsDivider()
-                    }
-                    SettingsSwitchRow(
-                        icon = R.drawable.ic_palette,
-                        title = stringResource(R.string.settings_colorblind_mode_title),
-                        description = stringResource(R.string.settings_colorblind_mode_description),
-                        checked = colorblindMode,
-                        onCheckedChange = onColorblindModeChange,
-                        modifier = Modifier.testTag("settings-colorblind-mode"),
-                    )
-                }
-            }
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            ) { Text(stringResource(R.string.common_back)) }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun CameraFpsSheet(
-    availableFps: List<Int>,
-    jumpFps: Int,
-    encoderFps: Int,
-    onJumpFpsSelected: (Int) -> Unit,
-    onEncoderFpsSelected: (Int) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val fpsOptions = remember(availableFps) { listOf(CameraSettings.AUTO) + availableFps }
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(horizontal = Spacing.screenHorizontal)
-                .padding(bottom = Spacing.lg)
-                .testTag("settings-camera-fps-sheet"),
-            verticalArrangement = Arrangement.spacedBy(Spacing.md),
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                Text(
-                    stringResource(R.string.settings_camera_fps_title),
-                    style = MaterialTheme.typography.headlineSmall,
-                    modifier = Modifier.testTag("settings-fps-picker-title"),
-                )
-                Text(
-                    stringResource(R.string.settings_fps_description),
-                    style = OpenJumpTypes.Secondary,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Surface(
-                shape = ShapeTokens.medium,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
-            ) {
-                Column {
-                    CameraFpsSegmentedRow(
-                        icon = R.drawable.ic_jumps,
-                        title = stringResource(R.string.settings_fps_title_jumps),
-                        options = fpsOptions,
-                        selectedFps = jumpFps,
-                        tagPrefix = "settings-fps-jumps",
-                        onSelected = onJumpFpsSelected,
-                    )
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                    )
-                    CameraFpsSegmentedRow(
-                        icon = R.drawable.ic_encoder,
-                        title = stringResource(R.string.settings_fps_title_encoder),
-                        options = fpsOptions,
-                        selectedFps = encoderFps,
-                        tagPrefix = "settings-fps-encoder",
-                        onSelected = onEncoderFpsSelected,
-                    )
-                }
-            }
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            ) { Text(stringResource(R.string.common_back)) }
-        }
-    }
-}
-
-@Composable
-private fun CameraFpsSegmentedRow(
-    @DrawableRes icon: Int,
-    title: String,
-    options: List<Int>,
-    selectedFps: Int,
-    tagPrefix: String,
-    onSelected: (Int) -> Unit,
-) {
-    val selectedSummary = if (selectedFps == CameraSettings.AUTO) {
-        stringResource(R.string.settings_fps_auto)
-    } else {
-        stringResource(R.string.settings_fps_value, selectedFps)
-    }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(Spacing.md),
-        verticalArrangement = Arrangement.spacedBy(Spacing.md),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Spacing.md),
-        ) {
-            Surface(
-                modifier = Modifier.size(36.dp),
-                shape = ShapeTokens.small,
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            ) {
-                Icon(
-                    painter = painterResource(icon),
-                    contentDescription = null,
-                    modifier = Modifier.padding(Spacing.sm),
-                    tint = MaterialTheme.colorScheme.onSurface,
-                )
-            }
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier
-                    .weight(1f)
-                    .testTag(tagPrefix),
-            )
-            Text(
-                text = selectedSummary,
-                style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.primary,
-            )
-        }
-        Surface(
-            shape = ShapeTokens.small,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                options.forEach { fps ->
-                    val accessibleLabel = if (fps == CameraSettings.AUTO) {
-                        stringResource(R.string.settings_fps_auto)
-                    } else {
-                        stringResource(R.string.settings_fps_value, fps)
-                    }
-                    val compactLabel = if (fps == CameraSettings.AUTO) {
-                        stringResource(R.string.settings_fps_auto)
-                    } else {
-                        fps.toString()
-                    }
-                    val isSelected = fps == selectedFps
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .clip(ShapeTokens.small)
-                            .background(
-                                if (isSelected) MaterialTheme.colorScheme.primary
-                                else androidx.compose.ui.graphics.Color.Transparent,
-                            )
-                            .selectable(
-                                selected = isSelected,
-                                role = Role.RadioButton,
-                                onClick = { onSelected(fps) },
-                            )
-                            .semantics { contentDescription = accessibleLabel }
-                            .testTag("$tagPrefix-$fps")
-                            .padding(horizontal = 4.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = compactLabel,
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            color = if (isSelected) {
-                                MaterialTheme.colorScheme.onPrimary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            maxLines = 1,
-                            softWrap = false,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DataBackupSheet(
+    lastCreatedMillis: Long?,
     onExportJson: () -> Unit,
     onExportCsv: () -> Unit,
     onCreateBackup: () -> Unit,
     onRestoreBackup: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(horizontal = Spacing.screenHorizontal)
-                .padding(bottom = Spacing.lg)
-                .testTag("settings-data-backup-sheet"),
-            verticalArrangement = Arrangement.spacedBy(Spacing.md),
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(Spacing.xs)) {
-                Text(
-                    stringResource(R.string.settings_data_backup_title),
-                    style = MaterialTheme.typography.headlineSmall,
-                )
-                Text(
-                    stringResource(R.string.settings_data_description),
-                    style = OpenJumpTypes.Secondary,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Surface(
-                shape = ShapeTokens.medium,
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
-            ) {
-                Column {
-                    SettingsRow(
-                        icon = R.drawable.ic_export,
-                        title = stringResource(R.string.settings_export_json),
-                        summary = stringResource(R.string.settings_export_json_description),
-                        onClick = onExportJson,
-                    )
-                    SettingsDivider()
-                    SettingsRow(
-                        icon = R.drawable.ic_export,
-                        title = stringResource(R.string.settings_export_csv),
-                        summary = stringResource(R.string.settings_export_csv_description),
-                        onClick = onExportCsv,
-                    )
-                    SettingsDivider()
-                    SettingsRow(
-                        icon = R.drawable.ic_export,
-                        title = stringResource(R.string.settings_backup_create),
-                        summary = stringResource(R.string.settings_backup_create_description),
-                        onClick = onCreateBackup,
-                    )
-                    SettingsDivider()
-                    SettingsRow(
-                        icon = R.drawable.ic_export,
-                        title = stringResource(R.string.settings_backup_restore),
-                        summary = stringResource(R.string.settings_backup_restore_description),
-                        onClick = onRestoreBackup,
-                    )
-                }
-            }
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            ) { Text(stringResource(R.string.common_cancel)) }
+    SettingsPreviewSheet(stringResource(R.string.settings_data_backup_title), "settings-data-backup-sheet", onDismiss) {
+        SettingsGroup(stringResource(R.string.settings_export_results)) {
+            SettingsRow(
+                icon = R.drawable.ic_table,
+                title = stringResource(R.string.settings_export_csv),
+                summary = stringResource(R.string.settings_export_csv_description),
+                onClick = onExportCsv,
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = R.drawable.ic_code,
+                title = stringResource(R.string.settings_export_json),
+                summary = stringResource(R.string.settings_export_json_description),
+                onClick = onExportJson,
+            )
+            Text(
+                stringResource(R.string.settings_data_description),
+                modifier = Modifier.padding(horizontal = Spacing.lg, vertical = Spacing.md),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        SettingsGroup(stringResource(R.string.settings_backups)) {
+            SettingsRow(
+                icon = R.drawable.ic_backup,
+                title = stringResource(R.string.settings_backup_create),
+                summary = stringResource(R.string.settings_backup_create_description),
+                supporting = lastCreatedMillis?.let { millis ->
+                    val date = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
+                        .withLocale(currentAppLocale()).withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(millis))
+                    stringResource(R.string.settings_backup_last, date)
+                },
+                onClick = onCreateBackup,
+            )
+            SettingsDivider()
+            SettingsRow(
+                icon = R.drawable.ic_history,
+                title = stringResource(R.string.settings_backup_restore),
+                summary = stringResource(R.string.settings_backup_restore_description),
+                onClick = onRestoreBackup,
+            )
         }
     }
 }
@@ -1291,9 +941,14 @@ private fun <T> SettingsSelectionSheet(
     onSelected: (T) -> Unit,
     titleTestTag: String? = null,
 ) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scope = rememberCoroutineScope()
+    val dismissThen: (() -> Unit) -> Unit = { after ->
+        scope.launch { sheetState.hide() }.invokeOnCompletion { after() }
+    }
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetState = sheetState,
     ) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
             Column(
@@ -1315,7 +970,7 @@ private fun <T> SettingsSelectionSheet(
                 contentPadding = PaddingValues(vertical = Spacing.md),
                 modifier = Modifier.fillMaxWidth().heightIn(max = 480.dp),
             ) {
-                items(options) { option ->
+                items(options, key = { it.value.toString() }) { option ->
                     ListItem(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1324,7 +979,7 @@ private fun <T> SettingsSelectionSheet(
                                 selected = option.value == selected,
                                 enabled = option.enabled,
                                 role = Role.RadioButton,
-                                onClick = { onSelected(option.value) },
+                                onClick = { dismissThen { onSelected(option.value) } },
                             ),
                         colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                         leadingContent = {
@@ -1347,7 +1002,7 @@ private fun <T> SettingsSelectionSheet(
                 }
             }
             TextButton(
-                onClick = onDismiss,
+                onClick = { dismissThen(onDismiss) },
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             ) { Text(stringResource(R.string.common_cancel)) }
         }

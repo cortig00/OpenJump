@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
@@ -107,7 +108,6 @@ data class OpenJumpColors(
     val navigationSelectedContent: Color,
     val progressCompletedContainer: Color,
     val progressCompletedContent: Color,
-    val onboardingIllustrationSurface: Color,
     val isDark: Boolean,
     val colorblindSafe: Boolean = false,
 )
@@ -123,7 +123,6 @@ private val LightOpenJumpColors = OpenJumpColors(
     navigationSelectedContent = LightNavigationSelectedContent,
     progressCompletedContainer = LightProgressCompletedContainer,
     progressCompletedContent = LightProgressCompletedContent,
-    onboardingIllustrationSurface = LightOnboardingIllustrationSurface,
     isDark = false,
 )
 
@@ -138,7 +137,6 @@ private val DarkOpenJumpColors = OpenJumpColors(
     navigationSelectedContent = DarkNavigationSelectedContent,
     progressCompletedContainer = DarkProgressCompletedContainer,
     progressCompletedContent = DarkProgressCompletedContent,
-    onboardingIllustrationSurface = DarkOnboardingIllustrationSurface,
     isDark = true,
 )
 
@@ -157,14 +155,13 @@ object OpenJumpTheme {
         get() = colors.isDark
 }
 
-@Composable
-fun OpenJumpTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = false,
-    colorblindMode: Boolean = false,
-    content: @Composable () -> Unit,
-) {
-    val context = LocalContext.current
+/** Shared by the app and the theme previews, without applying window or tracking side effects. */
+internal fun openJumpColorScheme(
+    context: Context,
+    darkTheme: Boolean,
+    dynamicColor: Boolean,
+    colorblindMode: Boolean,
+): ColorScheme {
     val useDynamicColor = dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     val baseMaterialColors = when {
         useDynamicColor && darkTheme -> dynamicDarkColorScheme(context)
@@ -172,7 +169,7 @@ fun OpenJumpTheme(
         darkTheme -> DarkColors
         else -> LightColors
     }
-    val colors = if (colorblindMode) {
+    return if (colorblindMode) {
         if (darkTheme) {
             baseMaterialColors.copy(
                 primary = ColorblindDarkPrimary,
@@ -201,6 +198,18 @@ fun OpenJumpTheme(
     } else {
         baseMaterialColors
     }
+}
+
+@Composable
+fun OpenJumpTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    dynamicColor: Boolean = false,
+    colorblindMode: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    val context = LocalContext.current
+    val useDynamicColor = dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    val colors = openJumpColorScheme(context, darkTheme, useDynamicColor, colorblindMode)
     val baseOpenJumpColors = if (darkTheme) DarkOpenJumpColors else LightOpenJumpColors
     val openJumpColors = when {
         colorblindMode && darkTheme -> baseOpenJumpColors.copy(

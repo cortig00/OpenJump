@@ -33,7 +33,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ListItem
@@ -140,7 +140,9 @@ fun AthletesScreen(
     val weight = weightInput.text
     val height = heightInput.text
     var archiveCandidate by remember { mutableStateOf<AthleteEntity?>(null) }
-    val visible = athletes.filter { (it.archivedAt != null) == showArchived }
+    val visible = remember(athletes, showArchived) {
+        athletes.filter { (it.archivedAt != null) == showArchived }
+    }
     val weightKg = UnitAwareNumericInputState.canonical(weightInput, MeasurementQuantity.MASS_KG, locale, unitSystem)
     val heightCm = UnitAwareNumericInputState.canonical(heightInput, MeasurementQuantity.SHORT_LENGTH_CM, locale, unitSystem)
     val weightReview = weightInput.requiresReview
@@ -293,7 +295,7 @@ fun AthletesScreen(
         Column(
             Modifier.fillMaxSize().padding(padding),
         ) {
-            TabRow(selectedTabIndex = if (showArchived) 1 else 0) {
+            PrimaryTabRow(selectedTabIndex = if (showArchived) 1 else 0) {
                 Tab(
                     selected = !showArchived,
                     onClick = { showArchived = false },
